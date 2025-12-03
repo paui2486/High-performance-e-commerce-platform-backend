@@ -1,0 +1,467 @@
+# API 文件
+
+本文件提供給前端工程師開發時使用的 API 說明。
+
+**基礎 URL:** `http://your-domain.com`
+
+**認證方式:** 所有需要認證的 API 端點，都需要在 HTTP Header 中帶入 `Authorization` 欄位，格式為 `Bearer <access_token>`。
+
+---
+
+## 認證 (Auth)
+
+`Tag: 認證`
+
+### 1. 使用者註冊
+
+*   **Endpoint:** `POST /auth/register`
+*   **說明:** 建立一個新的使用者帳號。
+*   **請求主體 (Request Body):** `application/json`
+    ```json
+    {
+      "email": "user@example.com",
+      "username": "newuser",
+      "password": "password123",
+      "full_name": "New User",
+      "phone": "0912345678",
+      "address": "User's address",
+      "role": "BUYER"
+    }
+    ```
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "email": "user@example.com",
+      "username": "newuser",
+      "full_name": "New User",
+      "phone": "0912345678",
+      "address": "User's address",
+      "role": "BUYER",
+      "id": 1,
+      "is_active": true,
+      "is_verified": false
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/auth/register" \
+    -H "Content-Type: application/json" \
+    -d '{
+      "email": "user@example.com",
+      "username": "newuser",
+      "password": "password123",
+      "full_name": "New User"
+    }'
+    ```
+
+### 2. 使用者登入
+
+*   **Endpoint:** `POST /auth/login`
+*   **說明:** 使用者使用帳號密碼登入，以取得 `access_token` 和 `refresh_token`。
+*   **請求主體 (Request Body):** `application/x-www-form-urlencoded`
+    *   `username`: (string) 使用者名稱
+    *   `password`: (string) 密碼
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "access_token": "your_access_token",
+      "refresh_token": "your_refresh_token",
+      "token_type": "bearer"
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/auth/login" \
+    -H "Content-Type: application/x-www-form-urlencoded" \
+    -d "username=newuser&password=password123"
+    ```
+
+### 3. 刷新 Access Token
+
+*   **Endpoint:** `POST /auth/refresh`
+*   **說明:** 使用 `refresh_token` 來取得新的 `access_token` 和 `refresh_token`。
+*   **認證:** `Bearer <refresh_token>`
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "access_token": "new_access_token",
+      "refresh_token": "new_refresh_token",
+      "token_type": "bearer"
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/auth/refresh" \
+    -H "Authorization: Bearer your_refresh_token"
+    ```
+
+### 4. 取得當前使用者資訊
+
+*   **Endpoint:** `GET /auth/me`
+*   **說明:** 取得當前登入使用者的詳細資訊。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK` (同註冊成功後的回應)
+*   **範例 cURL:**
+    ```bash
+    curl -X GET "http://your-domain.com/auth/me" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 5. 使用者登出
+
+*   **Endpoint:** `POST /auth/logout`
+*   **說明:** 使用者登出。後端目前僅回傳成功訊息，前端需自行清除 token。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "message": "Successfully logged out"
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/auth/logout" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+---
+
+## 商品 (Products)
+
+`Tag: 商品`
+
+### 1. 取得商品列表
+
+*   **Endpoint:** `GET /products/`
+*   **說明:** 取得所有上架的商品，支援分頁、分類過濾和關鍵字搜尋。
+*   **查詢參數 (Query Parameters):**
+    *   `skip` (int, optional): 跳過的商品數量，預設 0。
+    *   `limit` (int, optional): 回傳的商品數量，預設 20，最大 100。
+    *   `category` (string, optional): 分類名稱。
+    *   `search` (string, optional): 搜尋關鍵字 (商品名稱或描述)。
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    [
+      {
+        "name": "高品質 T-shirt",
+        "description": "舒適好穿",
+        "price": 500.00,
+        "stock_quantity": 100,
+        "category": "衣服",
+        "image_url": "http://example.com/image.jpg",
+        "id": 1,
+        "seller_id": 1,
+        "is_active": true
+      }
+    ]
+    ```
+*   **範例 cURL:**
+    ```bash
+    # 取得前 10 項分類為 "衣服" 的商品
+    curl -X GET "http://your-domain.com/products/?limit=10&category=衣服"
+    ```
+
+### 2. 取得單一商品詳情
+
+*   **Endpoint:** `GET /products/{product_id}`
+*   **說明:** 根據商品 ID 取得單一商品的詳細資訊。
+*   **路徑參數 (Path Parameters):**
+    *   `product_id` (int): 商品的唯一 ID。
+*   **成功回應 (Success Response):** `200 OK` (同商品列表中的單一商品物件)
+*   **範例 cURL:**
+    ```bash
+    curl -X GET "http://your-domain.com/products/1"
+    ```
+
+### 3. 建立商品 (需要賣家權限)
+
+*   **Endpoint:** `POST /products/`
+*   **說明:** 賣家新增一項新商品。
+*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER`)
+*   **請求主體 (Request Body):** `application/json`
+    ```json
+    {
+      "name": "新商品",
+      "description": "商品描述",
+      "price": 1000.00,
+      "stock_quantity": 50,
+      "category": "電子產品",
+      "image_url": "http://example.com/new_product.jpg"
+    }
+    ```
+*   **成功回應 (Success Response):** `200 OK` (回傳建立的商品物件)
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/products/" \
+    -H "Authorization: Bearer your_seller_access_token" \
+    -H "Content-Type: application/json" \
+    -d '{"name": "新商品", "price": 1000, "stock_quantity": 50}'
+    ```
+
+### 4. 更新商品 (需要賣家權限)
+
+*   **Endpoint:** `PUT /products/{product_id}`
+*   **說明:** 賣家更新自己商品的資訊。
+*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER`)
+*   **請求主體 (Request Body):** `application/json` (所有欄位皆為可選)
+    ```json
+    {
+      "name": "更新後的商品名稱",
+      "price": 950.00
+    }
+    ```
+*   **成功回應 (Success Response):** `200 OK` (回傳更新後的商品物件)
+*   **範例 cURL:**
+    ```bash
+    curl -X PUT "http://your-domain.com/products/1" \
+    -H "Authorization: Bearer your_seller_access_token" \
+    -H "Content-Type: application/json" \
+    -d '{"price": 950.00}'
+    ```
+
+### 5. 刪除商品 (需要賣家權限)
+
+*   **Endpoint:** `DELETE /products/{product_id}`
+*   **說明:** 賣家將自己的商品下架 (軟刪除)。
+*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER`)
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "message": "Product deleted successfully"
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X DELETE "http://your-domain.com/products/1" \
+    -H "Authorization: Bearer your_seller_access_token"
+    ```
+
+---
+
+## 購物車 (Cart)
+
+`Tag: 購物車`
+
+### 1. 取得購物車內容
+
+*   **Endpoint:** `GET /cart/`
+*   **說明:** 取得當前使用者的購物車內容。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "items": [
+        {
+          "id": 1,
+          "user_id": 1,
+          "product_id": 1,
+          "quantity": 2,
+          "product": {
+            "name": "高品質 T-shirt",
+            "description": "舒適好穿",
+            "price": 500.00,
+            "stock_quantity": 100,
+            "category": "衣服",
+            "image_url": "http://example.com/image.jpg",
+            "id": 1,
+            "seller_id": 2,
+            "is_active": true
+          },
+          "subtotal": 1000.00
+        }
+      ],
+      "total_amount": 1000.00
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X GET "http://your-domain.com/cart/" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 2. 添加商品到購物車
+
+*   **Endpoint:** `POST /cart/items`
+*   **說明:** 將指定數量的商品加入購物車。如果商品已存在，則會更新數量。
+*   **認證:** `Bearer <access_token>`
+*   **請求主體 (Request Body):** `application/json`
+    ```json
+    {
+      "product_id": 1,
+      "quantity": 1
+    }
+    ```
+*   **成功回應 (Success Response):** `200 OK` (回傳新增或更新的購物車項目)
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/cart/items" \
+    -H "Authorization: Bearer your_access_token" \
+    -H "Content-Type: application/json" \
+    -d '{"product_id": 1, "quantity": 1}'
+    ```
+
+### 3. 更新購物車項目數量
+
+*   **Endpoint:** `PUT /cart/items/{product_id}`
+*   **說明:** 更新購物車中某個商品的數量。
+*   **認證:** `Bearer <access_token>`
+*   **請求主體 (Request Body):** `application/json`
+    ```json
+    {
+      "quantity": 3
+    }
+    ```
+*   **成功回應 (Success Response):** `200 OK` (回傳更新後的購物車項目)
+*   **範例 cURL:**
+    ```bash
+    curl -X PUT "http://your-domain.com/cart/items/1" \
+    -H "Authorization: Bearer your_access_token" \
+    -H "Content-Type: application/json" \
+    -d '{"quantity": 3}'
+    ```
+
+### 4. 從購物車移除商品
+
+*   **Endpoint:** `DELETE /cart/items/{product_id}`
+*   **說明:** 從購物車中移除一項商品。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "message": "Item removed from cart"
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X DELETE "http://your-domain.com/cart/items/1" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 5. 清空購物車
+
+*   **Endpoint:** `DELETE /cart/`
+*   **說明:** 清空當前使用者的整個購物車。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK`
+    ```json
+    {
+      "message": "Cart cleared"
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X DELETE "http://your-domain.com/cart/" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+---
+
+## 訂單 (Orders)
+
+`Tag: 訂單`
+
+### 1. 建立訂單
+
+*   **Endpoint:** `POST /orders/`
+*   **說明:** 從當前購物車的內容建立一張新訂單。
+*   **認證:** `Bearer <access_token>`
+*   **請求主體 (Request Body):** `application/json`
+    ```json
+    {
+      "shipping_address": "123 Example St, City",
+      "notes": "請在下午送達"
+    }
+    ```
+*   **成功回應 (Success Response):** `200 OK` (回傳建立的訂單詳情)
+    ```json
+    {
+      "id": 1,
+      "order_number": "ORD123456789",
+      "total_amount": 1000.00,
+      "status": "PENDING",
+      "payment_status": "UNPAID",
+      "buyer_id": 1,
+      "created_at": "2025-11-14T12:00:00Z",
+      "updated_at": "2025-11-14T12:00:00Z",
+      "shipping_address": "123 Example St, City",
+      "notes": "請在下午送達",
+      "order_items": [
+        {
+          "id": 1,
+          "order_id": 1,
+          "product_id": 1,
+          "quantity": 2,
+          "unit_price": 500.00,
+          "total_price": 1000.00,
+          "product": { ... }
+        }
+      ]
+    }
+    ```
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/orders/" \
+    -H "Authorization: Bearer your_access_token" \
+    -H "Content-Type: application/json" \
+    -d '{"shipping_address": "123 Example St, City"}'
+    ```
+
+### 2. 取得我的訂單列表
+
+*   **Endpoint:** `GET /orders/`
+*   **說明:** 取得當前使用者的所有訂單。
+*   **認證:** `Bearer <access_token>`
+*   **查詢參數 (Query Parameters):**
+    *   `skip` (int, optional): 預設 0。
+    *   `limit` (int, optional): 預設 20，最大 100。
+*   **成功回應 (Success Response):** `200 OK` (回傳訂單列表)
+*   **範例 cURL:**
+    ```bash
+    curl -X GET "http://your-domain.com/orders/?limit=10" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 3. 取得訂單詳情
+
+*   **Endpoint:** `GET /orders/{order_id}`
+*   **說明:** 取得特定訂單的詳細資訊。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK` (同建立訂單成功後的回應)
+*   **範例 cURL:**
+    ```bash
+    curl -X GET "http://your-domain.com/orders/1" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 4. 模擬訂單付款
+
+*   **Endpoint:** `POST /orders/{order_id}/pay`
+*   **說明:** 模擬對一張訂單進行付款。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK` (回傳更新後的訂單詳情，`payment_status` 應為 `PAID`)
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/orders/1/pay" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 5. 更新訂單狀態 (需要賣家權限)
+
+*   **Endpoint:** `PUT /orders/{order_id}`
+*   **說明:** 賣家更新訂單的狀態 (例如：出貨)。
+*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER`)
+*   **請求主體 (Request Body):** `application/json`
+    ```json
+    {
+      "status": "SHIPPED",
+      "notes": "已於今日出貨"
+    }
+    ```
+*   **成功回應 (Success Response):** `200 OK` (回傳更新後的訂單詳情)
+*   **範例 cURL:**
+    ```bash
+    curl -X PUT "http://your-domain.com/orders/1" \
+    -H "Authorization: Bearer your_seller_access_token" \
+    -H "Content-Type: application/json" \
+    -d '{"status": "SHIPPED"}'
+    ```
