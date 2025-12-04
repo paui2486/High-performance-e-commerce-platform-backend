@@ -1,0 +1,120 @@
+import pytest
+from unittest.mock import MagicMock, AsyncMock, patch
+from decimal import Decimal
+from fastapi import HTTPException
+from app.services.order import OrderService, OrderStatus, PaymentStatus
+
+# Mock data
+class MockProduct:
+    def __init__(self, id, name, price, stock, is_active=True):
+        self.id = id
+        self.name = name
+        self.price = Decimal(str(price))
+        self.stock_quantity = stock
+        self.is_active = is_active
+
+class MockCartItem:
+    def __init__(self, product, quantity):
+        self.product = product
+        self.product_id = product.id
+        self.quantity = quantity
+
+class MockOrder:
+    def __init__(self, id, buyer_id, total_amount, status, payment_status):
+        self.id = id
+        self.buyer_id = buyer_id
+        self.total_amount = total_amount
+        self.status = status
+        self.payment_status = payment_status
+
+class MockOrderCreate:
+    def __init__(self, shipping_address, notes=None):
+        self.shipping_address = shipping_address
+        self.notes = notes
+
+@pytest.fixture
+def db_session():
+    return AsyncMock()
+
+@pytest.mark.asyncio
+async def test_create_order_from_cart_empty(db_session):
+    with patch("app.repositories.cart.cart_repo.get_user_cart_items", return_value=[]):
+        order_in = MockOrderCreate("Test Address")
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.create_order_from_cart(db_session, 1, order_in)
+        assert exc.value.status_code == 400
+        assert exc.value.detail == "Cart is empty"
+
+@pytest.mark.asyncio
+async def test_create_order_from_cart_inactive_product(db_session):
+    product = MockProduct(1, "Test Product", 10.0, 10, is_active=False)
+    cart_items = [MockCartItem(product, 1)]
+
+    with patch("app.repositories.cart.cart_repo.get_user_cart_items", return_value=cart_items):
+        order_in = MockOrderCreate("Test Address")
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.create_order_from_cart(db_session, 1, order_in)
+        assert exc.value.status_code == 400
+        assert "no longer available" in exc.value.detail
+
+@pytest.mark.asyncio
+async def test_create_order_from_cart_insufficient_stock(db_session):
+    product = MockProduct(1, "Test Product", 10.0, 5, is_active=True)
+    cart_items = [MockCartItem(product, 10)]
+
+    with patch("app.repositories.cart.cart_repo.get_user_cart_items", return_value=cart_items):
+        order_in = MockOrderCreate("Test Address")
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.create_order_from_cart(db_session, 1, order_in)
+        assert exc.value.status_code == 400
+        assert "Insufficient stock" in exc.value.detail
+
+@pytest.mark.asyncio
+async def test_create_order_from_cart_success(db_session):
+    product1 = MockProduct(1, "P1", 100.0, 10)
+    product2 = MockProduct(2, "P2", 200.0, 5)
+    cart_items = [MockCartItem(product1, 2), MockCartItem(product2, 1)]
+    # Total: 100*2 + 200*1 = 400
+
+    mock_order = MockOrder(1, 1, Decimal('400.00'), OrderStatus.PENDING, PaymentStatus.PENDING)
+
+    with patch("app.repositories.cart.cart_repo.get_user_cart_items", return_value=cart_items), \
+         patch("app.repositories.order.order_repo.create_order_with_items", return_value=mock_order) as mock_create_order, \
+         patch("app.repositories.product.product_repo.update_stock", new_callable=AsyncMock) as mock_update_stock, \
+         patch("app.repositories.cart.cart_repo.clear_cart", new_callable=AsyncMock) as mock_clear_cart, \
+         patch("app.repositories.order.order_repo.get_order_with_items", return_value=mock_order):
+
+        order_in = MockOrderCreate("Test Address", "Note")
+        result = await OrderService.create_order_from_cart(db_session, 1, order_in)
+
+        assert result == mock_order
+
+        # Verify order creation arguments
+        args = mock_create_order.call_args
+        assert args is not None
+        # args[0][1] is order_data
+        order_data = args[0][1]
+        assert order_data["total_amount"] == Decimal('400.00')
+        assert order_data["buyer_id"] == 1
+
+        # Verify stock updates
+        assert mock_update_stock.call_count == 2
+        mock_update_stock.assert_any_call(db_session, 1, -2)
+        mock_update_stock.assert_any_call(db_session, 2, -1)
+
+        # Verify cart cleared
+        mock_clear_cart.assert_called_once_with(db_session, 1)
+
+@pytest.mark.asyncio
+async def test_simulate_payment_success(db_session):
+    mock_order = MockOrder(1, 1, Decimal('100.00'), OrderStatus.PENDING, PaymentStatus.PENDING)
+    updated_order = MockOrder(1, 1, Decimal('100.00'), OrderStatus.PAID, PaymentStatus.COMPLETED)
+
+    with patch("app.repositories.order.order_repo.get_order_with_items", side_effect=[mock_order, updated_order]), \
+         patch("app.repositories.order.order_repo.update", return_value=updated_order) as mock_update:
+
+        result = await OrderService.simulate_payment(db_session, 1, 1)
+
+        assert result.status == OrderStatus.PAID
+        mock_update.assert_called_once()
+        assert mock_update.call_args[1]['obj_in']['status'] == OrderStatus.PAID
