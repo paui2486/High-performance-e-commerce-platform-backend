@@ -67,5 +67,20 @@ class ProductRepository(BaseRepository[Product]):
         result = await db.execute(stmt)
         return result.scalar_one_or_none() is not None
 
+    async def increase_stock(
+        self,
+        db: AsyncSession,
+        product_id: int,
+        quantity: int
+    ) -> None:
+        """原子增加庫存（取消訂單時歸還）。"""
+        stmt = (
+            update(Product)
+            .where(Product.id == product_id)
+            .values(stock_quantity=Product.stock_quantity + quantity)
+            .execution_options(synchronize_session=False)
+        )
+        await db.execute(stmt)
+
 
 product_repo = ProductRepository()

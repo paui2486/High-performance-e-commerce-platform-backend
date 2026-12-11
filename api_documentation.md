@@ -426,7 +426,12 @@
 *   **Endpoint:** `GET /orders/{order_id}`
 *   **說明:** 取得特定訂單的詳細資訊。
 *   **認證:** `Bearer <access_token>`
+*   **權限:**
+    *   `BUYER`：只能查看自己的訂單
+    *   `SELLER`：只能查看包含自己商品的訂單
+    *   `ADMIN`：可查看所有訂單
 *   **成功回應 (Success Response):** `200 OK` (同建立訂單成功後的回應)
+*   **錯誤回應:** `404 Not Found`：訂單不存在**或**無權限查看（刻意不回 403，避免以訂單 id 探測訂單是否存在）
 *   **範例 cURL:**
     ```bash
     curl -X GET "http://your-domain.com/orders/1" \
@@ -445,23 +450,42 @@
     -H "Authorization: Bearer your_access_token"
     ```
 
-### 5. 更新訂單狀態 (需要賣家權限)
+### 5. 更新訂單狀態 (需要賣家或管理員權限)
 
 *   **Endpoint:** `PUT /orders/{order_id}`
-*   **說明:** 賣家更新訂單的狀態 (例如：出貨)。
-*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER`)
-*   **請求主體 (Request Body):** `application/json`
+*   **說明:** 賣家或管理員推進訂單的出貨流程，或取消訂單。
+*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER` 或 `ADMIN`)
+*   **權限:**
+    *   `SELLER`：只能更新「所有商品都屬於自己」的訂單；含其他賣家商品的訂單回 `403`，需由管理員處理
+    *   `ADMIN`：可更新所有訂單
+*   **允許的狀態轉換:**
+
+    | 目前狀態 | 可變更為 |
+    |---|---|
+    | `paid` | `processing`、`cancelled` |
+    | `processing` | `shipped`、`cancelled` |
+    | `shipped` | `delivered` |
+    | `pending` | `cancelled` |
+    | `delivered`、`cancelled` | （終止狀態，不可變更） |
+
+    *   `pending → paid` 只能由買家透過 `POST /orders/{order_id}/pay` 完成。
+    *   取消訂單時會歸還庫存；若訂單已付款，`payment_status` 會變為 `refunded`。
+*   **請求主體 (Request Body):** `application/json`，**只接受 `status` 欄位**（狀態值為小寫）
     ```json
     {
-      "status": "SHIPPED",
-      "notes": "已於今日出貨"
+      "status": "shipped"
     }
     ```
 *   **成功回應 (Success Response):** `200 OK` (回傳更新後的訂單詳情)
+*   **錯誤回應:**
+    *   `404 Not Found`：訂單不存在或無權限
+    *   `403 Forbidden`：訂單含有其他賣家的商品
+    *   `409 Conflict`：不允許的狀態轉換，或訂單剛好被同時修改（請重新讀取後再試）
+    *   `422 Unprocessable Entity`：帶了 `status` 以外的欄位（例如 `payment_status`、`notes`）
 *   **範例 cURL:**
     ```bash
     curl -X PUT "http://your-domain.com/orders/1" \
     -H "Authorization: Bearer your_seller_access_token" \
     -H "Content-Type: application/json" \
-    -d '{"status": "SHIPPED"}'
+    -d '{"status": "shipped"}'
     ```

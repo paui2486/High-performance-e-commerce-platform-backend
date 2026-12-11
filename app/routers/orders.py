@@ -1,13 +1,12 @@
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.dependencies.auth import get_current_user, require_seller
+from app.dependencies.auth import get_current_user, require_seller_or_admin
 from app.routing import CommitBeforeResponseRoute
 from app.database import get_write_db, get_read_db
 from app.repositories.order import order_repo
-from app.schemas.order import Order, OrderCreate, OrderUpdate
+from app.schemas.order import Order, OrderCreate, OrderStatusUpdate
 from app.schemas.user import User
-from app.models.user import UserRole
 from app.services.order import order_service
 
 router = APIRouter(prefix="/orders", tags=["訂單"], route_class=CommitBeforeResponseRoute)
@@ -40,22 +39,8 @@ async def get_order(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_read_db)
 ):
-    """取得訂單詳情"""
-    order = await order_repo.get_order_with_items(db, order_id)
-    
-    if not order:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found"
-        )
-    
-    if current_user.role == UserRole.BUYER and order.buyer_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not enough permissions"
-        )
-    
-    return order
+    """取得訂單詳情（買家：自己的訂單；賣家：含自己商品的訂單；管理員：全部）"""
+    return await order_service.get_order_for_user(db, order_id, current_user)
 
 
 @router.post("/{order_id}/pay", response_model=Order)
@@ -71,20 +56,12 @@ async def pay_order(
 @router.put("/{order_id}", response_model=Order)
 async def update_order_status(
     order_id: int,
-    order_in: OrderUpdate,
-    current_user: User = Depends(require_seller),
+    order_in: OrderStatusUpdate,
+    current_user: User = Depends(require_seller_or_admin),
     db: AsyncSession = Depends(get_write_db)
 ):
-    """賣家更新訂單狀態"""
-    order = await order_repo.get_order_with_items(db, order_id)
-    
-    if not order:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Order not found"
-        )
-    
-    update_data = order_in.model_dump(exclude_unset=True)
-    updated_order = await order_repo.update(db, db_obj=order, obj_in=update_data)
-    
-    return await order_repo.get_order_with_items(db, updated_order.id)
+    """
+    賣家 / 管理員更新訂單狀態。
+    允許的轉換：paid → processing → shipped → delivered；pending / paid / processing → cancelled。
+    """
+    return await order_service.update_status_by_staff(db, order_id, current_user, order_in.status)

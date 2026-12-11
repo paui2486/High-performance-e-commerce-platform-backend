@@ -5,7 +5,38 @@ from app.repositories.order import order_repo
 from app.repositories.cart import cart_repo
 from app.repositories.product import product_repo
 from app.models.order import OrderStatus, PaymentStatus
+from app.models.user import UserRole
 from app.schemas.order import Order, OrderCreate
+from app.schemas.user import User
+
+
+# 賣家 / 管理員可執行的狀態轉換（from → 允許的 to）
+# 付款（PENDING → PAID）只能由買家經 /pay 完成，不在此表中。
+STAFF_TRANSITIONS = {
+    OrderStatus.PAID: {OrderStatus.PROCESSING, OrderStatus.CANCELLED},
+    OrderStatus.PROCESSING: {OrderStatus.SHIPPED, OrderStatus.CANCELLED},
+    OrderStatus.SHIPPED: {OrderStatus.DELIVERED},
+    OrderStatus.PENDING: {OrderStatus.CANCELLED},
+    # DELIVERED、CANCELLED 為終止狀態
+}
+
+
+def _not_found() -> HTTPException:
+    # 無權限與不存在一律回 404，避免以遞增的 order id 探測訂單是否存在
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+
+
+def _seller_ids(order) -> set:
+    return {item.product.seller_id for item in order.order_items}
+
+
+def can_view_order(order, user: User) -> bool:
+    """買家：自己的訂單；賣家：含有自己商品的訂單；管理員：全部。"""
+    if user.role == UserRole.ADMIN:
+        return True
+    if user.role == UserRole.SELLER:
+        return user.id in _seller_ids(order)
+    return order.buyer_id == user.id
 
 
 class OrderService:
@@ -82,24 +113,83 @@ class OrderService:
         order = await order_repo.get_order_with_items(db, order_id)
         
         if not order or order.buyer_id != user_id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Order not found"
-            )
+            raise _not_found()
         
-        if order.status != OrderStatus.PENDING:
+        paid = await order_repo.compare_and_set_status(
+            db, order_id,
+            expected_status=OrderStatus.PENDING,
+            new_status=OrderStatus.PAID,
+            new_payment_status=PaymentStatus.COMPLETED,
+        )
+        if not paid:
+            # 不是 PENDING（已付款、已取消，或剛好被同時取消）
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Order cannot be paid"
             )
         
-        update_data = {
-            "status": OrderStatus.PAID,
-            "payment_status": PaymentStatus.COMPLETED
-        }
-        
-        updated_order = await order_repo.update(db, db_obj=order, obj_in=update_data)
-        return await order_repo.get_order_with_items(db, updated_order.id)
+        return await order_repo.get_order_with_items(db, order_id)
+
+    @staticmethod
+    async def get_order_for_user(db: AsyncSession, order_id: int, user: User) -> Order:
+        order = await order_repo.get_order_with_items(db, order_id)
+        if not order or not can_view_order(order, user):
+            raise _not_found()
+        return order
+
+    @staticmethod
+    async def update_status_by_staff(
+        db: AsyncSession,
+        order_id: int,
+        user: User,
+        new_status: OrderStatus,
+    ) -> Order:
+        """
+        賣家 / 管理員更新訂單狀態。
+
+        - 賣家只能處理「所有商品都屬於自己」的訂單；含其他賣家商品的訂單回 403，需由管理員處理
+          （目前一筆訂單可能跨多個賣家，資料模型尚未支援依賣家拆單出貨）。
+        - 只允許 STAFF_TRANSITIONS 中的轉換，其餘回 409。
+        - 取消時歸還庫存；若已付款，付款狀態改為 REFUNDED。
+        """
+        order = await order_repo.get_order_with_items(db, order_id)
+        if not order or not can_view_order(order, user):
+            raise _not_found()
+
+        if user.role == UserRole.SELLER and _seller_ids(order) != {user.id}:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Order contains items from other sellers; only an admin can update it"
+            )
+
+        current = order.status
+        if new_status not in STAFF_TRANSITIONS.get(current, set()):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Invalid status transition: {current.value} -> {new_status.value}"
+            )
+
+        new_payment_status = None
+        if new_status == OrderStatus.CANCELLED and order.payment_status == PaymentStatus.COMPLETED:
+            new_payment_status = PaymentStatus.REFUNDED
+
+        changed = await order_repo.compare_and_set_status(
+            db, order_id,
+            expected_status=current,
+            new_status=new_status,
+            new_payment_status=new_payment_status,
+        )
+        if not changed:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order was modified concurrently, please retry"
+            )
+
+        if new_status == OrderStatus.CANCELLED:
+            for item in sorted(order.order_items, key=lambda i: i.product_id):
+                await product_repo.increase_stock(db, item.product_id, item.quantity)
+
+        return await order_repo.get_order_with_items(db, order_id)
 
 
 order_service = OrderService()

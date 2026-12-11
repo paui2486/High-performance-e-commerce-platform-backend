@@ -1,8 +1,8 @@
 from typing import List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, update
 from sqlalchemy.orm import selectinload
-from app.models.order import Order, OrderItem
+from app.models.order import Order, OrderItem, OrderStatus, PaymentStatus
 from app.repositories.base import BaseRepository
 import uuid
 
@@ -57,6 +57,32 @@ class OrderRepository(BaseRepository[Order]):
         
         result = await db.execute(query)
         return result.scalar_one_or_none()
+
+    async def compare_and_set_status(
+        self,
+        db: AsyncSession,
+        order_id: int,
+        expected_status: OrderStatus,
+        new_status: OrderStatus,
+        new_payment_status: Optional[PaymentStatus] = None,
+    ) -> bool:
+        """
+        原子性的狀態轉換：只有目前狀態仍是 expected_status 時才更新，成功回傳 True。
+
+        避免 read-modify-write 競態，例如買家付款與賣家取消同時發生時，
+        兩邊都讀到 PENDING，最後變成「狀態是已付款、庫存卻已被歸還」。
+        """
+        values = {"status": new_status}
+        if new_payment_status is not None:
+            values["payment_status"] = new_payment_status
+        stmt = (
+            update(Order)
+            .where(Order.id == order_id, Order.status == expected_status)
+            .values(**values)
+            .returning(Order.id)
+            .execution_options(synchronize_session=False)
+        )
+        return (await db.execute(stmt)).scalar_one_or_none() is not None
 
 
 order_repo = OrderRepository()

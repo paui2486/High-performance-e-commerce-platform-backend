@@ -1,4 +1,4 @@
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 from typing import List, Optional
 from decimal import Decimal
 from datetime import datetime
@@ -45,10 +45,19 @@ class OrderCreate(OrderBase):
     pass
 
 
-class OrderUpdate(BaseModel):
-    status: Optional[OrderStatus] = None
-    payment_status: Optional[PaymentStatus] = None
-    notes: Optional[str] = None
+class OrderStatusUpdate(BaseModel):
+    """
+    賣家 / 管理員更新訂單狀態。
+    只允許變更 status：payment_status 只能經由付款流程改變，notes 是買家填寫的內容。
+    多送其他欄位會回 422，而不是默默忽略。
+    """
+    model_config = ConfigDict(extra="forbid")
+
+    status: OrderStatus
+
+
+# 向後相容的別名
+OrderUpdate = OrderStatusUpdate
 
 
 class OrderInDB(OrderBase):

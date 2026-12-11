@@ -137,10 +137,33 @@ async def test_simulate_payment_success(db_session):
     updated_order = MockOrder(1, 1, Decimal('100.00'), OrderStatus.PAID, PaymentStatus.COMPLETED)
 
     with patch("app.repositories.order.order_repo.get_order_with_items", side_effect=[mock_order, updated_order]), \
-         patch("app.repositories.order.order_repo.update", return_value=updated_order) as mock_update:
+         patch("app.repositories.order.order_repo.compare_and_set_status", new_callable=AsyncMock, return_value=True) as mock_cas:
 
         result = await OrderService.simulate_payment(db_session, 1, 1)
 
         assert result.status == OrderStatus.PAID
-        mock_update.assert_called_once()
-        assert mock_update.call_args[1]['obj_in']['status'] == OrderStatus.PAID
+        mock_cas.assert_awaited_once_with(
+            db_session, 1,
+            expected_status=OrderStatus.PENDING,
+            new_status=OrderStatus.PAID,
+            new_payment_status=PaymentStatus.COMPLETED,
+        )
+
+
+@pytest.mark.asyncio
+async def test_simulate_payment_other_buyer_gets_404(db_session):
+    mock_order = MockOrder(1, 1, Decimal('100.00'), OrderStatus.PENDING, PaymentStatus.PENDING)
+    with patch("app.repositories.order.order_repo.get_order_with_items", return_value=mock_order):
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.simulate_payment(db_session, 1, user_id=2)
+    assert exc.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_simulate_payment_not_pending_or_concurrently_cancelled(db_session):
+    mock_order = MockOrder(1, 1, Decimal('100.00'), OrderStatus.PENDING, PaymentStatus.PENDING)
+    with patch("app.repositories.order.order_repo.get_order_with_items", return_value=mock_order), \
+         patch("app.repositories.order.order_repo.compare_and_set_status", new_callable=AsyncMock, return_value=False):
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.simulate_payment(db_session, 1, 1)
+    assert exc.value.status_code == 400
