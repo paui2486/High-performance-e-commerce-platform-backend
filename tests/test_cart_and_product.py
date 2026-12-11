@@ -54,8 +54,34 @@ async def test_take_cart_items_is_single_delete_returning():
     assert await cart_repo.take_cart_items(db, 7) == [(3, 2), (5, 1)]
     assert db.execute.await_count == 1
     sql = compiled(db.execute.call_args.args[0])
-    assert sql.startswith("DELETE FROM cart_items WHERE cart_items.user_id")
+    assert sql.startswith("DELETE FROM cart_items USING products WHERE cart_items.user_id")
+    # 只取出上架中的商品，下架商品留在購物車
+    assert "products.id = cart_items.product_id AND products.is_active IS true" in sql
     assert sql.endswith("RETURNING cart_items.product_id, cart_items.quantity")
+
+
+def _cart_row(id, product_id, quantity, **product_kw):
+    return SimpleNamespace(id=id, user_id=1, product_id=product_id, quantity=quantity,
+                           product=Product.model_validate(product(id=product_id, **product_kw), from_attributes=True))
+
+
+@pytest.mark.asyncio
+async def test_cart_lists_unavailable_items_and_totals_only_available():
+    """下架 / 庫存不足的商品不再被隱藏，而是標示出來；total_amount 只計可結帳的項目。"""
+    rows = [
+        _cart_row(1, 10, 2, price=Decimal("100.00"), stock_quantity=5),
+        _cart_row(2, 11, 1, price=Decimal("50.00"), is_active=False),
+        _cart_row(3, 12, 4, price=Decimal("10.00"), stock_quantity=3),
+    ]
+    with patch("app.services.cart.cart_repo.get_user_cart_items", AsyncMock(return_value=rows)):
+        cart = await cart_service.get_user_cart(AsyncMock(), 1)
+    got = [(i.product_id, i.available, i.unavailable_reason, i.subtotal) for i in cart.items]
+    assert got == [
+        (10, True, None, Decimal("200.00")),
+        (11, False, "inactive", Decimal("50.00")),
+        (12, False, "insufficient_stock", Decimal("40.00")),
+    ]
+    assert cart.total_amount == Decimal("200.00")
 
 
 @pytest.mark.asyncio

@@ -723,7 +723,31 @@ COMMIT;
 - 舊版從扣庫存（取得鎖）到 COMMIT 之間，還有 8 條 SQL 的來回。
 - 新版從鎖定到 COMMIT 只剩 3 條。
 
-**已知問題（既有，非本次引入）**：`GET /cart/` 會隱藏已下架商品，但下單會因為它回 400。使用者看不到、也無法從畫面移除該商品，結帳會卡住。需要讓購物車回應標示不可購買的項目，或讓結帳略過它們。
+**已知問題（既有，非本次引入）**：`GET /cart/` 會隱藏已下架商品，但下單會因為它回 400，使用者看不到也無法移除，結帳卡住 → 已修正，見 7.14。
+
+### 7.14 購物車與結帳對「下架商品」的處理不一致
+
+**重現**
+1. 購物車放入商品 10、11、12，然後把 12 下架。
+2. `GET /cart/` 只顯示 10、11，但 `POST /orders/` 回 400 `Product 'Product 12' is no longer available`。
+3. 使用者看不到 12，也無法從畫面移除，每次結帳都失敗。
+
+**修正原則**：購物車看到的內容，就是結帳會處理的內容。
+- `GET /cart/` 列出全部項目，每項加上 `available` 與 `unavailable_reason`（`inactive` / `insufficient_stock`）；`total_amount` 只計入可結帳的項目。
+- 結帳時略過下架商品，並把它留在購物車：`DELETE cart_items USING products … AND products.is_active` 只取出上架中的商品。SQL 數仍是 5 條；EXPLAIN 為 Nested Loop + `products_pkey` 查詢，27 筆購物車 0.47 ms。
+- 庫存不足仍回 400，但購物車已標示是哪個商品，使用者可以調整數量。
+- 只剩下架商品時回 400 `No available items in cart`，與 `Cart is empty` 區分（只在失敗路徑多查 1 條）。
+- 取出購物車與鎖定商品之間剛好被下架（極罕見）：400 並 rollback，購物車恢復，之後會顯示為 `inactive`。
+- 順手修正：`GET /cart/` 原本沒有 `ORDER BY`，列被更新或 rollback 後畫面順序會跳動。改為依加入順序（id）排列。
+
+**驗證**
+
+| 情境 | 結果 |
+|---|---|
+| 10、11、12（12 下架） | 購物車標示 12 為 `inactive`，`total_amount` 1,918.04；下單 200，訂單只含 10、11，金額 1,918.04，與購物車總額相同；12 的庫存未變，留在購物車且可移除 |
+| 只剩下架商品 | 400 `No available items in cart`，購物車不變 |
+| 庫存不足 | 購物車標示 `insufficient_stock`；下單 400，購物車不變；調整數量後下單 200 |
+| 回歸 | 每單 5.00 條 SQL、117 orders/s；搶購庫存 500 恰好售完、0 超賣、0 deadlock；下單 × 並發加入 30/30 保留；`GET /cart/` 1,123 RPS（基準 1,140） |
 
 ## 8. 驗收指標（建議）
 

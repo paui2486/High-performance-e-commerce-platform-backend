@@ -271,7 +271,11 @@
 ### 1. 取得購物車內容
 
 *   **Endpoint:** `GET /cart/`
-*   **說明:** 取得當前使用者的購物車內容。
+*   **說明:** 取得當前使用者的購物車內容，依加入順序排列。所有項目都會列出，包含目前無法結帳的項目：
+    *   `available`：是否可結帳。
+    *   `unavailable_reason`：`inactive`（商品已下架，結帳時略過並留在購物車，可自行移除）、
+        `insufficient_stock`（數量超過庫存，需調整數量才能結帳）。
+    *   `total_amount` 只計入 `available: true` 的項目，等於結帳成功時的訂單金額。
 *   **認證:** `Bearer <access_token>`
 *   **成功回應 (Success Response):** `200 OK`
     ```json
@@ -293,7 +297,9 @@
             "seller_id": 2,
             "is_active": true
           },
-          "subtotal": 1000.00
+          "subtotal": 1000.00,
+          "available": true,
+          "unavailable_reason": null
         }
       ],
       "total_amount": 1000.00
@@ -391,6 +397,7 @@
 
 *   **Endpoint:** `POST /orders/`
 *   **說明:** 從當前購物車的內容建立一張新訂單。下單時即扣除庫存。
+    已下架的商品不會進入訂單，會留在購物車（與 `GET /cart/` 的 `available: false` 一致）。
 *   **付款期限:** 訂單須在建立後 `ORDER_PAYMENT_TIMEOUT_MINUTES`（預設 30 分鐘）內付款，期限見回應的 `payment_deadline`。
     逾時未付款的訂單會被背景 job 自動取消（`status: cancelled`、`payment_status: failed`）並歸還庫存。
 *   **認證:** `Bearer <access_token>`
@@ -430,11 +437,12 @@
     ```
 *   **錯誤回應:**
     *   `400 Bad Request` `"Cart is empty"`
-    *   `400 Bad Request` `"Product '<name>' is no longer available"`：商品已下架或已刪除
+    *   `400 Bad Request` `"No available items in cart"`：購物車只剩已下架的商品
+    *   `400 Bad Request` `"Product '<name>' is no longer available"`：商品在結帳處理過程中剛好被下架（罕見），重試即可
     *   `400 Bad Request` `"Insufficient stock for product '<name>'"`：庫存不足（在商品列鎖定後判斷，結果即為最終結果）
     *   `409 Conflict` `"Stock changed while placing the order, please retry"`：防禦性檢查，正常不會發生
     *   任何錯誤都不會修改購物車與庫存（整筆交易 rollback）。下單成功時，購物車中進入訂單的商品會被移除；
-        下單期間並發加入的其他商品會留在購物車。
+        已下架的商品、下單期間並發加入的其他商品會留在購物車。
 *   **範例 cURL:**
     ```bash
     curl -X POST "http://your-domain.com/orders/" \

@@ -60,10 +60,14 @@ def _patch_create(cart, products, remaining=None, order=None):
     )
 
 
+def _patch_has_items(value):
+    return patch("app.repositories.cart.cart_repo.has_items", new_callable=AsyncMock, return_value=value)
+
+
 @pytest.mark.asyncio
 async def test_create_order_from_cart_empty(db_session):
     t, l, d, c = _patch_create([], {})
-    with t, l as lock, d as dec, c as create:
+    with t, l as lock, d as dec, c as create, _patch_has_items(False):
         with pytest.raises(HTTPException) as exc:
             await OrderService.create_order_from_cart(db_session, 1, MockOrderCreate("Test Address"))
     assert exc.value.status_code == 400
@@ -72,7 +76,20 @@ async def test_create_order_from_cart_empty(db_session):
 
 
 @pytest.mark.asyncio
-async def test_create_order_from_cart_inactive_product(db_session):
+async def test_create_order_from_cart_only_inactive_items(db_session):
+    """購物車只剩下架商品（take_cart_items 不取出它們）→ 400，與空購物車區分。"""
+    t, l, d, c = _patch_create([], {})
+    with t, l as lock, d, c as create, _patch_has_items(True):
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.create_order_from_cart(db_session, 1, MockOrderCreate("Test Address"))
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "No available items in cart"
+    lock.assert_not_awaited(); create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_order_from_cart_product_deactivated_after_take(db_session):
+    """取出購物車與鎖定商品之間剛好被下架 → 400 並 rollback（購物車恢復，之後會標示 unavailable）。"""
     t, l, d, c = _patch_create([(1, 1)], {1: _product(1, "Test Product", 10.0, 10, is_active=False)})
     with t, l, d as dec, c as create:
         with pytest.raises(HTTPException) as exc:

@@ -52,18 +52,21 @@ class OrderService:
     ) -> Order:
         """
         從購物車建立訂單。固定 5 條 SQL，與商品種類數無關（原本 10 + N 條）：
-          1. DELETE cart_items … RETURNING          讀取 + 鎖定 + 清空購物車
+          1. DELETE cart_items … USING products … RETURNING   讀取 + 鎖定 + 移除上架中的購物車項目
           2. SELECT products … ORDER BY id FOR UPDATE   依序鎖商品，取得權威的價格 / 庫存
           3. UPDATE products … FROM (VALUES …)      一次扣完所有庫存
           4. INSERT orders … RETURNING
           5. INSERT order_items … RETURNING
+        下架商品不會進入訂單，留在購物車（與 GET /cart/ 的 available=false、total_amount 一致）。
         任何檢查失敗都拋 HTTPException，get_db 會 rollback 整筆交易（購物車、庫存都恢復）。
         """
         cart = await cart_repo.take_cart_items(db, user_id)
         if not cart:
+            # 失敗路徑才多查一次，區分「空購物車」與「只剩下架商品」
+            has_items = await cart_repo.has_items(db, user_id)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Cart is empty"
+                detail="No available items in cart" if has_items else "Cart is empty"
             )
 
         quantities = dict(cart)  # (user_id, product_id) 唯一，不會重複
@@ -73,6 +76,7 @@ class OrderService:
         order_items_data = []
         for product_id, quantity in sorted(quantities.items()):
             product = products.get(product_id)
+            # 步驟 1 只取出上架商品；這裡仍不可用代表兩步之間剛好被下架（或刪除），rollback 後購物車會標示它
             if product is None or not product.is_active:
                 name = product.name if product else f"#{product_id}"
                 raise HTTPException(

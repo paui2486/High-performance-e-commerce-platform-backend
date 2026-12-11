@@ -14,23 +14,30 @@ class CartService:
         cart_items_with_subtotal = []
         total_amount = Decimal('0.00')
         
+        # 不再隱藏下架商品：原本隱藏後，結帳卻會因為它失敗，使用者看不到也無法移除，結帳卡住。
+        # 改為全部列出並標示是否可結帳；total_amount 只計入可結帳的項目。
         for item in cart_items:
-            if not item.product.is_active:
-                continue
-            
-            subtotal = item.product.price * item.quantity
-            
-            cart_item_schema = CartItemSchema(
+            product = item.product
+            if not product.is_active:
+                reason = "inactive"
+            elif product.stock_quantity < item.quantity:
+                reason = "insufficient_stock"
+            else:
+                reason = None
+
+            subtotal = product.price * item.quantity
+            cart_items_with_subtotal.append(CartItemSchema(
                 id=item.id,
                 user_id=item.user_id,
                 product_id=item.product_id,
                 quantity=item.quantity,
-                product=item.product,
-                subtotal=subtotal
-            )
-            
-            cart_items_with_subtotal.append(cart_item_schema)
-            total_amount += subtotal
+                product=product,
+                subtotal=subtotal,
+                available=reason is None,
+                unavailable_reason=reason,
+            ))
+            if reason is None:
+                total_amount += subtotal
         
         return Cart(items=cart_items_with_subtotal, total_amount=total_amount)
     
