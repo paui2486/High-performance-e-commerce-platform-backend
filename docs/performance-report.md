@@ -374,6 +374,111 @@ COMMIT;
 
 已知限制：一筆訂單可能跨多個賣家，但資料模型沒有「依賣家拆單」，因此跨賣家訂單只能由管理員處理；買家也還沒有自行取消訂單的 API。
 
+### 7.7 分層限流（Phase 2 ①）
+
+**設計**：兩層各司其職，不重複。
+
+| 層 | 位置 | key | 規則 | 擋什麼 |
+|---|---|---|---|---|
+| 1 | nginx `limit_req` / `limit_conn` | 來源 IP | 一般 API 100 r/s（burst 200）、同時 100 連線；`/api/v1/auth/` 另加 5 r/s（burst 20） | 洪水、爬蟲；被擋下的請求不會進 app |
+| 2 | app（Redis GCRA，`app/ratelimit.py`） | IP / 帳號 / 使用者 | 登入 20/min/IP（burst 10）；註冊 10/hr/IP（burst 5）；refresh 30/min/IP；下單 10/min/使用者（burst 5）；付款 20/min/使用者 | 業務語意的濫用：暴力破解、假帳號、惡意下單囤庫存 |
+| 2 | app（登入失敗計數） | 帳號（雜湊、不分大小寫） | 15 分鐘內失敗 5 次 → 暫停登入到視窗結束；成功登入清零 | 分散式暴力破解 / credential stuffing；鎖定期間不做 bcrypt，順便省 CPU |
+
+- nginx 門檻刻意放寬：電信 CGNAT、公司 NAT 會讓大量使用者共用同一個 IP。
+- GCRA 演算法：每個 key 只存一個時間戳，1 次 `EVALSHA`，沒有固定視窗在邊界放行 2 倍流量的問題，時間取 Redis `TIME`。
+- 429 回應一律帶 `Retry-After`。
+- **Redis 故障時 fail-open**（放行並計入 `redis_errors_total`）；token 黑名單維持 fail-closed（503）。
+- 壓測機或內部批次用 `docker/nginx-ratelimit-exempt.conf` 與 `RATE_LIMIT_EXEMPT_CIDRS` 豁免，預設不豁免任何來源。
+- 原本的 `app/utils/rate_limit.py` 從未掛上，而且同一秒內的請求在 sorted set 中互相覆蓋（member 都是同一個秒數），幾乎不計數。已刪除。
+
+**修正過程中發現的兩個問題**
+
+1. **client 可偽造來源 IP**。
+   - uvicorn 設 `--forwarded-allow-ips "*"` 時，取 `X-Forwarded-For` **最左邊**的值當 client IP。
+   - 但 nginx 用 `$proxy_add_x_forwarded_for` 把真實 IP **附加**在 client 自帶的值後面。
+   - 結果是 client 送 `X-Forwarded-For: 6.6.6.6`，app 就把 6.6.6.6 當成來源 IP，任何以 IP 為 key 的限流都能被繞過。
+   - 改為 `proxy_set_header X-Forwarded-For $remote_addr`（覆寫）。實測偽造後 app 看到的仍是真實 IP。
+2. **Redis client 沒有 socket timeout**。
+   - Redis 卡住時（實測以 `docker pause` 模擬），請求會無限期等待，fail-open / fail-closed 都來不及發生。
+   - 加上 0.5 秒 timeout 後：登入 1.8 秒仍成功，需要 token 的 API 0.5 秒回 503，商品列表不受影響（21 ms）。
+
+**驗證**
+
+| 情境 | 結果 |
+|---|---|
+| 偽造 `X-Forwarded-For: 6.6.6.6` | app 記錄的 client_ip = 真實 IP |
+| 同帳號連續錯誤密碼 | 第 1–5 次 401，第 6 次起 429（`Retry-After: 899`）；鎖定中正確密碼也 429；改大小寫或加空白無法繞過；其他帳號不受影響 |
+| 同 IP 40 個並發登入 | 10 個進到 bcrypt；nginx 擋 21 個、app 擋 9 個 |
+| 同使用者連續下單 8 次 | 前 5 次正常處理，第 6 次起 429 |
+| 單一 IP 以 50 users 灌商品列表（未豁免） | 每秒 6,268 個請求中 98% 由 nginx 回 429，`request_time=0.000`、未轉發 upstream |
+| Redis 停機 | 登入成功（fail-open）、需要 token 的 API 503（fail-closed）、商品列表正常；恢復後自動回復 |
+
+### 7.8 觀測性（Phase 2 ⑧）
+
+**內容**
+
+- **Prometheus 指標**（`app/observability/`，`GET /metrics`，nginx 不對外轉發）：
+  - HTTP：請求數、延遲 histogram、處理中請求數。`route` label 使用路由樣板，未匹配的請求一律為 `unmatched`，避免 label 數量爆炸。
+  - DB：每個路由的 SQL 次數與耗時（SQLAlchemy cursor event 加 contextvars，不必改任何 repository）、連線池使用中的連線數、取不到連線的次數。
+  - Redis 錯誤（依元件分類）、限流拒絕次數（依規則分類）、訂單狀態轉換次數。
+  - 支援 uvicorn 多 worker：使用 `PROMETHEUS_MULTIPROC_DIR`，容器啟動時清空該目錄。
+- **request id 全鏈路**：
+  - nginx 產生 `$request_id` → 傳給 app → 回應 header `X-Request-ID` → 寫進 nginx 與 app 兩邊的 JSON log。
+  - 未處理的例外改在 middleware 內處理，500 回應和錯誤堆疊都帶 request_id。原本是由外層的 `ServerErrorMiddleware` 處理，兩者都會遺失 request_id。
+- **JSON 結構化 log**：
+  - 慢請求（> `SLOW_REQUEST_MS`，預設 500 ms）以 WARNING 記錄，5xx 以 ERROR 記錄，都包含 route、status、耗時、SQL 次數與耗時、user_id、client_ip。
+  - 每個請求的 access log 預設關閉，原因見下方效能量測。
+- **nginx**：JSON access log 新增 `request_time`、`upstream_response_time`、`upstream_addr`、`limit_req` 欄位；`stub_status` 監聽 8080 port，只允許內網存取。
+- **PostgreSQL**：啟用 `pg_stat_statements`，`log_min_duration_statement=200ms`。
+- **健康檢查拆分**：
+  - `/health`（liveness）不檢查外部相依，避免 DB 抖動時被 orchestrator 誤殺重啟。
+  - `/health/ready`（readiness）檢查 DB 與 Redis，任一失敗回 503。
+- **連線池耗盡回 503 加 `Retry-After`**，原本是 500。
+- **觀測性堆疊** `docker/docker-compose.observability.yml`：
+  - Prometheus、Grafana（自動建立 18 個面板的 dashboard）、postgres / redis / nginx exporter。
+  - 10 條告警規則：instance down、5xx > 1%、p95 > 500 ms、連線池 > 80%、連線池 timeout、Redis 錯誤、暴力破解、每請求 SQL > 10、PG 連線、Redis 記憶體。
+- **fail fast**：原本每支 router 用 `try/except` 註冊，import 失敗只印一行，就在缺少整組 API 的狀態下照常啟動。已改為直接啟動失敗。
+- 登入的未預期錯誤不再把例外訊息（`detail=str(e)`）回給 client。
+
+![Grafana dashboard](images/grafana-overview.png)
+
+**效能開銷（同時段 A/B，單位 RPS）**
+
+| 端點（50 users） | A 上一版 | B 新版（預設） | C 新版 + 每請求 access log |
+|---|---|---|---|
+| /health | 7,773 | 7,659（−1.5%） | 5,798（−24%） |
+| 商品列表 | 1,336 | 1,357（+1.6%） | 1,205（−11%） |
+| 商品詳情 | 1,645 | 1,574（−4.3%） | 1,466（−7%） |
+| 購物車 | 1,318 | 1,211（−8.1%） | 1,144（−6%） |
+
+混合負載 800 users、交錯跑兩回合：
+
+| 回合 | 上一版 RPS | 新版 RPS |
+|---|---|---|
+| 1 | 788.9 | 783.1 |
+| 2 | 781.4 | 769.7 |
+
+- 吞吐量差距在 1–1.5% 內；兩個版本的 p99 本身就在 650–1,200 ms 之間波動。
+- 主要開銷來自「每個請求一行 JSON log」（序列化加 stdout 寫入），而 nginx 已有含 request_id 的 access log，所以 app 的 access log 預設關閉（`ACCESS_LOG=false`）。
+
+**觀測性立即找到的問題**
+
+1. **`POST /cart/items` 每個請求跑 6 條 SQL**，p95 359 ms，是最慢的路由，列為下一步優化目標。
+2. **所有路由花在 DB 的時間只占請求時間的 21–42%**：瓶頸在 app 的 CPU，跟 7.2 的分析一致。單純增加 DB 資源效果有限。
+3. **商品 62963 每次讀取都回 500**：
+   - 從 nginx log 的 request_id 一路追到 app 堆疊，原因是 DB 中價格為 0，而商品 schema 的「價格 > 0」驗證也套用在回應上。
+   - 這筆是壓測種子資料造成的，但 DB 層沒有 `CHECK (price > 0)`，任何繞過 API 寫入的資料都可能讓商品永遠讀不出來。
+4. **告警實測**：停掉 app2 → `AppInstanceDown` firing；讓 Redis 卡住後送出需要驗證的請求 → `RedisErrors{component="token_blacklist"}` firing。
+
+### 7.9 已知限制與後續
+
+- **🔴 Redis 使用 `allkeys-lru`**：記憶體滿時可能淘汰 token 黑名單和限流 key，**已登出的 token 會重新生效**。建議把安全狀態（黑名單、限流）與快取分到不同的 Redis，或改用 `noeviction` / `volatile-ttl`，並以 `RedisMemoryHigh` 告警監控。
+- 商品價格缺少 DB 層 `CHECK (price > 0)`（見 7.8 第 3 點）。
+- 待付款訂單會無限期佔住庫存，下單限流只能降低濫用速度，仍需要「逾時未付款自動取消」機制。
+- Redis 卡住時，登入要多等 1.5 秒（3 次呼叫各 0.5 秒 timeout）。可以加入 circuit breaker，連續失敗後短時間內直接跳過 Redis。
+- 要送出告警通知需要另外部署 Alertmanager（目前只能在 Prometheus Alerts 頁面查看）。
+- 正式環境應把容器 log 送到集中式系統（Loki / ELK）；容器重建後 `docker logs` 會消失。這次 A/B 測試時就遇到過。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
@@ -393,11 +498,25 @@ pip install locust httpx
 cd docker && docker compose up -d
 # 建表
 docker compose exec app1 alembic upgrade head
-# 建立測試帳號（docker/nginx.conf 已無限流，可直接走 nginx）
+
+# 壓測機與服務在同一台時，nginx 看到的來源是 docker bridge gateway（例：172.18.0.1）。
+# 壓測前把它加進兩層限流的豁免名單，否則註冊 / 登入 / 大量請求會被 429 擋下：
+echo "172.18.0.1 1;" > nginx-ratelimit-exempt.conf
+echo "RATE_LIMIT_EXEMPT_CIDRS=172.18.0.1/32" >> .env
+docker compose up -d app1 app2 nginx
+
+# 建立測試帳號
 python ../loadtest/create_users.py http://localhost 200
 # 逐 endpoint 壓測：run.sh <label> <UserClass> <users> <host> [secs]
 ../loadtest/run.sh list ProductList 50 http://localhost 25
 ../loadtest/run.sh login Login 50 http://localhost 25
 # 混合流量容量曲線
 for u in 100 300 500 800; do ../loadtest/run.sh mix_$u Browse $u http://localhost 40; done
+
+# 觀測性堆疊（Grafana http://localhost:3000、Prometheus http://localhost:9090）
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+docker compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+
+# 壓測結束後記得清空豁免名單
+git checkout nginx-ratelimit-exempt.conf
 ```

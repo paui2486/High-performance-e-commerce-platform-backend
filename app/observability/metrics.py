@@ -1,0 +1,79 @@
+"""
+Prometheus 指標。
+
+uvicorn 以 --workers N 啟動時，每個 worker 是獨立的 process，各自有一份記憶體中的計數器；
+Prometheus 抓 app:8000/metrics 只會打到其中一個 worker，數字會跳來跳去。
+設定環境變數 PROMETHEUS_MULTIPROC_DIR 後，prometheus_client 改把數值寫到該目錄的 mmap 檔，
+/metrics 輸出時彙總所有 worker。該目錄必須在 process 啟動前清空（見 docker/Dockerfile 的 CMD）。
+
+label 只放基數有限的值：route 是路由樣板（/api/v1/products/{product_id}），不是實際路徑，
+未匹配任何路由的請求一律標為 "unmatched"，避免掃描器打出無限多種 label 撐爆 Prometheus。
+"""
+import os
+
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    REGISTRY,
+    CollectorRegistry,
+    Counter,
+    Gauge,
+    Histogram,
+    generate_latest,
+)
+
+_MULTIPROC_DIR = os.environ.get("PROMETHEUS_MULTIPROC_DIR")
+if _MULTIPROC_DIR:
+    # 未經 Dockerfile CMD 啟動（例如本機直接跑 uvicorn / pytest）時目錄可能不存在
+    os.makedirs(_MULTIPROC_DIR, exist_ok=True)
+
+LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0)
+
+# ---- HTTP ------------------------------------------------------------------
+HTTP_REQUESTS = Counter(
+    "http_requests_total", "HTTP requests", ["method", "route", "status"]
+)
+HTTP_LATENCY = Histogram(
+    "http_request_duration_seconds", "HTTP request latency", ["method", "route"],
+    buckets=LATENCY_BUCKETS,
+)
+HTTP_IN_PROGRESS = Gauge(
+    "http_requests_in_progress", "HTTP requests being processed", multiprocess_mode="livesum"
+)
+
+# ---- Database --------------------------------------------------------------
+DB_QUERIES = Counter(
+    "db_queries_total", "SQL statements executed, by HTTP route", ["route"]
+)
+DB_QUERY_SECONDS = Counter(
+    "db_query_seconds_total", "Time spent executing SQL statements, by HTTP route", ["route"]
+)
+DB_POOL_IN_USE = Gauge(
+    "db_pool_connections_in_use", "DB connections checked out of the pool", multiprocess_mode="livesum"
+)
+DB_POOL_TIMEOUTS = Counter(
+    "db_pool_timeouts_total", "Requests that could not get a DB connection within DB_POOL_TIMEOUT"
+)
+
+# ---- Redis / rate limiting -------------------------------------------------
+REDIS_ERRORS = Counter(
+    "redis_errors_total", "Redis errors, by component", ["component"]
+)
+RATE_LIMITED = Counter(
+    "rate_limit_rejections_total", "Requests rejected by the application rate limiter", ["limit"]
+)
+
+# ---- Business --------------------------------------------------------------
+ORDER_TRANSITIONS = Counter(
+    "order_status_transitions_total", "Order status transitions", ["from_status", "to_status"]
+)
+
+
+def render() -> tuple[bytes, str]:
+    if _MULTIPROC_DIR:
+        from prometheus_client import multiprocess
+
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+    else:
+        registry = REGISTRY
+    return generate_latest(registry), CONTENT_TYPE_LATEST

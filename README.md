@@ -23,7 +23,28 @@ docker-compose exec app1 alembic upgrade head
 
 4. 訪問：
 - API 文件: http://localhost/docs
-- 健康檢查: http://localhost/health
+- 健康檢查: http://localhost/health（liveness）、http://localhost/health/ready（readiness，檢查 DB 與 Redis）
+
+5.（選用）啟動監控堆疊：Prometheus + Grafana + exporters
+```bash
+docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+```
+- Grafana: http://localhost:3000（admin / `.env` 的 `GRAFANA_ADMIN_PASSWORD`），內建「E-commerce Backend Overview」dashboard
+- Prometheus: http://localhost:9090（告警規則：`docker/observability/alerts.yml`）
+- 只綁定 127.0.0.1；app 的 `/metrics` 不經 nginx 對外
+
+### 限流與 log 設定
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `RATE_LIMIT_ENABLED` | `true` | 應用層限流開關 |
+| `RATE_LIMIT_EXEMPT_CIDRS` | 空 | 不受應用層限流的網段（例：壓測機）；nginx 層豁免設定在 `docker/nginx-ratelimit-exempt.conf` |
+| `LOG_LEVEL` | `INFO` | |
+| `LOG_FORMAT` | `json` | `json` 或 `text` |
+| `ACCESS_LOG` | `false` | 每個請求一行 app access log（慢請求與 5xx 永遠記錄）；高流量下開啟約降低 6–24% 吞吐量 |
+| `SLOW_REQUEST_MS` | `500` | 慢請求門檻 |
+| `REDIS_SOCKET_TIMEOUT` | `0.5` | Redis 指令逾時（秒） |
 
 ### 方式二：本地開發
 

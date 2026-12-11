@@ -1,3 +1,4 @@
+import logging
 from typing import Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, status, Form
 from fastapi.security import HTTPAuthorizationCredentials
@@ -13,6 +14,7 @@ from app.dependencies.auth import (
     load_user,
     revoke_token,
 )
+from app import ratelimit
 from app.repositories.user import user_repo
 from app.routing import CommitBeforeResponseRoute
 from app.schemas.user import UserCreate, User, Token
@@ -23,6 +25,8 @@ from app.utils.security import (
     create_refresh_token,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/auth", tags=["認證"], route_class=CommitBeforeResponseRoute)
 
 
@@ -30,7 +34,7 @@ class LogoutRequest(BaseModel):
     refresh_token: Optional[str] = None
 
 
-@router.post("/register", response_model=User)
+@router.post("/register", response_model=User, dependencies=[ratelimit.limit_per_ip(ratelimit.REGISTER_PER_IP)])
 async def register(
     user_in: UserCreate,
     db: AsyncSession = Depends(get_write_db)
@@ -69,18 +73,25 @@ async def register(
     return user
 
 
-@router.post("/login", response_model=Token)
+@router.post("/login", response_model=Token, dependencies=[ratelimit.limit_per_ip(ratelimit.LOGIN_PER_IP)])
 async def login(
     username: str = Form(...),
     password: str = Form(...),
     db: AsyncSession = Depends(get_read_db)
 ):
-    """使用者登入"""
+    """
+    使用者登入。
+    限流：同一 IP 每分鐘 20 次（nginx 另有更寬的 per-IP 上限）；
+    同一帳號 15 分鐘內失敗 5 次即暫停登入，直到視窗結束（不論來源 IP）。
+    """
+    # 失敗次數已達上限：直接 429，不查 DB、不做 bcrypt
+    await ratelimit.check_login_allowed(username)
     try:
         # 查找使用者
         user = await user_repo.get_by_username(db, username=username)
         
         if not user:
+            await ratelimit.record_login_failure(username)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Incorrect username or password",
@@ -96,6 +107,7 @@ async def login(
 
         # 驗證密碼（在 threadpool 執行，不阻塞 event loop）
         if not await verify_password_async(password, hashed_password):
+            await ratelimit.record_login_failure(username)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Incorrect username or password",
@@ -109,6 +121,8 @@ async def login(
                 detail="Inactive user"
             )
         
+        await ratelimit.clear_login_failures(username)
+
         # 生成 tokens
         access_token = create_access_token(subject=user_id)
         refresh_token = create_refresh_token(subject=user_id)
@@ -121,17 +135,16 @@ async def login(
     
     except HTTPException:
         raise
-    except Exception as e:
-        print(f"Login error: {e}")
-        import traceback
-        traceback.print_exc()
+    except Exception:
+        # 不把例外訊息回給 client（可能含 SQL、內部主機名稱）；完整堆疊寫進 log，以 request_id 對照
+        logger.exception("Login failed with unexpected error")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(e)
+            detail="Internal server error"
         )
 
 
-@router.post("/refresh", response_model=Token)
+@router.post("/refresh", response_model=Token, dependencies=[ratelimit.limit_per_ip(ratelimit.REFRESH_PER_IP)])
 async def refresh_token(
     credentials: HTTPAuthorizationCredentials = Depends(bearer),
 ):

@@ -5,7 +5,8 @@ services:
     ports:
       - "80:80"
     volumes:
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx-ratelimit-exempt.conf:/etc/nginx/ratelimit-exempt.conf:ro
     depends_on:
       - app1
       - app2
@@ -26,6 +27,8 @@ services:
       - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
       - REDIS_HOST=redis
       - DEBUG=false
+      - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
     depends_on:
       - postgres_master
       - redis
@@ -46,6 +49,8 @@ services:
       - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
       - REDIS_HOST=redis
       - DEBUG=false
+      - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
     depends_on:
       - postgres_master
       - redis
@@ -55,6 +60,18 @@ services:
 
   postgres_master:
     image: postgres:15
+    # pg_stat_statements：彙總每種 SQL 的呼叫次數與耗時，找出最耗資源的查詢
+    # log_min_duration_statement：超過 200 ms 的 SQL 寫進 log
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      - -c
+      - log_min_duration_statement=200
+      - -c
+      - track_io_timing=on
     environment:
       - POSTGRES_DB=ecommerce
       - POSTGRES_USER=postgres

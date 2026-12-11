@@ -1,0 +1,81 @@
+# 告警規則。門檻依目前壓測結果訂定（見 docs/performance-report.md），調整部署規模後請一併檢視。
+# 要送出通知需另外部署 Alertmanager；未部署時仍可在 Prometheus 的 Alerts 頁面看到觸發狀態。
+groups:
+  - name: ecommerce-app
+    rules:
+      - alert: AppInstanceDown
+        expr: up{job="app"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} 無法抓取 /metrics"
+
+      - alert: High5xxRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_requests_total[5m])), 1) > 0.01
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "5xx 比例超過 1%（目前 {{ $value | humanizePercentage }}）"
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, route) (rate(http_request_duration_seconds_bucket{route!~"/api/v1/auth/(login|register)"}[5m]))
+          ) > 0.5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.route }} p95 超過 500 ms（目前 {{ $value | humanizeDuration }}）"
+
+      # 每個容器 2 workers × (DB_POOL_SIZE 10 + DB_MAX_OVERFLOW 10) = 40 條連線
+      - alert: DbPoolNearlyExhausted
+        expr: sum by (instance) (db_pool_connections_in_use) / 40 > 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} DB 連線池使用率超過 80%"
+
+      - alert: DbPoolTimeouts
+        expr: sum(increase(db_pool_timeouts_total[5m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "有請求因取不到 DB 連線而回 503"
+
+      - alert: RedisErrors
+        expr: sum by (component) (increase(redis_errors_total[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis 錯誤（{{ $labels.component }}）；token_blacklist 錯誤會讓已登入請求回 503"
+
+      - alert: LoginBruteForceSuspected
+        expr: sum(increase(rate_limit_rejections_total{limit="login_account"}[10m])) > 50
+        labels: {severity: warning}
+        annotations:
+          summary: "10 分鐘內超過 50 次帳號登入鎖定，疑似暴力破解 / credential stuffing"
+
+      - alert: SlowQueriesPerRequest
+        expr: |
+          sum by (route) (rate(db_queries_total[10m]))
+            / (sum by (route) (rate(http_requests_total[10m])) > 0) > 10
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.route }} 平均每個請求超過 10 條 SQL，疑似 N+1 查詢"
+
+  - name: ecommerce-infra
+    rules:
+      - alert: PostgresConnectionsHigh
+        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.85
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "PostgreSQL 連線數超過 max_connections 的 85%"
+
+      - alert: RedisMemoryHigh
+        expr: redis_memory_used_bytes / redis_memory_max_bytes > 0.9 and redis_memory_max_bytes > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis 記憶體使用超過 maxmemory 90%（allkeys-lru 會開始淘汰黑名單 / 限流 key）"

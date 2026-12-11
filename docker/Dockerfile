@@ -44,11 +44,12 @@ EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
     CMD curl -f http://localhost:8000/health || exit 1
 
-# 使用 Uvicorn 啟動（更簡單穩定）
-CMD ["uvicorn", "app.main:app", \
-     "--host", "0.0.0.0", \
-     "--port", "8000", \
-     "--workers", "2", \
-     "--log-level", "info", \
-     "--proxy-headers", \
-     "--forwarded-allow-ips", "*"]
+# Prometheus 多 worker 模式：各 worker 把指標寫到這個目錄，/metrics 彙總輸出。
+# 目錄必須在 worker 啟動前清空，否則會殘留上一次執行（已結束 process）的數值。
+ENV PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
+
+# 使用 Uvicorn 啟動
+# --no-access-log：access log 改由 app 的 ObservabilityMiddleware 以 JSON 輸出（含 route、DB 統計、request_id）
+# --forwarded-allow-ips "*"：app 容器不對外開 port，只有 nginx 連得到；
+#   nginx 以 $remote_addr 覆寫 X-Forwarded-For（見 docker/nginx.conf），client 無法偽造來源 IP
+CMD ["sh", "-c", "rm -rf \"$PROMETHEUS_MULTIPROC_DIR\" && mkdir -p \"$PROMETHEUS_MULTIPROC_DIR\" && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --log-level info --no-access-log --proxy-headers --forwarded-allow-ips '*'"]

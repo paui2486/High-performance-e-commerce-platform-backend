@@ -1,23 +1,38 @@
+import asyncio
+import logging
+import time
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from contextlib import asynccontextmanager
-import time
+from fastapi.responses import JSONResponse, Response
+from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.config import get_settings
-from app.database import write_engine, read_engine
+from app.database import ReadSessionLocal, engine, redis_client
+from app.observability.db import instrument_engine
+from app.observability.log import setup_logging
+from app.observability.metrics import DB_POOL_TIMEOUTS, render as render_metrics
+from app.observability.middleware import ObservabilityMiddleware
+from app.routers import auth, cart, orders, products
 
 settings = get_settings()
+setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
+logger = logging.getLogger("app")
+
+instrument_engine(engine)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """應用程式生命週期管理"""
-    print("🚀 Starting E-commerce Platform...")
+    logger.info("Starting %s %s", settings.APP_NAME, settings.APP_VERSION)
     yield
-    print("🔄 Shutting down E-commerce Platform...")
-    await write_engine.dispose()
-    await read_engine.dispose()
+    logger.info("Shutting down")
+    await engine.dispose()
+    await redis_client.aclose()
 
 
 app = FastAPI(
@@ -35,14 +50,34 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# 最後加入 = 最外層：計時涵蓋 CORS 與所有路由處理
+app.add_middleware(
+    ObservabilityMiddleware,
+    access_log=settings.ACCESS_LOG,
+    slow_request_ms=settings.SLOW_REQUEST_MS,
+    debug=settings.DEBUG,
+)
+
+
+@app.exception_handler(PoolTimeoutError)
+async def pool_timeout_handler(request: Request, exc: PoolTimeoutError):
+    """連線池在 DB_POOL_TIMEOUT 秒內取不到連線：回 503 讓 client 稍後重試，而不是 500。"""
+    DB_POOL_TIMEOUTS.inc()
+    logger.warning("DB connection pool exhausted: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Service temporarily overloaded, please retry"},
+        headers={"Retry-After": "1"},
+    )
 
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    """全域例外處理器"""
-    import traceback
-    print(f"Global exception: {exc}")
-    print(traceback.format_exc())
+    """
+    最後防線。一般請求的未捕捉例外由 ObservabilityMiddleware 處理（帶 request_id）；
+    只有發生在該 middleware 之外的例外才會到這裡。
+    """
+    logger.error("Unhandled exception", exc_info=exc)
     return JSONResponse(
         status_code=500,
         content={
@@ -64,7 +99,7 @@ async def root():
 
 @app.get("/health")
 async def health_check():
-    """健康檢查端點"""
+    """Liveness：process 活著、event loop 有在跑。不檢查外部相依，避免 DB 抖動時被 orchestrator 誤殺重啟。"""
     return {
         "status": "healthy",
         "timestamp": time.time(),
@@ -72,63 +107,36 @@ async def health_check():
     }
 
 
-# ============================================================================
-# 註冊路由
-# ============================================================================
-print("開始註冊路由...")
-
-try:
-    from app.routers import auth
-    app.include_router(auth.router, prefix="/api/v1")
-    print("✓ 已註冊 auth 路由")
-except Exception as e:
-    print(f"✗ 無法註冊 auth 路由: {e}")
-    import traceback
-    traceback.print_exc()
-
-try:
-    from app.routers import products
-    app.include_router(products.router, prefix="/api/v1")
-    print("✓ 已註冊 products 路由")
-except Exception as e:
-    print(f"✗ 無法註冊 products 路由: {e}")
-    import traceback
-    traceback.print_exc()
-
-try:
-    from app.routers import cart
-    app.include_router(cart.router, prefix="/api/v1")
-    print("✓ 已註冊 cart 路由")
-except Exception as e:
-    print(f"✗ 無法註冊 cart 路由: {e}")
-    import traceback
-    traceback.print_exc()
-
-try:
-    from app.routers import orders
-    app.include_router(orders.router, prefix="/api/v1")
-    print("✓ 已註冊 orders 路由")
-except Exception as e:
-    print(f"✗ 無法註冊 orders 路由: {e}")
-    import traceback
-    traceback.print_exc()
+async def _check_db() -> None:
+    async with ReadSessionLocal() as db:
+        await db.execute(text("SELECT 1"))
 
 
-@app.on_event("startup")
-async def startup_event():
-    """啟動時顯示所有路由"""
-    print("\n" + "="*60)
-    print("📋 已註冊的 API 路由：")
-    print("="*60)
-    api_routes = []
-    for route in app.routes:
-        if hasattr(route, "methods") and hasattr(route, "path"):
-            if "/api/" in route.path:
-                methods = ",".join(route.methods)
-                api_routes.append(f"  {methods:8} {route.path}")
-                print(f"  {methods:8} {route.path}")
-    
-    if not api_routes:
-        print("  ⚠️  警告：未註冊任何 API 路由！")
-    
-    print("="*60 + "\n")
+@app.get("/health/ready")
+async def readiness_check():
+    """Readiness：DB 與 Redis 都可用才回 200，供負載平衡器 / k8s 決定是否導流量進來。"""
+    checks = {}
+    for name, probe in (("database", _check_db), ("redis", redis_client.ping)):
+        try:
+            await asyncio.wait_for(probe(), timeout=2)
+            checks[name] = "ok"
+        except Exception as exc:  # 探測失敗（含逾時）一律視為不可用
+            checks[name] = f"error: {type(exc).__name__}"
+    ready = all(v == "ok" for v in checks.values())
+    if not ready:
+        logger.warning("Readiness check failed", extra={"fields": {"checks": checks}})
+    return JSONResponse(status_code=200 if ready else 503,
+                        content={"status": "ready" if ready else "not_ready", "checks": checks})
+
+
+@app.get("/metrics", include_in_schema=False)
+async def metrics():
+    """Prometheus 抓取端點。nginx 不對外轉發此路徑，只有內部網路的 Prometheus 能存取。"""
+    body, content_type = render_metrics()
+    return Response(content=body, media_type=content_type)
+
+
+# 註冊路由。任何一支 router import 失敗就讓啟動失敗（fail fast），
+# 而不是缺了整組 API 仍然回報 healthy 上線。
+for module in (auth, products, cart, orders):
+    app.include_router(module.router, prefix="/api/v1")

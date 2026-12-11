@@ -29,14 +29,28 @@ class Settings(BaseSettings):
     REDIS_PORT: int = 6379
     REDIS_PASSWORD: Optional[str] = None
     REDIS_DB: int = 0
+    # Redis 指令正常在 1 ms 內完成。沒有 timeout 時，Redis 卡住（網路分割、慢指令阻塞）會讓請求無限期等待，
+    # fail-open / fail-closed 都來不及發生，請求在 app 內堆積直到整個服務不可用。
+    REDIS_SOCKET_TIMEOUT: float = 0.5
+    REDIS_CONNECT_TIMEOUT: float = 0.5
     
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     JWT_REFRESH_TOKEN_EXPIRE_DAYS: int = 7
     
-    RATE_LIMIT_REQUESTS: int = 100
-    RATE_LIMIT_WINDOW: int = 60
+    # 應用層限流（app/ratelimit.py）。nginx 另有 per-IP 限流（docker/nginx.conf）。
+    RATE_LIMIT_ENABLED: bool = True
+    # 不受應用層限流的來源網段（逗號分隔 CIDR），例如壓測機、內部健康檢查。預設不豁免任何來源。
+    RATE_LIMIT_EXEMPT_CIDRS: str = ""
+
+    # 觀測性
+    LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: str = "json"          # json | text
+    # 每個請求一行 app access log。實測在 1,000+ RPS 下吞吐量降 6–24%（JSON 序列化 + stdout 寫入），
+    # 且 nginx 已有含 request_id 的 access log，因此預設關閉；慢請求與 5xx 永遠會記錄。
+    ACCESS_LOG: bool = False
+    SLOW_REQUEST_MS: float = 500.0    # 超過此值的請求以 WARNING 記錄
     
     # 每個 uvicorn worker 各自擁有一個 pool，總連線數 =
     #   容器數 × workers × (DB_POOL_SIZE + DB_MAX_OVERFLOW)

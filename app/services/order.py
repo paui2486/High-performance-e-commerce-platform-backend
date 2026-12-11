@@ -6,6 +6,7 @@ from app.repositories.cart import cart_repo
 from app.repositories.product import product_repo
 from app.models.order import OrderStatus, PaymentStatus
 from app.models.user import UserRole
+from app.observability.metrics import ORDER_TRANSITIONS
 from app.schemas.order import Order, OrderCreate
 from app.schemas.user import User
 
@@ -127,6 +128,7 @@ class OrderService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Order cannot be paid"
             )
+        ORDER_TRANSITIONS.labels(OrderStatus.PENDING.value, OrderStatus.PAID.value).inc()
         
         return await order_repo.get_order_with_items(db, order_id)
 
@@ -184,6 +186,7 @@ class OrderService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Order was modified concurrently, please retry"
             )
+        ORDER_TRANSITIONS.labels(current.value, new_status.value).inc()
 
         if new_status == OrderStatus.CANCELLED:
             for item in sorted(order.order_items, key=lambda i: i.product_id):

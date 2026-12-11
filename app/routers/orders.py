@@ -1,6 +1,7 @@
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
+from app import ratelimit
 from app.dependencies.auth import get_current_user, require_seller_or_admin
 from app.routing import CommitBeforeResponseRoute
 from app.database import get_write_db, get_read_db
@@ -12,7 +13,7 @@ from app.services.order import order_service
 router = APIRouter(prefix="/orders", tags=["訂單"], route_class=CommitBeforeResponseRoute)
 
 
-@router.post("/", response_model=Order)
+@router.post("/", response_model=Order, dependencies=[ratelimit.limit_per_user(ratelimit.ORDER_CREATE_PER_USER)])
 async def create_order(
     order_in: OrderCreate,
     current_user: User = Depends(get_current_user),
@@ -43,7 +44,7 @@ async def get_order(
     return await order_service.get_order_for_user(db, order_id, current_user)
 
 
-@router.post("/{order_id}/pay", response_model=Order)
+@router.post("/{order_id}/pay", response_model=Order, dependencies=[ratelimit.limit_per_user(ratelimit.ORDER_PAY_PER_USER)])
 async def pay_order(
     order_id: int,
     current_user: User = Depends(get_current_user),

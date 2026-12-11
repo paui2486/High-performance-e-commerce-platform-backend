@@ -20,6 +20,8 @@ from redis.exceptions import RedisError
 
 from app.database import ReadSessionLocal, redis_client
 from app.models.user import UserRole
+from app.observability import context as request_context
+from app.observability.metrics import REDIS_ERRORS
 from app.repositories.user import user_repo
 from app.schemas.user import User
 from app.utils.security import decode_token
@@ -57,6 +59,7 @@ async def is_token_revoked(payload: dict, token: str) -> bool:
     try:
         return bool(await redis_client.exists(_BLACKLIST_KEY.format(_token_id(payload, token))))
     except RedisError as exc:
+        REDIS_ERRORS.labels("token_blacklist").inc()
         logger.error("Token blacklist lookup failed: %s", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -79,6 +82,7 @@ async def load_user(user_id: int) -> Optional[User]:
         if cached:
             return User.model_validate_json(cached)
     except RedisError as exc:
+        REDIS_ERRORS.labels("user_cache").inc()
         logger.warning("User cache read failed, falling back to DB: %s", exc)
 
     # 只在快取未命中時取用連線，且查完立即歸還，不佔用到請求結束
@@ -91,6 +95,7 @@ async def load_user(user_id: int) -> Optional[User]:
     try:
         await redis_client.set(key, user.model_dump_json(), ex=USER_CACHE_TTL)
     except RedisError as exc:
+        REDIS_ERRORS.labels("user_cache").inc()
         logger.warning("User cache write failed: %s", exc)
     return user
 
@@ -112,6 +117,7 @@ async def get_current_user(
     user = await load_user(payload["sub"])
     if user is None or not user.is_active:
         raise _credentials_exception()
+    request_context.set_user_id(user.id)  # 讓 access log / 錯誤 log 帶上 user_id
     return user
 
 

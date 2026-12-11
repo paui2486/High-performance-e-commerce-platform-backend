@@ -57,7 +57,9 @@ redis_client = redis.Redis(
     port=settings.REDIS_PORT,
     password=settings.REDIS_PASSWORD if settings.REDIS_PASSWORD else None,
     db=settings.REDIS_DB,
-    decode_responses=True
+    decode_responses=True,
+    socket_timeout=settings.REDIS_SOCKET_TIMEOUT,
+    socket_connect_timeout=settings.REDIS_CONNECT_TIMEOUT,
 )
 
 
