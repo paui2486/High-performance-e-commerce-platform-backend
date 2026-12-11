@@ -20,7 +20,7 @@ class Product(BaseModel):
     cart_items = relationship("CartItem", back_populates="product")
 
     __table_args__ = (
-        # 最後一道防線：庫存不可為負（扣減邏輯見 ProductRepository.decrease_stock）
+        # 最後一道防線：庫存不可為負（扣減邏輯見 ProductRepository.decrease_stock_bulk）
         CheckConstraint("stock_quantity >= 0", name="ck_products_stock_non_negative"),
         # 價格必須為正：API schema 之外的寫入（批次匯入、手動 SQL、其他服務）也受約束
         CheckConstraint("price > 0", name="ck_products_price_positive"),

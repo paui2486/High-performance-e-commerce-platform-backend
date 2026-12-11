@@ -48,22 +48,38 @@ async def test_clear_cart_is_single_delete():
 
 
 @pytest.mark.asyncio
-async def test_clear_cart_for_order_deletes_only_locked_rows():
+async def test_take_cart_items_is_single_delete_returning():
     db = AsyncMock()
-    await cart_repo.clear_cart(db, 7, item_ids=[3, 4])
+    db.execute.return_value = MagicMock(all=lambda: [(3, 2), (5, 1)])
+    assert await cart_repo.take_cart_items(db, 7) == [(3, 2), (5, 1)]
+    assert db.execute.await_count == 1
     sql = compiled(db.execute.call_args.args[0])
-    assert "cart_items.user_id = %(user_id_1)s" in sql and "cart_items.id IN" in sql
+    assert sql.startswith("DELETE FROM cart_items WHERE cart_items.user_id")
+    assert sql.endswith("RETURNING cart_items.product_id, cart_items.quantity")
 
 
 @pytest.mark.asyncio
-async def test_order_reads_cart_with_row_lock():
+async def test_lock_for_order_locks_in_id_order():
+    from app.repositories.product import product_repo
     db = AsyncMock()
     db.execute.return_value = MagicMock()
     db.execute.return_value.scalars.return_value.all.return_value = []
-    await cart_repo.get_user_cart_items(db, 1, for_update=True)
-    assert "FOR UPDATE OF cart_items" in compiled(db.execute.call_args.args[0])
-    await cart_repo.get_user_cart_items(db, 1)
-    assert "FOR UPDATE" not in compiled(db.execute.call_args.args[0])
+    await product_repo.lock_for_order(db, [9, 3])
+    assert compiled(db.execute.call_args.args[0]).endswith("ORDER BY products.id FOR UPDATE")
+
+
+@pytest.mark.asyncio
+async def test_decrease_stock_bulk_is_single_guarded_update():
+    from app.repositories.product import product_repo
+    db = AsyncMock()
+    db.execute.return_value = MagicMock(all=lambda: [(3, 8), (9, 0)])
+    assert await product_repo.decrease_stock_bulk(db, {9: 1, 3: 2}) == {3: 8, 9: 0}
+    assert db.execute.await_count == 1
+    sql = compiled(db.execute.call_args.args[0])
+    assert "FROM (VALUES" in sql
+    assert "products.stock_quantity >= v.qty" in sql
+    assert "stock_quantity=(products.stock_quantity - v.qty)" in sql
+    assert "RETURNING products.id, products.stock_quantity" in sql
 
 
 @pytest.mark.asyncio

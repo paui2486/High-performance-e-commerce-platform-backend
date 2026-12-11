@@ -1,4 +1,4 @@
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.dialects.postgresql import insert
@@ -11,23 +11,30 @@ class CartRepository(BaseRepository[CartItem]):
     def __init__(self):
         super().__init__(CartItem)
     
-    async def get_user_cart_items(
-        self, db: AsyncSession, user_id: int, for_update: bool = False
-    ) -> List[CartItem]:
-        """
-        for_update=True：鎖住這位使用者的購物車列（下單時使用）。
-        下單交易期間，並發的「加入購物車」會等交易結束才執行，
-        不會發生「讀完購物車後才加入的商品被清空、卻沒進訂單」。
-        只鎖 cart_items（of=CartItem），商品列由扣庫存時依 product_id 順序鎖定，不會 deadlock。
-        """
+    async def get_user_cart_items(self, db: AsyncSession, user_id: int) -> List[CartItem]:
         query = select(CartItem).options(
             selectinload(CartItem.product)
         ).where(CartItem.user_id == user_id)
-        if for_update:
-            query = query.with_for_update(of=CartItem)
-
         result = await db.execute(query)
         return list(result.scalars().all())
+
+    async def take_cart_items(self, db: AsyncSession, user_id: int) -> List[Tuple[int, int]]:
+        """
+        下單用：一條 DELETE … RETURNING 同時「讀取、鎖定、清空」購物車，回傳 [(product_id, quantity)]。
+
+        - 被刪除的列在交易結束前保持鎖定：並發的「加入購物車」對同一商品的 upsert 會等待，
+          commit 後該列已不存在，upsert 改為新增一列，留在購物車中。
+        - DELETE 只作用於語句開始時已存在的列，下單期間並發加入的新商品不會被刪除、留在購物車。
+        - 下單失敗（4xx）時交易 rollback，購物車原樣恢復。
+        取代原本的 SELECT … FOR UPDATE + selectin 載入商品 + 最後的 DELETE（3 條 → 1 條）。
+        """
+        stmt = (
+            delete(CartItem)
+            .where(CartItem.user_id == user_id)
+            .returning(CartItem.product_id, CartItem.quantity)
+        )
+        result = await db.execute(stmt, execution_options={"synchronize_session": False})
+        return [(row[0], row[1]) for row in result.all()]
     
     async def get_cart_item(
         self, 
@@ -62,19 +69,9 @@ class CartRepository(BaseRepository[CartItem]):
         result = await db.execute(stmt, execution_options={"populate_existing": True})
         return result.scalar_one()
     
-    async def clear_cart(
-        self, db: AsyncSession, user_id: int, item_ids: Optional[List[int]] = None
-    ) -> None:
-        """
-        一條 DELETE 清空（原本先 SELECT 全部再逐筆 DELETE，N 項就是 N+1 條 SQL）。
-
-        item_ids：只刪除指定的列（下單時傳入「已讀取並鎖定」的那幾列）。
-        FOR UPDATE 只鎖得住既有的列，下單期間並發 INSERT 的新商品不受影響；
-        若以 user_id 整批刪除，會把這些「沒有進訂單的新商品」一起刪掉（實測 5/5 遺失）。
-        """
+    async def clear_cart(self, db: AsyncSession, user_id: int) -> None:
+        """一條 DELETE 清空（原本先 SELECT 全部再逐筆 DELETE，N 項就是 N+1 條 SQL）。"""
         stmt = delete(CartItem).where(CartItem.user_id == user_id)
-        if item_ids is not None:
-            stmt = stmt.where(CartItem.id.in_(item_ids))
         await db.execute(stmt, execution_options={"synchronize_session": False})
 
 

@@ -668,8 +668,62 @@ COMMIT;
 
 **注意**
 - `ORDER_PAYMENT_TIMEOUT_MINUTES` 在 API 與 job 必須相同；compose 已讓兩者讀同一個變數。
-- 驗證時發現 `POST /orders/` 每請求 11 條 SQL，會觸發 `SlowQueriesPerRequest`（門檻 10）。這是既有下單流程（購物車鎖、逐商品扣庫存、寫訂單與明細、清購物車、重新載入），本次未改動，列入後續優化。
+- 驗證時發現 `POST /orders/` 每請求 11 條 SQL，會觸發 `SlowQueriesPerRequest`（門檻 10）→ 已優化為 5 條，見 7.13。
 - 測試中在交易內插入 100 萬筆後 rollback，`orders.id` sequence 不會回捲（PostgreSQL 的 sequence 不受交易控制），之後的訂單 id 從 1,000,xxx 開始，不影響功能。
+
+### 7.13 下單 SQL：10 + N 條 → 固定 5 條
+
+**量測**：開啟 `log_statement=all` 追蹤一次 3 種商品的下單，共 13 條 SQL（10 + N，N = 商品種類數）。
+
+| # | SQL | 來源 | 處理 |
+|---|---|---|---|
+| 1 | `SELECT cart_items … FOR UPDATE` | 讀購物車並上鎖 | 與 #10 合併為 `DELETE … RETURNING` |
+| 2 | `SELECT products`（selectin） | 載入商品 | 改為依 id 順序 `FOR UPDATE` 鎖定並讀取 |
+| 3…2+N | `UPDATE products` × N | 逐商品扣庫存 | 合併為一條 `UPDATE … FROM (VALUES …)` |
+| +1 | `INSERT orders` | | 保留（RETURNING 取回 id 與 server default） |
+| +1 | `SELECT orders` | `BaseRepository.create` 的 refresh | 移除 |
+| +1 | `INSERT order_items` | | 保留（insertmanyvalues，一條） |
+| +1 | `SELECT orders` | 第二次 refresh | 移除 |
+| +1 | `DELETE cart_items` | 清購物車 | 併入 #1 |
+| +3 | `SELECT orders` + `order_items` + `products` | 回應前重新載入整張訂單 | 移除：回應所需資料都已在記憶體中 |
+
+（每條連線第一次遇到 enum 型別時，asyncpg 會另外送 3 條 typeinfo 查詢。這只發生一次，不算每請求成本。）
+
+**新流程**（`OrderService.create_order_from_cart`）
+
+1. `DELETE FROM cart_items WHERE user_id=… RETURNING product_id, quantity`
+   - 一條 SQL 完成讀取、鎖定、清空購物車。
+   - 下單失敗時交易 rollback，購物車原樣恢復。
+   - 只刪除語句開始時已存在的列，下單期間並發加入的商品留在購物車。
+2. `SELECT products WHERE id IN (…) ORDER BY id FOR UPDATE`
+   - 依序上鎖（與逾時取消 job 同一順序），不會 deadlock。
+   - 讀到的價格與庫存是鎖定後的權威值，檢查結果即為最終結果。原本的「先 fast-fail 檢查、再條件式 UPDATE」兩段式判斷因此合而為一。
+3. `UPDATE products SET stock_quantity = stock_quantity - v.qty FROM (VALUES …) v WHERE … AND stock_quantity >= v.qty RETURNING id, stock_quantity`
+   - 保留 `>=` 條件作為防超賣的最後一道檢查。回傳筆數不足時回 409 並 rollback。
+   - 回傳的新庫存以 `set_committed_value` 寫回 ORM 物件，讓回應顯示扣減後的值。
+4. `INSERT orders … RETURNING`
+5. `INSERT order_items … RETURNING`
+   - 明細以 `set_committed_value` 掛上已載入的商品。直接序列化回應，不需再查詢。
+
+**驗證**
+
+| 項目 | 舊版 | 新版 |
+|---|---|---|
+| 每請求 SQL（app metrics，3 種商品） | 13.00 | **5.00** |
+| 下單壓測（50 帳號，每單加 3 種商品後下單，loadtest overlay，交錯 2 輪） | 101 / 99 orders/s，p95 330 / 310 ms | **120 / 117 orders/s**，p95 230 / 240 ms |
+| 單一熱門商品搶購（100 帳號，20 秒） | 60 orders/s，p50 984 ms | **84–88 orders/s**，p50 610–619 ms |
+| 搶購售完（150 帳號搶庫存 500） | — | 恰好售出 500、剩餘 0、0 超賣，其餘回 400 |
+| 回應內容 | — | POST 回應與事後 `GET /orders/{id}` 逐欄位相同；商品庫存為扣減後的值 |
+| 下單 × 並發加入其他商品（30 輪） | 30/30 留在購物車 | 30/30 留在購物車，0 遺失 |
+| 下單失敗（缺貨 / 下架） | — | 400；購物車三筆完整保留；其他商品庫存未被扣 |
+| Deadlock（80 帳號，兩個熱門商品一半正序、一半反序加入；3 個 expirer 以 0.2 秒並發歸還同兩個商品） | — | 395 筆全部 200、134 筆逾時取消；庫存精確；postgres 0 次 deadlock、expirer 0 錯誤 |
+| 混合負載 800 users | 794 RPS | 788 RPS，0 失敗（不含下單，屬雜訊範圍） |
+
+**為什麼搶購的提升比 SQL 數更明顯**：同一商品的下單會在該商品的 row lock 上排隊，吞吐上限約等於 1 ÷ 持鎖時間。
+- 舊版從扣庫存（取得鎖）到 COMMIT 之間，還有 8 條 SQL 的來回。
+- 新版從鎖定到 COMMIT 只剩 3 條。
+
+**已知問題（既有，非本次引入）**：`GET /cart/` 會隱藏已下架商品，但下單會因為它回 400。使用者看不到、也無法從畫面移除該商品，結帳會卡住。需要讓購物車回應標示不可購買的項目，或讓結帳略過它們。
 
 ## 8. 驗收指標（建議）
 
@@ -702,6 +756,7 @@ python ../loadtest/create_users.py http://localhost 200
 ../loadtest/run.sh list ProductList 50 http://localhost 25
 ../loadtest/run.sh cartadd CartAdd 50 http://localhost 30
 ../loadtest/run.sh login Login 20 http://localhost 25
+../loadtest/run.sh order OrderCreate 50 http://localhost 30   # 每個 user 用不同帳號；BENCH_ORDER_ITEMS 設定每單商品數
 # 混合流量容量曲線
 for u in 100 300 500 800 1000; do ../loadtest/run.sh mix_$u Browse $u http://localhost 60; done
 

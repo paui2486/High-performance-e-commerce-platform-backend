@@ -1,6 +1,6 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, and_, or_
+from sqlalchemy import Integer, column, select, update, and_, or_, values
 from app.models.product import Product
 from app.repositories.base import BaseRepository
 
@@ -44,28 +44,46 @@ class ProductRepository(BaseRepository[Product]):
         result = await db.execute(query)
         return list(result.scalars().all())
     
-    async def decrease_stock(
-        self,
-        db: AsyncSession,
-        product_id: int,
-        quantity: int
-    ) -> bool:
+    async def lock_for_order(self, db: AsyncSession, product_ids: List[int]) -> Dict[int, Product]:
         """
-        原子扣減庫存。成功回傳 True；庫存不足（或商品不存在）回傳 False。
+        下單用：依 id 順序鎖定商品列並取得最新的價格 / 庫存 / 上架狀態。
 
-        以單一條件式 UPDATE 完成「檢查 + 扣減」，由 PostgreSQL row lock 序列化
-        併發交易：後到的交易會等前一筆 commit 後重新評估 WHERE 條件，
-        因此不會發生 read-modify-write 的 lost update（超賣）。
+        ORDER BY id + FOR UPDATE：PostgreSQL 依排序後的順序逐列上鎖，所有下單交易（以及逾時取消 job）
+        都以相同順序取鎖，多商品訂單之間不會 deadlock。
+        鎖定後讀到的庫存即為權威值：在本交易 commit 前沒有其他交易能修改這些列，
+        後續的檢查不再是「可能過時的 fast-fail」。
+        populate_existing：若 identity map 已有這些商品（例如先前的請求流程載入過），以鎖定後的值覆蓋。
         """
         stmt = (
+            select(Product)
+            .where(Product.id.in_(product_ids))
+            .order_by(Product.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        result = await db.execute(stmt)
+        return {p.id: p for p in result.scalars().all()}
+
+    async def decrease_stock_bulk(self, db: AsyncSession, quantities: Dict[int, int]) -> Dict[int, int]:
+        """
+        一條 UPDATE … FROM (VALUES …) 扣減多個商品的庫存，回傳 {product_id: 扣減後庫存}。
+        呼叫前應已以 lock_for_order 依序鎖定這些商品（UPDATE 本身無法保證上鎖順序）。
+
+        WHERE 仍保留 stock_quantity >= qty：即使呼叫端漏了檢查也不會超賣；
+        回傳筆數少於商品數代表有商品庫存不足或不存在，呼叫端必須 rollback。
+        """
+        v = values(column("id", Integer), column("qty", Integer), name="v").data(
+            sorted(quantities.items())
+        )
+        stmt = (
             update(Product)
-            .where(Product.id == product_id, Product.stock_quantity >= quantity)
-            .values(stock_quantity=Product.stock_quantity - quantity)
-            .returning(Product.id)
+            .where(Product.id == v.c.id, Product.stock_quantity >= v.c.qty)
+            .values(stock_quantity=Product.stock_quantity - v.c.qty)
+            .returning(Product.id, Product.stock_quantity)
             .execution_options(synchronize_session=False)
         )
         result = await db.execute(stmt)
-        return result.scalar_one_or_none() is not None
+        return {row[0]: row[1] for row in result.all()}
 
     async def increase_stock(
         self,

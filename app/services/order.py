@@ -1,6 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 from fastapi import HTTPException, status
 from app.repositories.order import order_repo
 from app.repositories.cart import cart_repo
@@ -45,47 +46,65 @@ def can_view_order(order, user: User) -> bool:
 class OrderService:
     @staticmethod
     async def create_order_from_cart(
-        db: AsyncSession, 
-        user_id: int, 
+        db: AsyncSession,
+        user_id: int,
         order_in: OrderCreate
     ) -> Order:
-        # 鎖住購物車列，避免下單期間並發加入的商品被一起清空（見 cart_repo.get_user_cart_items）
-        cart_items = await cart_repo.get_user_cart_items(db, user_id, for_update=True)
-        
-        if not cart_items:
+        """
+        從購物車建立訂單。固定 5 條 SQL，與商品種類數無關（原本 10 + N 條）：
+          1. DELETE cart_items … RETURNING          讀取 + 鎖定 + 清空購物車
+          2. SELECT products … ORDER BY id FOR UPDATE   依序鎖商品，取得權威的價格 / 庫存
+          3. UPDATE products … FROM (VALUES …)      一次扣完所有庫存
+          4. INSERT orders … RETURNING
+          5. INSERT order_items … RETURNING
+        任何檢查失敗都拋 HTTPException，get_db 會 rollback 整筆交易（購物車、庫存都恢復）。
+        """
+        cart = await cart_repo.take_cart_items(db, user_id)
+        if not cart:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cart is empty"
             )
-        
+
+        quantities = dict(cart)  # (user_id, product_id) 唯一，不會重複
+        products = await product_repo.lock_for_order(db, list(quantities))
+
         total_amount = Decimal('0.00')
         order_items_data = []
-        
-        for cart_item in cart_items:
-            product = cart_item.product
-            
-            if not product.is_active:
+        for product_id, quantity in sorted(quantities.items()):
+            product = products.get(product_id)
+            if product is None or not product.is_active:
+                name = product.name if product else f"#{product_id}"
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Product '{product.name}' is no longer available"
+                    detail=f"Product '{name}' is no longer available"
                 )
-            
-            if product.stock_quantity < cart_item.quantity:
+            # 商品列已鎖定：這裡讀到的庫存在 commit 前不會被其他交易改變，檢查結果即為最終結果
+            if product.stock_quantity < quantity:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Insufficient stock for product '{product.name}'"
                 )
-            
-            item_total = product.price * cart_item.quantity
+            item_total = product.price * quantity
             total_amount += item_total
-            
             order_items_data.append({
-                "product_id": cart_item.product_id,
-                "quantity": cart_item.quantity,
+                "product_id": product_id,
+                "quantity": quantity,
                 "unit_price": product.price,
-                "total_price": item_total
+                "total_price": item_total,
             })
-        
+
+        remaining = await product_repo.decrease_stock_bulk(db, quantities)
+        if len(remaining) != len(quantities):
+            # 已在鎖內檢查過，正常不會發生；保留作為防止超賣的最後一道檢查
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Stock changed while placing the order, please retry"
+            )
+        for product_id, stock in remaining.items():
+            # 回應中的商品庫存反映扣減後的值（UPDATE 以 Core 執行，不會更新 ORM 物件）
+            set_committed_value(products[product_id], "stock_quantity", stock)
+
         order_data = {
             "buyer_id": user_id,
             "total_amount": total_amount,
@@ -94,25 +113,8 @@ class OrderService:
             "shipping_address": order_in.shipping_address,
             "notes": order_in.notes
         }
-        
-        # 先扣庫存再建立訂單：上面的檢查只是 fast-fail，真正的把關在 decrease_stock。
-        # 依 product_id 排序取得 row lock，避免多商品訂單之間互相 deadlock。
-        # 任何一項扣減失敗即拋出例外，get_db 會 rollback 整筆交易（含已扣的其他商品）。
-        for cart_item in sorted(cart_items, key=lambda c: c.product_id):
-            ok = await product_repo.decrease_stock(db, cart_item.product_id, cart_item.quantity)
-            if not ok:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail=f"Insufficient stock for product '{cart_item.product.name}'"
-                )
-        
-        order = await order_repo.create_order_with_items(db, order_data, order_items_data)
-        
-        # 只刪除這張訂單用到的購物車列；下單期間並發加入的新商品留在購物車
-        await cart_repo.clear_cart(db, user_id, item_ids=[c.id for c in cart_items])
-        
-        return await order_repo.get_order_with_items(db, order.id)
-    
+        return await order_repo.create_order_with_items(db, order_data, order_items_data, products)
+
     @staticmethod
     async def simulate_payment(db: AsyncSession, order_id: int, user_id: int) -> Order:
         order = await order_repo.get_order_with_items(db, order_id)

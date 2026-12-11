@@ -1,8 +1,9 @@
 from datetime import timedelta
-from typing import List, Optional
+from typing import Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select, desc, update
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 from app.models.order import Order, OrderItem, OrderStatus, PaymentStatus
 from app.models.product import Product
 from app.repositories.base import BaseRepository
@@ -14,22 +15,28 @@ class OrderRepository(BaseRepository[Order]):
         super().__init__(Order)
     
     async def create_order_with_items(
-        self, 
-        db: AsyncSession, 
-        order_data: dict, 
-        order_items_data: List[dict]
+        self,
+        db: AsyncSession,
+        order_data: dict,
+        order_items_data: List[dict],
+        products: Dict[int, Product],
     ) -> Order:
-        order_number = f"ORD-{uuid.uuid4().hex[:12].upper()}"
-        order_data["order_number"] = order_number
-        
-        order = await self.create(db, obj_in=order_data)
-        
-        for item_data in order_items_data:
-            item_data["order_id"] = order.id
-            db.add(OrderItem(**item_data))
-        
+        """
+        建立訂單與明細：2 條 SQL（INSERT orders RETURNING、INSERT order_items RETURNING）。
+
+        - SQLAlchemy 2.0 在 PostgreSQL 上以 RETURNING 取回 id 與 server default（created_at 等），
+          不需要 refresh；明細以 insertmanyvalues 合併為一條 INSERT。
+        - products：呼叫端已鎖定並載入的商品。直接掛到明細上（set_committed_value 不觸發 SQL 或 backref），
+          回應所需的資料都在記憶體中，不必再 SELECT 整張訂單。
+        原本：INSERT → refresh → INSERT 明細 → refresh → 重新 SELECT 訂單 + 明細 + 商品（7 條）。
+        """
+        order = Order(order_number=f"ORD-{uuid.uuid4().hex[:12].upper()}", **order_data)
+        items = [OrderItem(**data) for data in order_items_data]
+        order.order_items = items
+        db.add(order)
         await db.flush()
-        await db.refresh(order)
+        for item in items:
+            set_committed_value(item, "product", products[item.product_id])
         return order
     
     async def get_user_orders(

@@ -428,6 +428,13 @@
       ]
     }
     ```
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Cart is empty"`
+    *   `400 Bad Request` `"Product '<name>' is no longer available"`：商品已下架或已刪除
+    *   `400 Bad Request` `"Insufficient stock for product '<name>'"`：庫存不足（在商品列鎖定後判斷，結果即為最終結果）
+    *   `409 Conflict` `"Stock changed while placing the order, please retry"`：防禦性檢查，正常不會發生
+    *   任何錯誤都不會修改購物車與庫存（整筆交易 rollback）。下單成功時，購物車中進入訂單的商品會被移除；
+        下單期間並發加入的其他商品會留在購物車。
 *   **範例 cURL:**
     ```bash
     curl -X POST "http://your-domain.com/orders/" \
