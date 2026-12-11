@@ -478,7 +478,7 @@ COMMIT;
 - Redis 卡住時，登入要多等 1.5 秒（3 次呼叫各 0.5 秒 timeout）。可以加入 circuit breaker，連續失敗後短時間內直接跳過 Redis。
 - 要送出告警通知需要另外部署 Alertmanager（目前只能在 Prometheus Alerts 頁面查看）。
 - 正式環境應把容器 log 送到集中式系統（Loki / ELK）；容器重建後 `docker logs` 會消失。這次 A/B 測試時就遇到過。
-- `PUT /cart/items/{product_id}` 更新數量時不檢查庫存，仍是「讀 → 改 → flush → refresh」3 條 SQL。
+- ~~`PUT /cart/items/{product_id}` 更新數量時不檢查庫存~~ → 已修正，見 7.15。
 - ~~PostgreSQL / Redis 對外發布 port、Redis 無密碼~~ → 已修正，見 7.11。
 - Redis 目前只有單一密碼（`default` 使用者擁有全部權限）。可再以 ACL 拆出 app 專用帳號，禁用 `CONFIG`、`FLUSHALL`、`KEYS` 等指令。
 - 密碼以環境變數傳入容器，`docker inspect` 看得到 environment；需要更嚴格時改用 Docker secrets 或外部 secret manager。
@@ -748,6 +748,51 @@ COMMIT;
 | 只剩下架商品 | 400 `No available items in cart`，購物車不變 |
 | 庫存不足 | 購物車標示 `insufficient_stock`；下單 400，購物車不變；調整數量後下單 200 |
 | 回歸 | 每單 5.00 條 SQL、117 orders/s；搶購庫存 500 恰好售完、0 超賣、0 deadlock；下單 × 並發加入 30/30 保留；`GET /cart/` 1,123 RPS（基準 1,140） |
+
+### 7.15 `PUT /cart/items/{product_id}` 不檢查庫存
+
+**問題**
+- `PUT` 會直接把數量寫入資料庫，不檢查商品是否下架，也不檢查數量是否超過庫存。
+- 例如庫存只有 10 件，也能把數量設成 999,999，要等到結帳才失敗。
+- 同時繞過了「加入購物車」以累加後總量檢查庫存的規則。
+- 實作是「SELECT 項目 → 修改 → flush → refresh 商品」，共 3 條 SQL。
+
+**修正**（`CartService.update_quantity`，2 條 SQL）
+1. 查詢商品。
+2. `UPDATE cart_items SET quantity=… WHERE user_id=… AND product_id=… RETURNING *`。
+3. 依序檢查：項目不存在 → 404；商品已下架 → 400 `Product is no longer available`；超過庫存 → 400 `Insufficient stock`。
+   - 先 UPDATE 再檢查，讓「購物車沒有這個商品」優先回 404。
+   - 4xx 不會 commit，`UPDATE` 會被 rollback。
+4. 庫存檢查只是提早告知。購物車不保留庫存，結帳時仍會在鎖定商品後再檢查一次。
+
+另外，`GET /cart/` 加上 `ORDER BY id` 依加入順序排列，已在 7.14 完成。本次補上 unit test，並以整合測試確認順序穩定。
+
+**驗證**（商品 20 庫存 10）
+
+| 操作 | 修正前 | 修正後 |
+|---|---|---|
+| 改為 5 / 10（= 庫存） | 200 | 200，DB 數量 5 / 10 |
+| 改為 11 / 999,999 | **200，寫入 DB** | 400 `Insufficient stock`，DB 數量維持 10 |
+| 改為 0 | 422 | 422 |
+| 不在購物車 / 不存在的商品 | 404 | 404 |
+| 商品已下架 | **200** | 400 `Product is no longer available` |
+| 每請求 SQL | 3 | **2** |
+| 加入購物車後庫存被調降 | 結帳 400，購物車沒有提示 | 購物車標示 `insufficient_stock`；PUT 降到 3 後標示消失，可正常下單 |
+| `GET /cart/` 順序（加入順序 22、20、21，經 10 次更新後連讀 10 次） | 會跳動 | 全部為 22、20、21 |
+
+**回歸**
+- 全部 124 個 unit tests 通過。
+- 下架商品情境、下單 × 並發加入（30/30）、搶購售完（500/500、0 超賣）、付款 × 逾時取消（3 個 expirer，200 筆一致、庫存差 0）、0 deadlock。
+- 每次下單仍是 5 條 SQL，124 orders/s。
+- 新舊 image 交錯 A/B 兩輪（loadtest overlay）：
+
+| 測試 | 舊版（3db86c4） | 新版 |
+|---|---|---|
+| `/cart/` 50 users | 1,073 / 1,085 RPS | 1,127 / 1,090 RPS |
+| 加入購物車 50 users | 597 / 569 RPS | 597 / 610 RPS |
+| 混合 800 users | 787 / 789 RPS，p95 27 / 25 ms | 788 / 788 RPS，p95 30 / 23 ms |
+
+  差異都在雜訊範圍內。Docker daemon 剛重啟後的第一次測量比平常低約 10%，新舊版都一樣，屬於冷啟動造成。
 
 ## 8. 驗收指標（建議）
 

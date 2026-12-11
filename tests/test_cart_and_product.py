@@ -164,3 +164,74 @@ def test_response_schema_does_not_fail_on_legacy_bad_data():
 def test_model_has_price_check_constraint():
     names = {c.name for c in ProductModel.__table__.constraints}
     assert "ck_products_price_positive" in names
+
+
+# ---- PUT /cart/items/{product_id}：數量更新要檢查上架與庫存 ------------------------------
+
+def _cart_item_model(quantity):
+    return SimpleNamespace(id=3, user_id=1, product_id=5, quantity=quantity)
+
+
+@pytest.mark.asyncio
+async def test_update_quantity_within_stock():
+    with patch("app.services.cart.product_repo.get", AsyncMock(return_value=product(stock_quantity=10))), \
+         patch("app.services.cart.cart_repo.set_quantity", AsyncMock(return_value=_cart_item_model(4))) as setq:
+        item = await cart_service.update_quantity(AsyncMock(), 1, 5, 4)
+    setq.assert_awaited_once()
+    assert (item.quantity, item.subtotal, item.available) == (4, Decimal("40.00"), True)
+
+
+@pytest.mark.asyncio
+async def test_update_quantity_equal_to_stock_is_allowed():
+    with patch("app.services.cart.product_repo.get", AsyncMock(return_value=product(stock_quantity=10))), \
+         patch("app.services.cart.cart_repo.set_quantity", AsyncMock(return_value=_cart_item_model(10))):
+        assert (await cart_service.update_quantity(AsyncMock(), 1, 5, 10)).quantity == 10
+
+
+@pytest.mark.asyncio
+async def test_update_quantity_over_stock_400():
+    with patch("app.services.cart.product_repo.get", AsyncMock(return_value=product(stock_quantity=10))), \
+         patch("app.services.cart.cart_repo.set_quantity", AsyncMock(return_value=_cart_item_model(11))):
+        with pytest.raises(HTTPException) as exc:
+            await cart_service.update_quantity(AsyncMock(), 1, 5, 11)
+    assert (exc.value.status_code, exc.value.detail) == (400, "Insufficient stock")
+
+
+@pytest.mark.asyncio
+async def test_update_quantity_inactive_product_400():
+    with patch("app.services.cart.product_repo.get", AsyncMock(return_value=product(is_active=False))), \
+         patch("app.services.cart.cart_repo.set_quantity", AsyncMock(return_value=_cart_item_model(1))):
+        with pytest.raises(HTTPException) as exc:
+            await cart_service.update_quantity(AsyncMock(), 1, 5, 1)
+    assert (exc.value.status_code, exc.value.detail) == (400, "Product is no longer available")
+
+
+@pytest.mark.asyncio
+async def test_update_quantity_not_in_cart_404_takes_precedence():
+    """購物車沒有這個商品時回 404，即使數量也超過庫存、商品也不存在。"""
+    with patch("app.services.cart.product_repo.get", AsyncMock(return_value=None)), \
+         patch("app.services.cart.cart_repo.set_quantity", AsyncMock(return_value=None)):
+        with pytest.raises(HTTPException) as exc:
+            await cart_service.update_quantity(AsyncMock(), 1, 999, 10**6)
+    assert (exc.value.status_code, exc.value.detail) == (404, "Cart item not found")
+
+
+@pytest.mark.asyncio
+async def test_set_quantity_is_single_update_returning():
+    db = AsyncMock()
+    db.execute.return_value = MagicMock(scalar_one_or_none=lambda: None)
+    assert await cart_repo.set_quantity(db, 1, 5, 3) is None
+    assert db.execute.await_count == 1
+    sql = compiled(db.execute.call_args.args[0])
+    assert sql.startswith("UPDATE cart_items SET quantity=")
+    assert "WHERE cart_items.user_id = %(user_id_1)s AND cart_items.product_id = %(product_id_1)s" in sql
+    assert "RETURNING cart_items" in sql
+
+
+@pytest.mark.asyncio
+async def test_cart_items_listed_in_insertion_order():
+    db = AsyncMock()
+    db.execute.return_value = MagicMock()
+    db.execute.return_value.scalars.return_value.all.return_value = []
+    await cart_repo.get_user_cart_items(db, 1)
+    assert compiled(db.execute.call_args.args[0]).rstrip().endswith("ORDER BY cart_items.id")

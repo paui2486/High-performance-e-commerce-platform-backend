@@ -82,4 +82,46 @@ class CartService:
         )
 
 
+    @staticmethod
+    async def update_quantity(
+        db: AsyncSession,
+        user_id: int,
+        product_id: int,
+        quantity: int
+    ) -> CartItemSchema:
+        """
+        設定購物車中某商品的數量。共 2 條 SQL：查商品 + UPDATE … RETURNING
+        （原本 SELECT 購物車項目 → UPDATE → refresh 商品，3 條，且完全不檢查下架與庫存，
+        可把數量設成超過庫存，到結帳時才失敗）。
+        先 UPDATE 再檢查，讓「購物車沒有這個商品」優先回 404；檢查失敗拋 4xx，
+        CommitBeforeResponseRoute 不會 commit，get_db 會 rollback 這次 UPDATE。
+        庫存檢查只是提早告知：購物車不保留庫存，結帳時會在商品列鎖定後再檢查一次。
+        """
+        product = await product_repo.get(db, id=product_id)
+        item = await cart_repo.set_quantity(db, user_id, product_id, quantity)
+        if item is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Cart item not found"
+            )
+        if not product.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Product is no longer available"
+            )
+        if quantity > product.stock_quantity:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Insufficient stock"
+            )
+        return CartItemSchema(
+            id=item.id,
+            user_id=item.user_id,
+            product_id=item.product_id,
+            quantity=item.quantity,
+            product=product,
+            subtotal=product.price * item.quantity
+        )
+
+
 cart_service = CartService()

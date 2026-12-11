@@ -336,7 +336,7 @@
 ### 3. 更新購物車項目數量
 
 *   **Endpoint:** `PUT /cart/items/{product_id}`
-*   **說明:** 更新購物車中某個商品的數量。
+*   **說明:** 將購物車中某個商品的數量設為指定值（不是累加）。
 *   **認證:** `Bearer <access_token>`
 *   **請求主體 (Request Body):** `application/json`
     ```json
@@ -345,6 +345,13 @@
     }
     ```
 *   **成功回應 (Success Response):** `200 OK` (回傳更新後的購物車項目)
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Insufficient stock"`：數量超過目前庫存（數量不會被修改）
+    *   `400 Bad Request` `"Product is no longer available"`：商品已下架，請從購物車移除
+    *   `404 Not Found` `"Cart item not found"`：購物車中沒有這個商品
+    *   `422 Unprocessable Entity`：`quantity` ≤ 0
+*   **注意:** 購物車不保留庫存。結帳時會在鎖定商品後再檢查一次；庫存在加入購物車後減少時，
+    `GET /cart/` 會把該項目標示為 `insufficient_stock`，以此 API 把數量調降到庫存內即可結帳。
 *   **範例 cURL:**
     ```bash
     curl -X PUT "http://your-domain.com/cart/items/1" \

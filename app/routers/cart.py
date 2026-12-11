@@ -39,29 +39,8 @@ async def update_cart_item(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_write_db)
 ):
-    """更新購物車項目數量"""
-    cart_item = await cart_repo.get_cart_item(db, current_user.id, product_id)
-    
-    if not cart_item:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Cart item not found"
-        )
-    
-    cart_item.quantity = item_in.quantity
-    await db.flush()
-    await db.refresh(cart_item, ["product"])
-    
-    subtotal = cart_item.product.price * cart_item.quantity
-    
-    return CartItem(
-        id=cart_item.id,
-        user_id=cart_item.user_id,
-        product_id=cart_item.product_id,
-        quantity=cart_item.quantity,
-        product=cart_item.product,
-        subtotal=subtotal
-    )
+    """更新購物車項目數量（檢查商品是否上架、數量是否超過庫存）"""
+    return await cart_service.update_quantity(db, current_user.id, product_id, item_in.quantity)
 
 
 @router.delete("/items/{product_id}")

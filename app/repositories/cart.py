@@ -1,6 +1,6 @@
 from typing import List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import and_, delete, func, select
+from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import selectinload
 from app.models.cart import CartItem
@@ -77,6 +77,19 @@ class CartRepository(BaseRepository[CartItem]):
         result = await db.execute(stmt, execution_options={"populate_existing": True})
         return result.scalar_one()
     
+    async def set_quantity(
+        self, db: AsyncSession, user_id: int, product_id: int, quantity: int
+    ) -> Optional[CartItem]:
+        """一條 UPDATE … RETURNING 設定數量；購物車沒有這個商品時回傳 None。"""
+        stmt = (
+            update(CartItem)
+            .where(CartItem.user_id == user_id, CartItem.product_id == product_id)
+            .values(quantity=quantity, updated_at=func.now())
+            .returning(CartItem)
+        )
+        result = await db.execute(stmt, execution_options={"populate_existing": True})
+        return result.scalar_one_or_none()
+
     async def has_items(self, db: AsyncSession, user_id: int) -> bool:
         stmt = select(CartItem.id).where(CartItem.user_id == user_id).limit(1)
         return (await db.execute(stmt)).first() is not None
