@@ -1,53 +1,14 @@
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.dependencies.auth import get_current_user, require_seller
+from app.routing import CommitBeforeResponseRoute
 from app.database import get_write_db, get_read_db
 from app.repositories.product import product_repo
-from app.repositories.user import user_repo
 from app.schemas.product import Product, ProductCreate, ProductUpdate
 from app.schemas.user import User
-from app.utils.security import decode_token
-from app.models.user import UserRole
 
-router = APIRouter(prefix="/products", tags=["商品"])
-security = HTTPBearer()
-
-
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_read_db)
-) -> User:
-    """取得當前使用者"""
-    token = credentials.credentials
-    payload = decode_token(token)
-    
-    if payload is None or payload.get("type") != "access":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    user_id = payload.get("sub")
-    user = await user_repo.get(db, id=user_id)
-    
-    if user is None or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    return user
-
-
-async def require_seller(current_user: User = Depends(get_current_user)) -> User:
-    """要求賣家角色"""
-    if current_user.role != UserRole.SELLER:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient permissions"
-        )
-    return current_user
+router = APIRouter(prefix="/products", tags=["商品"], route_class=CommitBeforeResponseRoute)
 
 
 @router.get("/", response_model=List[Product])

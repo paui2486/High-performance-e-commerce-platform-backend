@@ -1,6 +1,7 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from typing import AsyncGenerator
+from fastapi import Request
 import redis.asyncio as redis
 from app.config import get_settings
 
@@ -27,22 +28,28 @@ engine = create_async_engine(
     },
 )
 
+# 唯讀用：與 engine 共用同一個連線池，但以 AUTOCOMMIT 模式取用連線。
+# asyncpg 在 autocommit 下不會送 BEGIN / COMMIT，唯讀請求的 DB 來回由 3 次降為 1 次。
+# 在 READ COMMITTED 下每條 SQL 本來就各自取 snapshot，語意與包在交易中相同。
+read_only_engine = engine.execution_options(isolation_level="AUTOCOMMIT")
+
 # 向後兼容
 write_engine = engine
-read_engine = engine
+read_engine = read_only_engine
 
-# 建立 Session Maker
-SessionLocal = async_sessionmaker(
-    bind=engine,
+_session_kwargs = dict(
     class_=AsyncSession,
     expire_on_commit=False,
     autoflush=False,
     autocommit=False,
 )
 
+# 建立 Session Maker
+SessionLocal = async_sessionmaker(bind=engine, **_session_kwargs)
+ReadSessionLocal = async_sessionmaker(bind=read_only_engine, **_session_kwargs)
+
 # 向後兼容
 WriteSessionLocal = SessionLocal
-ReadSessionLocal = SessionLocal
 
 # Redis 連線
 redis_client = redis.Redis(
@@ -58,20 +65,32 @@ class Base(DeclarativeBase):
     pass
 
 
-# 統一的資料庫依賴注入
-async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """取得資料庫連線（統一使用）"""
+# request.state 上存放寫入 session 的屬性名稱，供 CommitBeforeResponseRoute 在回應送出前 commit
+WRITE_SESSION_STATE_KEY = "db_write_session"
+
+
+async def get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
+    """
+    寫入用的資料庫 session。
+
+    commit 不在這裡做：FastAPI 0.104 的 yield dependency 在回應「送出之後」才執行收尾，
+    在這裡 commit 會造成 client 已收到 200、資料卻還沒持久化（commit 失敗時更是假成功）。
+    commit 由 app.routing.CommitBeforeResponseRoute 在回應送出「之前」統一執行；
+    走到這裡仍未結束的交易（endpoint 拋出例外、或回傳錯誤狀態碼）一律 rollback。
+    """
     async with SessionLocal() as session:
+        setattr(request.state, WRITE_SESSION_STATE_KEY, session)
         try:
             yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
         finally:
-            await session.close()
+            if session.in_transaction():
+                await session.rollback()
 
 
-# 向後兼容的別名
+async def get_read_db() -> AsyncGenerator[AsyncSession, None]:
+    """唯讀用的資料庫 session（AUTOCOMMIT，不開交易、不需 commit）。"""
+    async with ReadSessionLocal() as session:
+        yield session
+
+
 get_write_db = get_db
-get_read_db = get_db

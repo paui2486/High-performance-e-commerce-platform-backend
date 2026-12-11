@@ -1,42 +1,14 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.dependencies.auth import get_current_user
+from app.routing import CommitBeforeResponseRoute
 from app.database import get_write_db, get_read_db
 from app.repositories.cart import cart_repo
-from app.repositories.user import user_repo
 from app.schemas.cart import Cart, CartItem, CartItemCreate, CartItemUpdate
 from app.schemas.user import User
 from app.services.cart import cart_service
-from app.utils.security import decode_token
 
-router = APIRouter(prefix="/cart", tags=["購物車"])
-security = HTTPBearer()
-
-
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_read_db)
-) -> User:
-    """取得當前使用者"""
-    token = credentials.credentials
-    payload = decode_token(token)
-    
-    if payload is None or payload.get("type") != "access":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    user_id = payload.get("sub")
-    user = await user_repo.get(db, id=user_id)
-    
-    if user is None or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    return user
+router = APIRouter(prefix="/cart", tags=["購物車"], route_class=CommitBeforeResponseRoute)
 
 
 @router.get("/", response_model=Cart)

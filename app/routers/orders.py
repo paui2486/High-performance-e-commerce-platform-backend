@@ -1,54 +1,16 @@
 from typing import List
 from fastapi import APIRouter, Depends, HTTPException, status, Query
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.dependencies.auth import get_current_user, require_seller
+from app.routing import CommitBeforeResponseRoute
 from app.database import get_write_db, get_read_db
 from app.repositories.order import order_repo
-from app.repositories.user import user_repo
 from app.schemas.order import Order, OrderCreate, OrderUpdate
 from app.schemas.user import User
-from app.services.order import order_service
-from app.utils.security import decode_token
 from app.models.user import UserRole
+from app.services.order import order_service
 
-router = APIRouter(prefix="/orders", tags=["訂單"])
-security = HTTPBearer()
-
-
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_read_db)
-) -> User:
-    """取得當前使用者"""
-    token = credentials.credentials
-    payload = decode_token(token)
-    
-    if payload is None or payload.get("type") != "access":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    user_id = payload.get("sub")
-    user = await user_repo.get(db, id=user_id)
-    
-    if user is None or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    return user
-
-
-async def require_seller(current_user: User = Depends(get_current_user)) -> User:
-    """要求賣家角色"""
-    if current_user.role != UserRole.SELLER:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Insufficient permissions"
-        )
-    return current_user
+router = APIRouter(prefix="/orders", tags=["訂單"], route_class=CommitBeforeResponseRoute)
 
 
 @router.post("/", response_model=Order)
@@ -58,11 +20,7 @@ async def create_order(
     db: AsyncSession = Depends(get_write_db)
 ):
     """從購物車建立訂單"""
-    order = await order_service.create_order_from_cart(db, current_user.id, order_in)
-    # FastAPI 0.104 的 yield dependency（get_db 的 commit）在回應送出「之後」才執行：
-    # 先明確 commit，確保 client 收到 200 時資料已持久化（commit 失敗則回 500 而非假成功）
-    await db.commit()
-    return order
+    return await order_service.create_order_from_cart(db, current_user.id, order_in)
 
 
 @router.get("/", response_model=List[Order])
@@ -107,9 +65,7 @@ async def pay_order(
     db: AsyncSession = Depends(get_write_db)
 ):
     """模擬訂單付款"""
-    order = await order_service.simulate_payment(db, order_id, current_user.id)
-    await db.commit()  # 理由同 create_order
-    return order
+    return await order_service.simulate_payment(db, order_id, current_user.id)
 
 
 @router.put("/{order_id}", response_model=Order)

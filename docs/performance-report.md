@@ -276,7 +276,84 @@ DROP INDEX IF EXISTS ix_users_id, ix_products_id, ix_orders_id, ix_order_items_i
 
 接著執行 `alembic stamp 0001`。
 
-## 7. 驗收指標（建議）
+## 7. Phase 2（第一批：commit 時序、認證統一、DB 來回次數）修正後結果
+
+### 7.1 已實施的修正
+
+| 項目 | 檔案 | 內容 |
+|---|---|---|
+| commit 時序 | `app/routing.py`、`app/database.py`、所有 router | 新增 `CommitBeforeResponseRoute`：endpoint 回傳後、回應送出**前**統一 commit；例外或狀態碼 ≥ 400 不 commit；commit 失敗回 500。`get_db` 收尾只做 rollback。涵蓋全部 11 個寫入端點（含先前遺漏的 cart、products、`PUT /orders/{id}`），並以測試強制所有 `/api` 路由使用此 route class |
+| 認證統一 | `app/dependencies/auth.py`（新）、刪除 `app/services/auth.py` | 4 份 `get_current_user` 合併為 1 份；使用者資料快取 Redis（`user:{id}`，60 s），快取未命中才短暫取用 DB 連線 |
+| 登出 | `app/routers/auth.py`、`app/utils/security.py` | access token 加 `jti`；`/logout` 把 access token（及選填的 refresh token）列入 Redis 黑名單，TTL = token 剩餘壽命 |
+| refresh 輪替 | `app/routers/auth.py` | `/refresh` 檢查黑名單，換發後舊 refresh token 立即失效 |
+| Redis 故障策略 | `app/dependencies/auth.py` | 黑名單查詢失敗 fail-closed（503）；使用者快取失敗退回 DB |
+| DB 來回次數 | `app/database.py`、`app/config.py` | 唯讀 session 改用 AUTOCOMMIT engine（與寫入共用連線池）；`DB_POOL_PRE_PING` 預設關閉 |
+
+### 7.2 序列化 CPU：量測推翻了原本的假設
+
+原計畫是換 `ORJSONResponse`、讀取路徑改用 Core。實際拆解商品列表請求（20 筆）：
+
+| 階段 | 耗時 |
+|---|---:|
+| DB 查詢 + 建立 ORM 物件 | 0.557 ms |
+| DB 查詢 + Core dict | 0.533 ms |
+| Pydantic 驗證（from ORM） | 0.070 ms |
+| Pydantic → JSON-able | 0.017 ms |
+| `json.dumps` | 0.033 ms |
+
+ORM / Pydantic / JSON 合計不到 0.15 ms，換掉它們幾乎沒有效益，因此**沒有實施**。真正的成本在 DB 來回：追蹤 asyncpg 呼叫發現，一個唯讀請求要與 DB 來回 6 次：
+
+```
+BEGIN; → ; → ROLLBACK;      ← pool_pre_ping（每次取連線都探測）
+BEGIN ISOLATION LEVEL ...;  ← 唯讀請求也開交易
+SELECT ...                  ← 真正需要的
+COMMIT;
+```
+
+修正後只剩 1 次 `SELECT`。
+
+**關閉 pre-ping 的風險驗證**：100 users 持續流量下重啟 PostgreSQL，45 個失敗全部集中在重啟的那 1 秒，其中 41 個是 DB 根本無法連線（開著 pre-ping 也會失敗），因連線失效而多出的失敗只有 4 個，之後立即恢復。
+
+### 7.3 前後對照（與 Phase 1 修正後相比）
+
+| Endpoint（50 users 飽和） | Phase 1 後 | Phase 2 後 | 變化 | PG CPU |
+|---|---:|---:|---:|---|
+| 商品列表 | 1,081 | **1,422** | +32% | 59% → 40% |
+| 商品詳情 | 1,336 | **1,602** | +20% | 62% → 43% |
+| 搜尋 | 1,035 | **1,265** | +22% | 89% → 75% |
+| 購物車 | 1,124 | 1,212 | +8% | 52% → 32% |
+| 深分頁 | 270 | 328 | +21% | — |
+
+| 混合流量 | Phase 1 後 | Phase 2 後 |
+|---|---|---|
+| 500 users | 0%，495 rps，list p95 11 ms | 0%，500 rps，list p95 **7 ms** |
+| 800 users | 0%，703 rps，list p50 40 ms / p95 470 ms | 0%，793 rps，list p50 **4 ms** / p95 **11 ms** |
+| 1,000 users | （未測） | 0%，980 rps，list p95 20 ms |
+| 1,200 users | （未測） | 0%，945 rps，list p95 1,000 ms（app CPU 飽和，平順退化） |
+
+容量上限由約 800 users 提升至約 **1,000 users**（受限於同機 4 vCPU，Locust 本身也佔用 CPU）。
+
+### 7.4 功能驗證
+
+| 驗證 | 結果 |
+|---|---|
+| 登出後 access token 存取 `/me`、`/cart` | 401 ✅ |
+| 登出時一併註銷的 refresh token | 401 ✅ |
+| 已使用過的 refresh token 再次使用（輪替） | 401 ✅ |
+| 註冊 → 立即登入（16 併發 × 320） | 320/320 ✅ |
+| 加入購物車 → 立即查詢（32 併發 × 1,000） | 1,000/1,000 ✅ |
+| 搶購（庫存 50，200 人，含多商品訂單） | 賣出 50，無超賣 ✅ |
+| 原 `locustfile.py` 200 users | 0% 失敗 ✅ |
+| 單元測試 | 26 passed（新增 route class 6 項、認證 10 項）✅ |
+
+### 7.5 已知限制與後續
+
+- 使用者被停用或變更角色後，最多 60 秒才生效（快取 TTL）；目前沒有修改使用者的 API，未來新增時需呼叫 `invalidate_user_cache()`。
+- 購物車請求在認證時需要 2 次 Redis 來回（黑名單 + 使用者快取），可改用 pipeline 合併為 1 次。
+- `PUT /orders/{id}` 允許任何賣家修改任何訂單（未檢查訂單是否包含自己的商品），屬於權限問題，不在本次範圍內，但建議儘快處理。
+- 登入吞吐量仍受 bcrypt 限制（約 14 rps），尖峰註冊時 cart / list 的 p99 會被拉高到秒級（CPU 競爭）。
+
+## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
 
@@ -288,7 +365,7 @@ DROP INDEX IF EXISTS ix_users_id, ix_products_id, ix_orders_id, ix_order_items_i
 | search RPS | 76 | 76（不變） | > 1,000 |
 | products list p99 | 83 ms | < 80 ms | < 20 ms（cache hit） |
 
-## 8. 重現方式
+## 9. 重現方式
 
 ```bash
 pip install locust httpx

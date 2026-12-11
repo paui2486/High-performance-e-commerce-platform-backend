@@ -1,23 +1,33 @@
-from datetime import timedelta
-from fastapi import APIRouter, Depends, HTTPException, status, Form
-from fastapi.security import OAuth2PasswordRequestForm, HTTPBearer, HTTPAuthorizationCredentials
+from typing import Optional
+from fastapi import APIRouter, Body, Depends, HTTPException, status, Form
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_write_db, get_read_db
+from app.dependencies.auth import (
+    bearer,
+    decode_and_check_type,
+    get_current_user,
+    is_token_revoked,
+    load_user,
+    revoke_token,
+)
 from app.repositories.user import user_repo
+from app.routing import CommitBeforeResponseRoute
 from app.schemas.user import UserCreate, User, Token
 from app.utils.security import (
     verify_password_async,
     get_password_hash_async,
     create_access_token, 
     create_refresh_token,
-    decode_token
 )
-from app.config import get_settings
 
-settings = get_settings()
-router = APIRouter(prefix="/auth", tags=["認證"])
-security = HTTPBearer()
+router = APIRouter(prefix="/auth", tags=["認證"], route_class=CommitBeforeResponseRoute)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = None
 
 
 @router.post("/register", response_model=User)
@@ -55,9 +65,7 @@ async def register(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Email or username already registered"
         )
-    # FastAPI 0.104 的 yield dependency（get_db 的 commit）在回應送出「之後」才執行：
-    # 先明確 commit，確保 client 收到 200 時資料已持久化（commit 失敗則回 500 而非假成功）
-    await db.commit()
+    # commit 由 CommitBeforeResponseRoute 在回應送出前執行
     return user
 
 
@@ -125,68 +133,59 @@ async def login(
 
 @router.post("/refresh", response_model=Token)
 async def refresh_token(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_read_db)
+    credentials: HTTPAuthorizationCredentials = Depends(bearer),
 ):
-    """刷新 access token"""
-    refresh_token = credentials.credentials
-    payload = decode_token(refresh_token)
-    
-    if payload is None or payload.get("type") != "refresh":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid refresh token"
-        )
-    
-    user_id = payload.get("sub")
-    user = await user_repo.get(db, id=user_id)
-    
+    """
+    刷新 access token（refresh token 輪替）。
+    舊的 refresh token 使用後立即列入黑名單，被竊取的 refresh token 只能用一次。
+    """
+    token = credentials.credentials
+    try:
+        payload = decode_and_check_type(token, "refresh")
+    except HTTPException:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+
+    if await is_token_revoked(payload, token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+
+    user = await load_user(payload["sub"])
     if not user or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid refresh token"
-        )
-    
-    new_access_token = create_access_token(subject=user.id)
-    new_refresh_token = create_refresh_token(subject=user.id)
-    
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+
+    await revoke_token(payload, token)
+
     return Token(
-        access_token=new_access_token,
-        refresh_token=new_refresh_token,
+        access_token=create_access_token(subject=user.id),
+        refresh_token=create_refresh_token(subject=user.id),
         token_type="bearer"
     )
 
 
 @router.post("/logout")
 async def logout(
-    credentials: HTTPAuthorizationCredentials = Depends(security)
+    body: Optional[LogoutRequest] = Body(default=None),
+    credentials: HTTPAuthorizationCredentials = Depends(bearer),
 ):
-    """使用者登出"""
+    """
+    使用者登出：把目前的 access token 列入黑名單；
+    若 body 帶 refresh_token，一併註銷，避免登出後仍可換發新 token。
+    """
+    access_token = credentials.credentials
+    access_payload = decode_and_check_type(access_token, "access")
+    await revoke_token(access_payload, access_token)
+
+    if body and body.refresh_token:
+        try:
+            refresh_payload = decode_and_check_type(body.refresh_token, "refresh")
+        except HTTPException:
+            refresh_payload = None  # 無效或過期的 refresh token 本來就不能用，忽略即可
+        if refresh_payload and refresh_payload["sub"] == access_payload["sub"]:
+            await revoke_token(refresh_payload, body.refresh_token)
+
     return {"message": "Successfully logged out"}
 
 
 @router.get("/me", response_model=User)
-async def get_current_user_info(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_read_db)
-):
+async def get_current_user_info(current_user: User = Depends(get_current_user)):
     """取得當前使用者資訊"""
-    token = credentials.credentials
-    payload = decode_token(token)
-    
-    if payload is None or payload.get("type") != "access":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    user_id = payload.get("sub")
-    user = await user_repo.get(db, id=user_id)
-    
-    if user is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    return user
+    return current_user

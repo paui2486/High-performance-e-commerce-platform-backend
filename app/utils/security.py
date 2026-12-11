@@ -17,7 +17,8 @@ def create_access_token(subject: Union[str, Any], expires_delta: timedelta = Non
         expire = datetime.utcnow() + timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
     
     # 將 subject 轉換為整數再轉字串（確保格式一致）
-    to_encode = {"exp": expire, "sub": str(int(subject)), "type": "access"}
+    # jti：token 的唯一識別碼，登出時以它列入黑名單（app/dependencies/auth.py）
+    to_encode = {"exp": expire, "sub": str(int(subject)), "type": "access", "jti": secrets.token_urlsafe(16)}
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
 

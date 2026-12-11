@@ -46,7 +46,10 @@ class Settings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 5  # 取不到連線時快速失敗，而不是讓請求排隊 30 秒
     DB_POOL_RECYCLE: int = 3600
-    DB_POOL_PRE_PING: bool = True
+    # pre-ping 會在每次從 pool 取出連線時多送 BEGIN / ; / ROLLBACK 三次來回（實測佔請求 DB 來回的一半）。
+    # 關閉後若 DB 重啟，SQLAlchemy 偵測到斷線會讓整個 pool 失效重建，每個 worker 約只有一個請求受影響。
+    # 網路環境會悄悄切斷閒置連線（例如雲端 NAT / 防火牆 idle timeout）時，請改設 True 或調低 DB_POOL_RECYCLE。
+    DB_POOL_PRE_PING: bool = False
     
     @field_validator("DATABASE_WRITE_URI", mode="before")
     @classmethod
