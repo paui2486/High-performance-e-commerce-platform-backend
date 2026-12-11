@@ -1,0 +1,200 @@
+# 效能壓測報告：瓶頸分析與調整方案
+
+> 測試日期：2026-12-11　|　版本：`main @ c128810`　|　工具：Locust 2.48（`FastHttpUser`，closed-loop、wait=0 飽和測試）
+
+## 1. 專案架構速覽
+
+```
+Client ──► nginx (least_conn, limit_req 10r/s/IP)
+              ├─► app1: uvicorn --workers 2 (FastAPI + SQLAlchemy async + asyncpg)
+              └─► app2: uvicorn --workers 2
+                          │
+                          ├─► PostgreSQL 15（單機；read/write engine 實際是同一個）
+                          └─► Redis 7（僅 token blacklist，且 router 未使用）
+```
+
+分層：`routers → services → repositories → models`。四個 domain：auth / products / cart / orders。
+
+## 2. 測試環境
+
+| 項目 | 規格 |
+|---|---|
+| 主機 | 雲端容器，4 vCPU / 16 GB RAM |
+| 部署 | 專案原生 `docker/docker-compose.yml`（nginx + app×2 + PG15 + Redis） |
+| 資料 | 100,000 筆商品、201 位使用者 |
+| 注意 | Locust 與受測系統共用 4 核心，絕對數值偏保守；**相對差異與瓶頸型態才是重點** |
+
+部署時發現的問題：
+- `docker/Dockerfile` 的 `apt-get install gcc g++ curl` 非必要（所有依賴皆有 wheel），拉長 build 時間並在受限網路下直接失敗。
+- **沒有任何 Alembic migration**（`migrations/versions/` 不存在），`alembic upgrade head` 不會建表；本次以 `Base.metadata.create_all` 建表。
+
+## 3. 壓測結果
+
+### 3.1 原始 `locustfile.py`（經正式 nginx，200 users）
+
+| 指標 | 結果 |
+|---|---|
+| 整體失敗率 | **69.6%** |
+| `/api/v1/products` 失敗率 | 98.9%（全為 nginx 503） |
+| register / login 失敗率 | 86% / 93% |
+
+→ 全部來自 nginx `limit_req rate=10r/s`（單一來源 IP）。此外原腳本打錯端點：`/cart/add`（實際為 `/cart/items`）、`/products` 未帶結尾 `/` 會多一次 307 redirect（已在本次修正）。
+
+### 3.2 各 Endpoint 飽和測試（無限流 nginx → app×2，50 users，25 秒）
+
+| Endpoint | RPS | p50 | p95 | p99 | 主要耗用 |
+|---|---:|---:|---:|---:|---|
+| `GET /health`（框架基準） | 7,833 | 5 ms | 8 ms | 10 ms | Locust 本身 |
+| `GET /products/{id}` | 1,639 | 27 ms | 53 ms | 84 ms | app CPU ~117%×2 |
+| `GET /products/`（list） | 1,343 | 35 ms | 59 ms | 83 ms | app CPU ~120%×2 |
+| `GET /cart/`（需認證） | 1,195 | 40 ms | 59 ms | 75 ms | app CPU ~130%×2 |
+| `GET /products/?skip=9萬+`（深分頁） | 444 | 110 ms | 230 ms | 280 ms | **PG CPU 250%** |
+| `GET /products/?search=` | **76** | 650 ms | 1,000 ms | 1,100 ms | **PG CPU 365%** |
+| `POST /auth/login` | **15** | 2,800 ms | 4,800 ms | **12,000 ms** | **app CPU 200%（滿載）** |
+
+### 3.3 驗證實驗
+
+| 實驗 | 結果 |
+|---|---|
+| A. `/health` 與 login 同時壓測 | `/health` 由 7,833 rps / p50 5 ms 崩至 **85 rps / p50 250 ms / max 1.1 s** |
+| B. search 400 users | **99.3% 失敗**：先出現 `TooManyConnectionsError` (500)，接著 nginx 判定兩台 upstream 全掛 → 129,961 次 **502 `no live upstreams`** |
+| C. 200 人同時搶購庫存 50 的商品 | 成立 **74 筆訂單、賣出 74 件（超賣 48%）**，庫存卻顯示 0；另有 45 次 add-to-cart 因 `too many clients` 回 500 |
+
+## 4. 瓶頸分析（依嚴重度排序）
+
+### 🔴 B1. bcrypt 同步運算阻塞 event loop
+- **位置**：`app/utils/security.py:360-386`，於 `async def login/register` 中直接呼叫。
+- **原因**：`bcrypt.checkpw` cost=12 實測 **240 ms/op**，且是同步 CPU 運算。在 async worker 裡執行，該 worker 的 event loop 被整段卡住，同一 worker 上**所有**其他請求（連不碰 DB 的 `/health`）都要排隊。
+- **算式**：4 workers × (1000/240) ≈ **16.7 login/s 理論上限**，實測 15.2 rps，完全吻合。
+- **影響**：登入尖峰（活動開賣、App 推播後）會拖垮整個 API，而不只是登入。
+
+### 🔴 B2. DB 連線池總量 > PostgreSQL `max_connections`，並引發 nginx 連鎖失效
+- **位置**：`app/config.py:177-178`（pool_size=10、max_overflow=20）、`docker/nginx.conf` upstream。
+- **原因**：每個 uvicorn worker 一個 pool → 2 容器 × 2 workers × 30 = **120 條 > PG 預設 100**。只要有慢查詢（B4）佔住連線，就會撞到 `too many clients`。
+- **放大效應**：nginx upstream 預設 `max_fails=1 fail_timeout=10s`，少量錯誤即把兩台 app 都踢出，局部錯誤變成 **全站 502**。
+- 另外 `get_db` 在整個 request 期間持有連線（含 auth 查 user、序列化），連線持有時間偏長。
+
+### 🔴 B3. 下單流程 race condition → 超賣（正確性問題，非僅效能）
+- **位置**：`app/services/order.py:985-1042`、`app/repositories/product.py:782-794`。
+- **原因**：
+  1. 讀庫存與寫庫存之間沒有鎖（無 `SELECT ... FOR UPDATE`、無條件式 UPDATE），ORM 以「讀到的值 − n」寫回 → **lost update**。
+  2. `update_stock` 不足時回傳 `None`，但呼叫端**沒檢查**，訂單照樣成立。
+  3. 預設 READ COMMITTED isolation 下，併發交易都看到同一份庫存。
+
+### 🟠 B4. 商品搜尋為全表掃描
+- **位置**：`app/repositories/product.py:770-776`，`ILIKE '%keyword%'` 同時套用 `name` 與 `description`。
+- **原因**：前置萬用字元無法使用 B-tree index，EXPLAIN 顯示 **Seq Scan 過濾 99,950 列、單次 104 ms**。PG CPU 被吃到 365%，且長時間佔用連線 → 觸發 B2。
+
+### 🟠 B5. OFFSET 深分頁 & 無 ORDER BY
+- `skip=95000` 需掃描 95,020 列後丟棄（15 ms/次，資料越多線性惡化），RPS 由 1,343 降至 444。
+- 列表查詢**沒有 ORDER BY**，分頁結果不穩定（可能重複/漏資料）。
+- 沒有 `is_active` 相關索引。
+
+### 🟡 B6. 缺少外鍵索引
+- `orders.buyer_id`、`order_items.order_id`、`order_items.product_id`、`products.seller_id` 皆無索引；EXPLAIN 顯示「我的訂單」與 `selectinload(order_items)` 都是 Seq Scan，訂單量成長後會迅速惡化。
+- 反之 `ix_*_id` 與 primary key 重複（`index=True` on PK），寫入時多維護一份無用索引。
+
+### 🟡 B7. 每個認證請求都查一次 DB
+- `get_current_user` 在 products / cart / orders 三個 router 各複製一份，每次請求都 `SELECT users`。
+- Redis 幾乎未被使用：`auth_service.get_current_user` 的 blacklist 檢查沒被任何 router 用到，`/logout` 也沒呼叫 `revoke_token` → **登出無效**（安全問題）。
+
+### 🟡 B8. 其他
+- `DistributedRateLimiter` 從未註冊為 middleware；且以 `str(current_time)` 當 ZSET member，同一秒內的請求會被合併成一筆，計數錯誤。
+- nginx 限流回 503（應為 429），且 `10r/s/IP` 對 NAT / 公司出口 / CDN 後方的使用者過嚴。
+- 商品列表/詳情完全沒有快取，熱門讀取 100% 打到 DB 與 ORM。
+- `--workers 2` 寫死，未依 CPU 核心數調整；全域 exception handler 使用 `print` + traceback，高錯誤率時本身成為 I/O 負擔。
+
+## 5. 調整方案
+
+### Phase 1：止血（1–3 天，低風險高報酬）
+
+| # | 動作 | 對應 | 預期效益 |
+|---|---|---|---|
+| 1 | bcrypt 移出 event loop：`await anyio.to_thread.run_sync(bcrypt.checkpw, ...)`（或 `run_in_threadpool`） | B1 | `/health` 等其他請求不再被拖累；login 吞吐受 CPU 核數限制但不再造成全站延遲 |
+| 2 | 改用 **Argon2id**（`argon2-cffi`）或維持 bcrypt cost 12 但加上登入專用限流 | B1 | 安全性不降、可調參數更彈性 |
+| 3 | 連線池重新配額：`pool_size=5, max_overflow=5`（4 workers × 10 = 40），並加 `pool_timeout=5` 快速失敗 | B2 | 不再撞 `max_connections` |
+| 4 | nginx upstream：`server app1:8000 max_fails=5 fail_timeout=5s;`，`proxy_next_upstream error timeout http_502;`，並加 `keepalive 64` | B2 | 局部錯誤不再放大成全站 502；減少 TCP 建連成本 |
+| 5 | 庫存扣減改為**原子條件式 UPDATE** 並檢查結果：<br>`UPDATE products SET stock_quantity = stock_quantity - :q WHERE id=:id AND stock_quantity >= :q RETURNING id`<br>rowcount=0 → 整筆交易 rollback 並回 409 | B3 | 根除超賣 |
+| 6 | 建立 Alembic 初始 migration，並補索引：`orders(buyer_id, created_at DESC)`、`order_items(order_id)`、`order_items(product_id)`、`products(seller_id)`、部分索引 `products(id) WHERE is_active`；移除重複的 `ix_*_id` | B5, B6 | 訂單查詢由 Seq Scan → Index Scan |
+| 7 | 商品列表加 `ORDER BY id` | B5 | 分頁結果穩定 |
+| 8 | nginx `limit_req_status 429;` 並依 endpoint 分級（login 嚴、商品瀏覽寬） | B8 | 正確語意 + 合理限流 |
+
+範例（#5）：
+
+```python
+# app/repositories/product.py
+from sqlalchemy import update
+
+async def decrease_stock(self, db, product_id: int, qty: int) -> bool:
+    stmt = (
+        update(Product)
+        .where(Product.id == product_id, Product.stock_quantity >= qty)
+        .values(stock_quantity=Product.stock_quantity - qty)
+        .returning(Product.id)
+    )
+    return (await db.execute(stmt)).scalar_one_or_none() is not None
+
+# app/services/order.py — 依 product_id 排序扣減，避免 deadlock
+for item in sorted(cart_items, key=lambda x: x.product_id):
+    if not await product_repo.decrease_stock(db, item.product_id, item.quantity):
+        raise HTTPException(409, f"Insufficient stock for product {item.product_id}")
+```
+
+範例（#1）：
+
+```python
+from fastapi.concurrency import run_in_threadpool
+
+if not await run_in_threadpool(verify_password, password, user.hashed_password):
+    raise HTTPException(401, "Incorrect username or password")
+```
+
+### Phase 2：架構優化（1–2 週）
+
+| # | 動作 | 對應 |
+|---|---|---|
+| 1 | 搜尋改用 `pg_trgm` + GIN index（`gin (name gin_trgm_ops)`），或 PostgreSQL full-text search（`tsvector` + GIN）；中文搜尋需求大時評估 OpenSearch/Meilisearch | B4 |
+| 2 | 分頁改 **keyset pagination**（`WHERE id > :last_id ORDER BY id LIMIT 20`），API 回傳 `next_cursor` | B5 |
+| 3 | Redis cache-aside：商品詳情（TTL 60 s + 更新時 invalidate）、熱門列表頁；使用 `singleflight`/lock 防 cache stampede | B8 |
+| 4 | 認證統一成單一 dependency（`app/dependencies/auth.py`），user 資料快取於 Redis 或直接信任 JWT claims（role、is_active），並修正 logout → blacklist | B7 |
+| 5 | 引入 **PgBouncer**（transaction pooling）集中管理連線，app 端 pool 可縮小；同時可安全地水平擴充 app 容器 | B2 |
+| 6 | 真正啟用讀寫分離（streaming replica），列表/詳情/搜尋走 read replica | B4, B5 |
+| 7 | Gunicorn + `UvicornWorker`，workers = CPU 核數；壓測與服務分機執行 | 整體 |
+
+### Phase 3：高流量場景（秒殺 / 大促）
+
+- **庫存預扣放 Redis**：Lua script 原子 `DECR`，成功者進入 queue（Redis Stream / Kafka），由 worker 非同步落庫建單；DB 只承受平穩寫入。
+- 下單 API 加 **Idempotency-Key**，避免使用者重送造成重複訂單。
+- 觀測性：Prometheus + Grafana（`prometheus-fastapi-instrumentator`）、`pg_stat_statements`、OpenTelemetry tracing，取代 `print` 日誌；設定 p99 latency 與 error rate SLO。
+
+## 6. 驗收指標（建議）
+
+修正後以相同腳本（`loadtest/`）重跑，目標：
+
+| 項目 | 現況 | Phase 1 目標 | Phase 2 目標 |
+|---|---|---|---|
+| login 期間 `/health` p99 | 830 ms | < 20 ms | < 20 ms |
+| 搶購超賣 | 74/50 | **0 超賣** | 0 超賣 |
+| 400 users search 失敗率 | 99.3% | < 1% | 0% |
+| search RPS | 76 | 76（不變） | > 1,000 |
+| products list p99 | 83 ms | < 80 ms | < 20 ms（cache hit） |
+
+## 7. 重現方式
+
+```bash
+pip install locust httpx
+cd docker && docker compose up -d
+# 建表（目前尚無 migration）
+docker compose exec app1 python -c "import asyncio,app.models;from app.database import engine,Base
+async def m():
+    async with engine.begin() as c: await c.run_sync(Base.metadata.create_all)
+asyncio.run(m())"
+# 無限流 nginx（隔離應用本身瓶頸）
+docker run -d --name nginx-nolimit --network docker_ecommerce_network -p 8080:80 \
+  -v $PWD/../loadtest/nginx-nolimit.conf:/etc/nginx/conf.d/default.conf nginx:alpine
+# 建立測試帳號（直接打 app 容器 IP，避開限流）
+python ../loadtest/create_users.py http://<app1-ip>:8000 200
+# 逐 endpoint 壓測：run.sh <label> <UserClass> <users> <host> [secs]
+../loadtest/run.sh list ProductList 50 http://localhost:8080 25
+../loadtest/run.sh login Login 50 http://localhost:8080 25
+```

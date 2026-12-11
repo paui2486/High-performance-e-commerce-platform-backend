@@ -43,7 +43,7 @@ class ECommerceUser(HttpUser):
 
     @task(10)
     def view_products(self):
-        self.client.get("/api/v1/products")
+        self.client.get("/api/v1/products/")
 
     @task(3)
     def view_cart(self):
@@ -51,7 +51,7 @@ class ECommerceUser(HttpUser):
             return
 
         headers = {"Authorization": f"Bearer {self.token}"}
-        self.client.get("/api/v1/cart", headers=headers)
+        self.client.get("/api/v1/cart/", headers=headers)
 
     @task(1)
     def add_to_cart_and_checkout(self):
@@ -61,7 +61,7 @@ class ECommerceUser(HttpUser):
         headers = {"Authorization": f"Bearer {self.token}"}
 
         # 1. Get products to find a valid product ID
-        products_resp = self.client.get("/api/v1/products")
+        products_resp = self.client.get("/api/v1/products/")
         if products_resp.status_code != 200:
             return
 
@@ -73,13 +73,13 @@ class ECommerceUser(HttpUser):
         product_id = product.get("id")
 
         # 2. Add to cart
-        self.client.post("/api/v1/cart/add", json={
+        self.client.post("/api/v1/cart/items", json={
             "product_id": product_id,
             "quantity": 1
         }, headers=headers)
 
         # 3. View Cart
-        self.client.get("/api/v1/cart", headers=headers)
+        self.client.get("/api/v1/cart/", headers=headers)
 
         # 4. Checkout (Create Order)
         # Note: In a real scenario, we might want to be careful about creating too many orders

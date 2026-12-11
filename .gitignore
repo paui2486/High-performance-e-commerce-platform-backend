@@ -51,3 +51,5 @@ htmlcov/
 
 # Alembic
 alembic/versions/*.pyc
+loadtest/tokens.json
+loadtest/results/

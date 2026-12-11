@@ -1,0 +1,43 @@
+"""Per-endpoint saturation benchmark. Select class(es) on CLI."""
+import random, json, os
+from locust import FastHttpUser, task, constant
+
+TOKENS = json.load(open(os.environ.get("BENCH_TOKENS", os.path.join(os.path.dirname(__file__), "tokens.json"))))
+
+class Health(FastHttpUser):
+    wait_time = constant(0)
+    @task
+    def t(self): self.client.get("/health")
+
+class ProductList(FastHttpUser):
+    wait_time = constant(0)
+    @task
+    def t(self): self.client.get(f"/api/v1/products/?skip={random.randint(0,200)}&limit=20", name="/products/ list")
+
+class ProductDeepPage(FastHttpUser):
+    wait_time = constant(0)
+    @task
+    def t(self): self.client.get(f"/api/v1/products/?skip={random.randint(90000,99900)}&limit=20", name="/products/ deep-offset")
+
+class ProductSearch(FastHttpUser):
+    wait_time = constant(0)
+    @task
+    def t(self): self.client.get(f"/api/v1/products/?search=abc{random.randint(0,9)}", name="/products/?search")
+
+class ProductDetail(FastHttpUser):
+    wait_time = constant(0)
+    @task
+    def t(self): self.client.get(f"/api/v1/products/{random.randint(1,100000)}", name="/products/{id}")
+
+class CartView(FastHttpUser):
+    wait_time = constant(0)
+    def on_start(self): self.h = {"Authorization": f"Bearer {random.choice(TOKENS)}"}
+    @task
+    def t(self): self.client.get("/api/v1/cart/", headers=self.h, name="/cart/")
+
+class Login(FastHttpUser):
+    wait_time = constant(0)
+    @task
+    def t(self):
+        i = random.randint(0, len(TOKENS)-1)
+        self.client.post("/api/v1/auth/login", data={"username": f"bench{i}", "password": "benchpass123"}, name="/auth/login")
