@@ -52,7 +52,8 @@ class OrderRepository(BaseRepository[Order]):
     ) -> Optional[Order]:
         query = select(Order).options(
             selectinload(Order.order_items).selectinload(OrderItem.product)
-        ).where(Order.id == order_id)
+        ).where(Order.id == order_id).execution_options(populate_existing=True)
+        # populate_existing：庫存以 Core UPDATE 扣減，identity map 中的 Product 是舊值，需重新載入
         
         result = await db.execute(query)
         return result.scalar_one_or_none()

@@ -80,7 +80,7 @@ async def test_create_order_from_cart_success(db_session):
 
     with patch("app.repositories.cart.cart_repo.get_user_cart_items", return_value=cart_items), \
          patch("app.repositories.order.order_repo.create_order_with_items", return_value=mock_order) as mock_create_order, \
-         patch("app.repositories.product.product_repo.update_stock", new_callable=AsyncMock) as mock_update_stock, \
+         patch("app.repositories.product.product_repo.decrease_stock", new_callable=AsyncMock, return_value=True) as mock_decrease_stock, \
          patch("app.repositories.cart.cart_repo.clear_cart", new_callable=AsyncMock) as mock_clear_cart, \
          patch("app.repositories.order.order_repo.get_order_with_items", return_value=mock_order):
 
@@ -97,13 +97,39 @@ async def test_create_order_from_cart_success(db_session):
         assert order_data["total_amount"] == Decimal('400.00')
         assert order_data["buyer_id"] == 1
 
-        # Verify stock updates
-        assert mock_update_stock.call_count == 2
-        mock_update_stock.assert_any_call(db_session, 1, -2)
-        mock_update_stock.assert_any_call(db_session, 2, -1)
+        # Verify stock decrements (sorted by product_id to avoid deadlocks)
+        assert mock_decrease_stock.call_count == 2
+        assert [c.args for c in mock_decrease_stock.call_args_list] == [
+            (db_session, 1, 2),
+            (db_session, 2, 1),
+        ]
 
         # Verify cart cleared
         mock_clear_cart.assert_called_once_with(db_session, 1)
+
+@pytest.mark.asyncio
+async def test_create_order_from_cart_stock_taken_concurrently(db_session):
+    """Pre-check passes on a stale value, but the atomic decrement fails -> 409, no order created."""
+    product1 = MockProduct(1, "P1", 100.0, 10)
+    product2 = MockProduct(2, "P2", 200.0, 5)
+    # cart order intentionally unsorted
+    cart_items = [MockCartItem(product2, 1), MockCartItem(product1, 2)]
+
+    with patch("app.repositories.cart.cart_repo.get_user_cart_items", return_value=cart_items), \
+         patch("app.repositories.product.product_repo.decrease_stock", new_callable=AsyncMock, side_effect=[True, False]) as mock_decrease_stock, \
+         patch("app.repositories.order.order_repo.create_order_with_items", new_callable=AsyncMock) as mock_create_order, \
+         patch("app.repositories.cart.cart_repo.clear_cart", new_callable=AsyncMock) as mock_clear_cart:
+
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.create_order_from_cart(db_session, 1, MockOrderCreate("Test Address"))
+
+        assert exc.value.status_code == 409
+        assert "P2" in exc.value.detail
+        # locks taken in product_id order
+        assert [c.args[1] for c in mock_decrease_stock.call_args_list] == [1, 2]
+        mock_create_order.assert_not_called()
+        mock_clear_cart.assert_not_called()
+
 
 @pytest.mark.asyncio
 async def test_simulate_payment_success(db_session):

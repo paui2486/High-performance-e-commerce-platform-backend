@@ -218,7 +218,65 @@ if not await run_in_threadpool(verify_password, password, user.hashed_password):
 - 下單 API 加 **Idempotency-Key**，避免使用者重送造成重複訂單。
 - 觀測性：Prometheus + Grafana（`prometheus-fastapi-instrumentator`）、`pg_stat_statements`、OpenTelemetry tracing，取代 `print` 日誌；設定 p99 latency 與 error rate SLO。
 
-## 6. 驗收指標（建議）
+## 6. Phase 1 修正後結果（2026-12-11 重測）
+
+### 6.1 已實施的修正
+
+| 項目 | 檔案 | 內容 |
+|---|---|---|
+| B1 bcrypt | `app/utils/security.py`、`app/routers/auth.py` | `verify_password_async` / `get_password_hash_async` 以 threadpool 執行；雜湊前先 `rollback()` 釋放 DB 連線 |
+| B2 連線池 | `app/config.py`、`app/database.py` | `DB_POOL_SIZE=10`、`DB_MAX_OVERFLOW=10`（2×2×20=80 < 100）、`pool_timeout=5` |
+| B2 nginx | `docker/nginx.conf` | `max_fails=5 fail_timeout=5s`、upstream `keepalive 64`、`proxy_next_upstream error timeout http_502` |
+| B3 超賣 | `app/repositories/product.py`、`app/services/order.py` | 條件式 `UPDATE … WHERE stock_quantity >= :q RETURNING`，依 `product_id` 排序扣減，失敗回 409 並 rollback 整筆交易 |
+| B4/B6 index | `app/models/*`、`migrations/versions/0001_initial_schema.py` | 首個 Alembic migration：pg_trgm GIN（name/description）、FK index、`orders(buyer_id, created_at)`、`CHECK (stock_quantity >= 0)`、移除重複的 `ix_*_id` |
+| B5 排序 | `app/repositories/product.py` | 列表 `ORDER BY id`；搜尋 `ORDER BY id + 0`（見 6.3） |
+| 新發現 | `app/database.py` | asyncpg 連線設定 `plan_cache_mode=force_custom_plan`（見 6.3） |
+| 新發現 | `app/routers/auth.py`、`app/routers/orders.py` | register / 建立訂單 / 付款在回應前明確 `commit()`（見 6.3） |
+
+### 6.2 前後對照
+
+| 測試 | 修正前 | 修正後 |
+|---|---:|---:|
+| 原 `locustfile.py` 200 users 失敗率（無 nginx 限流） | 16.8% | **0%** |
+| login 期間 `/health` RPS / p99 | 85 / 830 ms | **2,379 / 32 ms** |
+| search 飽和 RPS / p99 | 76 / 1,100 ms | **1,035 / 110 ms** |
+| 混合流量 300 users 失敗率 / 成功 RPS | 0.1% / 294 | 0% / 299 |
+| 混合流量 500 users 失敗率 / 成功 RPS | 30.2% / 321 | **0% / 495** |
+| 混合流量 800 users 失敗率 / 成功 RPS | 74.4% / 189 | **0% / 703** |
+| 搶購（庫存 50，200 人，含多商品訂單） | 賣出 74（超賣） | **賣出 50，帳實相符，無 deadlock** |
+| 註冊後立即登入（16 併發 × 320 次） | 偶發 401 | **0 失敗** |
+
+尚未改善（屬 Phase 2 範圍）：
+- **login 吞吐**仍受 bcrypt CPU 成本限制（約 14 rps / 4 workers）；差別在於不再拖垮其他 API。尖峰註冊時 login 平均延遲仍達 9.6 s → 需要水平擴充或登入專用限流。
+- **深分頁** 444 → 270 rps：加上 `ORDER BY id` 後改走 PK index 掃描 9.5 萬列（為了分頁結果正確的代價），需改 keyset pagination。
+- 混合流量 800 users 時 p99 約 1 s，瓶頸回到 app CPU（健康的退化模式）。
+
+### 6.3 修正過程中的新發現
+
+1. **asyncpg prepared statement 的 generic plan 陷阱**：asyncpg 一律使用 prepared statement，執行 5 次後 PostgreSQL 可能改用不看參數值的 generic plan，`ILIKE $1 … ORDER BY id LIMIT 20` 會沿 PK 逐列過濾（0.8 ms → 51 ms）。→ 連線層設定 `plan_cache_mode=force_custom_plan`。
+2. **`ILIKE '%kw%'` 的筆數估計不可靠**：即使是 custom plan，planner 也會隨機對某些關鍵字高估命中數而選擇 PK 掃描（實測 abc4 55 ms；調高 statistics target 後換成 abc1 出問題）。→ 搜尋時以 `ORDER BY id + 0` 阻止 PK 掃描路徑，成本改為與命中數成正比（超泛用關鍵字在 10 萬筆時約 45 ms）。長期解法：全文檢索 / 搜尋引擎並以相關度排序。
+3. **FastAPI 0.104 的 yield dependency 在回應送出後才 commit**：client 收到 200 時資料可能尚未持久化（註冊後立即登入偶發 401），若 commit 失敗則形成「回報成功但實際未寫入」。→ register / 下單 / 付款改為回應前明確 commit。其餘寫入端點（cart、products）仍有相同風險，建議 Phase 2 統一處理（例如改用 unit-of-work middleware 或升級 FastAPI 並調整 dependency 行為）。
+
+### 6.4 既有資料庫升級注意
+
+`0001` 是初始 migration，會建立所有資料表。若資料庫先前已用 `create_all` 建好表，`alembic upgrade head` 會因資料表已存在而失敗，請改為：
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX CONCURRENTLY ix_products_name_trgm ON products USING gin (name gin_trgm_ops);
+CREATE INDEX CONCURRENTLY ix_products_description_trgm ON products USING gin (description gin_trgm_ops);
+CREATE INDEX CONCURRENTLY ix_products_seller_id ON products (seller_id);
+CREATE INDEX CONCURRENTLY ix_orders_buyer_id_created_at ON orders (buyer_id, created_at);
+CREATE INDEX CONCURRENTLY ix_order_items_order_id ON order_items (order_id);
+CREATE INDEX CONCURRENTLY ix_order_items_product_id ON order_items (product_id);
+CREATE INDEX CONCURRENTLY ix_cart_items_product_id ON cart_items (product_id);
+ALTER TABLE products ADD CONSTRAINT ck_products_stock_non_negative CHECK (stock_quantity >= 0);
+DROP INDEX IF EXISTS ix_users_id, ix_products_id, ix_orders_id, ix_order_items_id, ix_cart_items_id;
+```
+
+接著執行 `alembic stamp 0001`。
+
+## 7. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
 
@@ -230,22 +288,18 @@ if not await run_in_threadpool(verify_password, password, user.hashed_password):
 | search RPS | 76 | 76（不變） | > 1,000 |
 | products list p99 | 83 ms | < 80 ms | < 20 ms（cache hit） |
 
-## 7. 重現方式
+## 8. 重現方式
 
 ```bash
 pip install locust httpx
 cd docker && docker compose up -d
-# 建表（目前尚無 migration）
-docker compose exec app1 python -c "import asyncio,app.models;from app.database import engine,Base
-async def m():
-    async with engine.begin() as c: await c.run_sync(Base.metadata.create_all)
-asyncio.run(m())"
-# 無限流 nginx（隔離應用本身瓶頸）
-docker run -d --name nginx-nolimit --network docker_ecommerce_network -p 8080:80 \
-  -v $PWD/../loadtest/nginx-nolimit.conf:/etc/nginx/conf.d/default.conf nginx:alpine
-# 建立測試帳號（直接打 app 容器 IP，避開限流）
-python ../loadtest/create_users.py http://<app1-ip>:8000 200
+# 建表
+docker compose exec app1 alembic upgrade head
+# 建立測試帳號（docker/nginx.conf 已無限流，可直接走 nginx）
+python ../loadtest/create_users.py http://localhost 200
 # 逐 endpoint 壓測：run.sh <label> <UserClass> <users> <host> [secs]
-../loadtest/run.sh list ProductList 50 http://localhost:8080 25
-../loadtest/run.sh login Login 50 http://localhost:8080 25
+../loadtest/run.sh list ProductList 50 http://localhost 25
+../loadtest/run.sh login Login 50 http://localhost 25
+# 混合流量容量曲線
+for u in 100 300 500 800; do ../loadtest/run.sh mix_$u Browse $u http://localhost 40; done
 ```

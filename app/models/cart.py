@@ -8,7 +8,7 @@ class CartItem(BaseModel):
     
     quantity = Column(Integer, default=1)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
+    product_id = Column(Integer, ForeignKey("products.id"), nullable=False, index=True)
     
     user = relationship("User", back_populates="cart_items")
     product = relationship("Product", back_populates="cart_items")

@@ -58,7 +58,11 @@ async def create_order(
     db: AsyncSession = Depends(get_write_db)
 ):
     """從購物車建立訂單"""
-    return await order_service.create_order_from_cart(db, current_user.id, order_in)
+    order = await order_service.create_order_from_cart(db, current_user.id, order_in)
+    # FastAPI 0.104 的 yield dependency（get_db 的 commit）在回應送出「之後」才執行：
+    # 先明確 commit，確保 client 收到 200 時資料已持久化（commit 失敗則回 500 而非假成功）
+    await db.commit()
+    return order
 
 
 @router.get("/", response_model=List[Order])
@@ -103,7 +107,9 @@ async def pay_order(
     db: AsyncSession = Depends(get_write_db)
 ):
     """模擬訂單付款"""
-    return await order_service.simulate_payment(db, order_id, current_user.id)
+    order = await order_service.simulate_payment(db, order_id, current_user.id)
+    await db.commit()  # 理由同 create_order
+    return order
 
 
 @router.put("/{order_id}", response_model=Order)

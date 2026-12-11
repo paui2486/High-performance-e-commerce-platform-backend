@@ -1,4 +1,4 @@
-from sqlalchemy import Column, String, Numeric, Integer, ForeignKey, Enum, Text
+from sqlalchemy import Column, String, Numeric, Integer, ForeignKey, Enum, Text, Index
 from sqlalchemy.orm import relationship
 import enum
 from app.models.base import BaseModel
@@ -34,6 +34,11 @@ class Order(BaseModel):
     buyer = relationship("User", back_populates="orders")
     order_items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
 
+    __table_args__ = (
+        # 「我的訂單」：WHERE buyer_id = ? ORDER BY created_at DESC
+        Index("ix_orders_buyer_id_created_at", "buyer_id", "created_at"),
+    )
+
 
 class OrderItem(BaseModel):
     __tablename__ = "order_items"
@@ -41,8 +46,8 @@ class OrderItem(BaseModel):
     quantity = Column(Integer, nullable=False)
     unit_price = Column(Numeric(10, 2), nullable=False)
     total_price = Column(Numeric(10, 2), nullable=False)
-    order_id = Column(Integer, ForeignKey("orders.id"), nullable=False)
-    product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
+    order_id = Column(Integer, ForeignKey("orders.id"), nullable=False, index=True)
+    product_id = Column(Integer, ForeignKey("products.id"), nullable=False, index=True)
     
     order = relationship("Order", back_populates="order_items")
     product = relationship("Product", back_populates="order_items")

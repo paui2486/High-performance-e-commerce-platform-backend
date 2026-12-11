@@ -38,8 +38,13 @@ class Settings(BaseSettings):
     RATE_LIMIT_REQUESTS: int = 100
     RATE_LIMIT_WINDOW: int = 60
     
+    # 每個 uvicorn worker 各自擁有一個 pool，總連線數 =
+    #   容器數 × workers × (DB_POOL_SIZE + DB_MAX_OVERFLOW)
+    # 必須小於 PostgreSQL max_connections（預設 100，並保留管理用連線）。
+    # 預設部署 2 容器 × 2 workers × 20 = 80。擴充 worker 時請同步下修，或改用 PgBouncer。
     DB_POOL_SIZE: int = 10
-    DB_MAX_OVERFLOW: int = 20
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_TIMEOUT: int = 5  # 取不到連線時快速失敗，而不是讓請求排隊 30 秒
     DB_POOL_RECYCLE: int = 3600
     DB_POOL_PRE_PING: bool = True
     

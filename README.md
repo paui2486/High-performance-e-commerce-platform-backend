@@ -16,7 +16,12 @@ cp .env.example .env
 docker-compose up -d
 ```
 
-3. 訪問：
+3. 建立資料表（首次部署）：
+```bash
+docker-compose exec app1 alembic upgrade head
+```
+
+4. 訪問：
 - API 文件: http://localhost/docs
 - 健康檢查: http://localhost/health
 

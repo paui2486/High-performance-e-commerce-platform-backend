@@ -60,10 +60,18 @@ class OrderService:
             "notes": order_in.notes
         }
         
-        order = await order_repo.create_order_with_items(db, order_data, order_items_data)
+        # 先扣庫存再建立訂單：上面的檢查只是 fast-fail，真正的把關在 decrease_stock。
+        # 依 product_id 排序取得 row lock，避免多商品訂單之間互相 deadlock。
+        # 任何一項扣減失敗即拋出例外，get_db 會 rollback 整筆交易（含已扣的其他商品）。
+        for cart_item in sorted(cart_items, key=lambda c: c.product_id):
+            ok = await product_repo.decrease_stock(db, cart_item.product_id, cart_item.quantity)
+            if not ok:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Insufficient stock for product '{cart_item.product.name}'"
+                )
         
-        for cart_item in cart_items:
-            await product_repo.update_stock(db, cart_item.product_id, -cart_item.quantity)
+        order = await order_repo.create_order_with_items(db, order_data, order_items_data)
         
         await cart_repo.clear_cart(db, user_id)
         

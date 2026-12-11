@@ -1,13 +1,14 @@
 from datetime import timedelta
 from fastapi import APIRouter, Depends, HTTPException, status, Form
 from fastapi.security import OAuth2PasswordRequestForm, HTTPBearer, HTTPAuthorizationCredentials
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_write_db, get_read_db
 from app.repositories.user import user_repo
 from app.schemas.user import UserCreate, User, Token
 from app.utils.security import (
-    verify_password, 
-    get_password_hash, 
+    verify_password_async,
+    get_password_hash_async,
     create_access_token, 
     create_refresh_token,
     decode_token
@@ -39,10 +40,24 @@ async def register(
             detail="Username already taken"
         )
     
+    # 結束唯讀交易、把 DB 連線還回 pool，避免在約 240 ms 的 bcrypt 運算期間佔住連線
+    await db.rollback()
+
     user_data = user_in.model_dump(exclude={"password"})
-    user_data["hashed_password"] = get_password_hash(user_in.password)
-    
-    user = await user_repo.create(db, obj_in=user_data)
+    user_data["hashed_password"] = await get_password_hash_async(user_in.password)
+
+    try:
+        user = await user_repo.create(db, obj_in=user_data)
+    except IntegrityError:
+        # 檢查與寫入之間被另一個請求搶先註冊，交給 unique constraint 把關
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email or username already registered"
+        )
+    # FastAPI 0.104 的 yield dependency（get_db 的 commit）在回應送出「之後」才執行：
+    # 先明確 commit，確保 client 收到 200 時資料已持久化（commit 失敗則回 500 而非假成功）
+    await db.commit()
     return user
 
 
@@ -64,8 +79,15 @@ async def login(
                 headers={"WWW-Authenticate": "Bearer"},
             )
         
-        # 驗證密碼
-        if not verify_password(password, user.hashed_password):
+        # 先取出需要的欄位，再結束交易把 DB 連線還回 pool
+        # （rollback 會 expire ORM 物件，之後不能再讀 user 的屬性）
+        user_id = user.id
+        hashed_password = user.hashed_password
+        is_active = user.is_active
+        await db.rollback()
+
+        # 驗證密碼（在 threadpool 執行，不阻塞 event loop）
+        if not await verify_password_async(password, hashed_password):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Incorrect username or password",
@@ -73,15 +95,15 @@ async def login(
             )
         
         # 檢查使用者狀態
-        if not user.is_active:
+        if not is_active:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Inactive user"
             )
         
         # 生成 tokens
-        access_token = create_access_token(subject=user.id)
-        refresh_token = create_refresh_token(subject=user.id)
+        access_token = create_access_token(subject=user_id)
+        refresh_token = create_refresh_token(subject=user_id)
         
         return Token(
             access_token=access_token,

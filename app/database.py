@@ -12,9 +12,19 @@ engine = create_async_engine(
     settings.DATABASE_WRITE_URI,
     pool_size=settings.DB_POOL_SIZE,
     max_overflow=settings.DB_MAX_OVERFLOW,
+    pool_timeout=settings.DB_POOL_TIMEOUT,
     pool_recycle=settings.DB_POOL_RECYCLE,
     pool_pre_ping=settings.DB_POOL_PRE_PING,
     echo=settings.DEBUG,
+    connect_args={
+        "server_settings": {
+            # asyncpg 一律使用 prepared statement；執行 5 次後 PostgreSQL 可能改用
+            # 不看參數值的 generic plan。對 ILIKE 搜尋 + ORDER BY id LIMIT 而言，
+            # generic plan 會沿 PK 逐列過濾（實測 0.8 ms → 51 ms 以上），
+            # 因此強制每次依實際參數規劃（planning 成本約 0.5 ms）。
+            "plan_cache_mode": "force_custom_plan",
+        }
+    },
 )
 
 # 向後兼容

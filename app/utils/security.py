@@ -4,6 +4,7 @@ from jose import jwt, JWTError
 import bcrypt
 from app.config import get_settings
 import secrets
+from starlette.concurrency import run_in_threadpool
 
 settings = get_settings()
 
@@ -81,3 +82,18 @@ def decode_token(token: str) -> Optional[dict]:
         return payload
     except JWTError:
         return None
+
+
+async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+    """
+    非阻塞版本的密碼驗證。
+    bcrypt (cost=12) 每次約 240 ms 的 CPU 運算，若在 async 函式中直接呼叫，
+    會卡住整個 worker 的 event loop，連 /health 都會被拖慢。
+    丟到 threadpool 執行（bcrypt 運算期間會釋放 GIL）。
+    """
+    return await run_in_threadpool(verify_password, plain_password, hashed_password)
+
+
+async def get_password_hash_async(password: str) -> str:
+    """非阻塞版本的密碼雜湊，理由同 verify_password_async。"""
+    return await run_in_threadpool(get_password_hash, password)
