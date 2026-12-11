@@ -46,6 +46,7 @@ services:
     image: oliver006/redis_exporter:v1.62.0
     environment:
       - REDIS_ADDR=redis://redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -54,6 +55,7 @@ services:
     image: oliver006/redis_exporter:v1.62.0
     environment:
       - REDIS_ADDR=redis://redis_cache:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
     networks:
       - ecommerce_network
     restart: unless-stopped

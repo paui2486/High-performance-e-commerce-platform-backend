@@ -3,6 +3,9 @@ from sqlalchemy.orm import DeclarativeBase
 from typing import AsyncGenerator
 from fastapi import Request
 import redis.asyncio as redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from redis.exceptions import ConnectionError as RedisConnectionError
 from app.config import get_settings
 
 settings = get_settings()
@@ -56,6 +59,12 @@ _redis_common = dict(
     decode_responses=True,
     socket_timeout=settings.REDIS_SOCKET_TIMEOUT,
     socket_connect_timeout=settings.REDIS_CONNECT_TIMEOUT,
+    # Redis 重啟 / 故障轉移後，連線池中的舊連線已被關閉，第一次使用會 ConnectionError。
+    # 遇到 ConnectionError 立即重連重試一次（實測修正前 Redis 重啟後 10 個已登入請求有 4 個 503）。
+    # 不對 TimeoutError 重試：Redis 卡住時重試只會讓每個請求多等一個 socket_timeout。
+    # Retry 預設 supported_errors 也包含 TimeoutError，必須明確限縮
+    retry=Retry(NoBackoff(), retries=1, supported_errors=(RedisConnectionError,)),
+    retry_on_error=[RedisConnectionError],
 )
 
 # 狀態 Redis：token 黑名單、限流計數。資料不可遺失，部署時須設 maxmemory-policy noeviction。

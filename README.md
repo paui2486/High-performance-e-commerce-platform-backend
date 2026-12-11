@@ -8,7 +8,7 @@
 ```bash
 cd docker
 cp .env.example .env
-# 編輯 .env 填入你的密鑰
+# 編輯 .env 填入你的密鑰（REDIS_PASSWORD 必填，可用 openssl rand -hex 32 產生）
 ```
 
 2. 啟動所有服務：
@@ -55,6 +55,12 @@ docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXT
 docker-compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d   # 壓測模式
 docker-compose -f docker-compose.yml up -d app1 app2 nginx                    # 恢復正式設定
 ```
+
+> PostgreSQL 與 Redis 不對外發布 port。需要從主機連線（psql、redis-cli、本機 uvicorn）時：
+> ```bash
+> docker-compose -f docker-compose.yml -f docker-compose.dev.yml up -d   # 只綁 127.0.0.1
+> redis-cli -a "$REDIS_PASSWORD" ping
+> ```
 
 ### 方式二：本地開發
 

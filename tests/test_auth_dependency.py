@@ -136,3 +136,17 @@ async def test_blacklist_uses_state_redis_and_user_cache_uses_cache_redis():
     cache.delete.assert_awaited_once_with("user:7")
     cache.exists.assert_not_called()
     state.get.assert_not_called()
+
+
+def test_redis_clients_retry_once_on_connection_error_only():
+    """Redis 重啟後連線池中的舊連線會 ConnectionError：重試一次；逾時不重試。"""
+    from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
+
+    from app.database import redis_cache_client, redis_client
+
+    for client in (redis_client, redis_cache_client):
+        retry = client.connection_pool.connection_kwargs["retry"]
+        assert retry._retries == 1
+        # 實際決定是否重試的是 Retry 物件的 supported_errors（預設含 TimeoutError）
+        assert retry._supported_errors == (RedisConnectionError,)
+        assert not issubclass(RedisTimeoutError, retry._supported_errors)

@@ -479,7 +479,9 @@ COMMIT;
 - 要送出告警通知需要另外部署 Alertmanager（目前只能在 Prometheus Alerts 頁面查看）。
 - 正式環境應把容器 log 送到集中式系統（Loki / ELK）；容器重建後 `docker logs` 會消失。這次 A/B 測試時就遇到過。
 - `PUT /cart/items/{product_id}` 更新數量時不檢查庫存，仍是「讀 → 改 → flush → refresh」3 條 SQL。
-- docker-compose 把 PostgreSQL（5432）與 Redis（6379）對外發布 port，且 Redis 沒有密碼；正式環境應移除 `ports` 或只綁定 127.0.0.1。
+- ~~PostgreSQL / Redis 對外發布 port、Redis 無密碼~~ → 已修正，見 7.11。
+- Redis 目前只有單一密碼（`default` 使用者擁有全部權限）。可再以 ACL 拆出 app 專用帳號，禁用 `CONFIG`、`FLUSHALL`、`KEYS` 等指令。
+- 密碼以環境變數傳入容器，`docker inspect` 看得到 environment；需要更嚴格時改用 Docker secrets 或外部 secret manager。
 
 ### 7.10 第二階段收尾：Redis 拆分、購物車寫入、價格約束
 
@@ -583,6 +585,52 @@ COMMIT;
 - 同一天修正前的 1,000 users 是 881 RPS、p95 710 ms。keepalive 連線反覆重建可能是原因之一，但 VM 本身也有波動，不把差距全部歸因於修正。
 - 切回正式設定（不疊壓測檔）後再確認限流仍然有效：40 個並發登入中 30 個 429；400 個並發商品詳情中 138 個 429。
 
+### 7.11 資料庫與 Redis 對外暴露、Redis 無密碼
+
+**重現**（從主機對外 IP 連線，模擬外部攻擊者）：
+- PostgreSQL 5432、Redis 6379 都可以直接連入。
+- **Redis 不需要密碼**：`PING`、`CONFIG GET` 都能成功。
+
+可能造成的危害：
+- 清空登出紀錄，讓已登出的 token 全部復活。
+- 改回會淘汰資料的設定（`allkeys-lru`）。
+- 用 `CONFIG SET dir` 加 `dbfilename` 寫入任意檔案，進一步取得容器的執行權限。
+
+**修正**
+- 移除 PostgreSQL 與 Redis 的 `ports`，只留在 docker 內部網路。本機開發需要直連時疊加 `docker-compose.dev.yml`，只綁 `127.0.0.1`。
+- 兩台 Redis 都設 `requirepass`。
+  - `REDIS_PASSWORD` 是必填：未設定時 `docker compose` 拒絕啟動，錯誤訊息會指出缺少這個變數。
+  - 密碼寫進容器內權限 0600 的設定檔，不放在指令參數裡，`ps` 和 `docker inspect` 的 command 都看不到。
+  - redis-server 以 `exec` 成為 PID 1，`docker stop` 時能正常寫完 AOF。
+- app 和兩個 redis_exporter 都帶入密碼。
+
+**驗證過程中發現並修正的兩個問題**
+
+1. **只重建 app 容器就會整站 502**。
+   - nginx 只在啟動時解析一次 `app1` / `app2` 的 IP，app 重建換了 IP 之後，nginx 一直連舊位址，直到手動重啟 nginx。
+   - 修正：upstream 加 `zone` 和 `resolve`，設定 `resolver 127.0.0.11 valid=10s`，image 固定為支援此功能的 `nginx:1.31-alpine`。
+   - 驗證：強迫 app1 換到新 IP（舊 IP 由其他容器佔住）。nginx 不重啟的情況下，約 10–20 秒內就開始 50/50 分流到新 IP，過渡期間 200 個請求全部成功。
+2. **Redis 重啟後，已登入的請求會失敗**。
+   - 連線池裡的舊連線已被 Redis 關閉，每條第一次使用時會 `ConnectionError`。黑名單查詢是 fail-closed，所以回 503。修正前 Redis 重啟後 10 個已登入請求中有 4 個 503。
+   - 修正：只對 `ConnectionError` 重連重試一次。redis-py 的 `Retry` 預設也會對 `TimeoutError` 重試，所以必須明確限縮 `supported_errors`，否則 Redis 卡住時每個請求會多等 0.5 秒。
+   - 驗證：Redis 重啟後 40 個已登入請求，連續 3 輪皆 40/40 成功；Redis 卡住時仍在 0.5 秒回 503，沒有重試。
+
+**驗證結果**
+
+| 項目 | 修正前 | 修正後 |
+|---|---|---|
+| 外部連 5432 / 6379 | 可連線 | 拒絕連線（對外只剩 80） |
+| 未認證 `PING` / `CONFIG GET` | 成功 | `NOAUTH` |
+| docker 網路內未認證或密碼錯誤 | 成功 | `NOAUTH` / `WRONGPASS` |
+| 密碼出現在 command / `/proc/1/cmdline` | — | 否 |
+| 重建 Redis 容器後黑名單 | — | 保留（AOF），已登出 token 仍被拒 |
+| `.env` 未設 `REDIS_PASSWORD` | — | `docker compose` 拒絕啟動 |
+
+壓測（疊加 `docker-compose.loadtest.yml`）：
+- 逐端點與混合負載全部 0 失敗、0 個 429、0 次 connection reset。
+- 800 users：789 RPS，p95 24 ms。
+- nginx 新舊設定同時段交錯 A/B：health 7,119 / 7,421（舊）vs 7,139 / 7,505（新），差異在雜訊範圍內。同一設定兩回合之間本身就差 4–10%。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
@@ -599,7 +647,8 @@ COMMIT;
 
 ```bash
 pip install locust httpx
-cd docker && docker compose up -d
+cd docker && cp .env.example .env   # 填入密鑰；REDIS_PASSWORD 必填（openssl rand -hex 32）
+docker compose up -d
 # 建表
 docker compose exec app1 alembic upgrade head
 
