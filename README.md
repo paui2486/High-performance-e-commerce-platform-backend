@@ -48,12 +48,27 @@ docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXT
 | `REDIS_HOST` | `localhost` | **狀態 Redis**（token 黑名單、限流）。必須設 `maxmemory-policy noeviction` |
 | `REDIS_CACHE_HOST` | 同 `REDIS_HOST` | **快取 Redis**（使用者快取）。可設 `allkeys-lru`；docker compose 預設為 `redis_cache` |
 
+### 未付款訂單逾時取消
+
+下單即扣庫存；`order_expirer` 服務（`python -m app.jobs.expire_orders`）定期取消逾時未付款的訂單並歸還庫存。
+升級既有資料庫時先執行 `alembic upgrade head`（0003 以 `CREATE INDEX CONCURRENTLY` 建立部分索引，不鎖表）。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `ORDER_PAYMENT_TIMEOUT_MINUTES` | `30` | 付款期限。**API 與 `order_expirer` 必須相同**（compose 已共用同一個變數） |
+| `ORDER_EXPIRY_INTERVAL_SECONDS` | `30` | 掃描間隔 |
+| `ORDER_EXPIRY_BATCH_SIZE` | `200` | 每筆交易處理的訂單數 |
+| `ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS` | `60` | 單輪上限；DB 卡住時放棄本輪、下輪重試 |
+| `ORDER_EXPIRER_METRICS_PORT` | `9101` | job 的 Prometheus metrics |
+
+手動補跑一輪：`docker-compose run --rm order_expirer python -m app.jobs.expire_orders --once`
+
 ### 壓測
 
 壓測時疊加 `docker-compose.loadtest.yml`，豁免壓測來源的兩層限流；結束後不帶此檔重新 up 即恢復：
 ```bash
 docker-compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d   # 壓測模式
-docker-compose -f docker-compose.yml up -d app1 app2 nginx                    # 恢復正式設定
+docker-compose -f docker-compose.yml up -d app1 app2 nginx order_expirer     # 恢復正式設定
 ```
 
 > PostgreSQL 與 Redis 不對外發布 port。需要從主機連線（psql、redis-cli、本機 uvicorn）時：

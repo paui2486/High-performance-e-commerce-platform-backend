@@ -1,4 +1,6 @@
-from sqlalchemy import Column, String, Numeric, Integer, ForeignKey, Enum, Text, Index
+from datetime import timedelta
+
+from sqlalchemy import Column, String, Numeric, Integer, ForeignKey, Enum, Text, Index, text
 from sqlalchemy.orm import relationship
 import enum
 from app.models.base import BaseModel
@@ -37,7 +39,19 @@ class Order(BaseModel):
     __table_args__ = (
         # 「我的訂單」：WHERE buyer_id = ? ORDER BY created_at DESC
         Index("ix_orders_buyer_id_created_at", "buyer_id", "created_at"),
+        # 逾時掃描：WHERE status = 'PENDING' AND created_at < cutoff。
+        # 部分索引只包含待付款訂單，訂單表再大，索引也只有「目前待付款」那一小部分
+        Index("ix_orders_pending_created_at", "created_at",
+              postgresql_where=text("status = 'PENDING'")),
     )
+
+    @property
+    def payment_deadline(self):
+        """待付款訂單的付款期限；其他狀態為 None。"""
+        if self.status != OrderStatus.PENDING or self.created_at is None:
+            return None
+        from app.config import get_settings
+        return self.created_at + timedelta(minutes=get_settings().ORDER_PAYMENT_TIMEOUT_MINUTES)
 
 
 class OrderItem(BaseModel):

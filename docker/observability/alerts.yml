@@ -95,3 +95,26 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "快取 Redis 每秒淘汰超過 100 個 key，快取命中率下降，考慮加大 maxmemory"
+
+      - alert: OrderExpirerDown
+        expr: up{job="order_expirer"} == 0 or absent(up{job="order_expirer"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "未付款訂單逾時取消 job 停止；逾時訂單不會被取消，庫存持續被佔住"
+
+      - alert: OrderExpirerStalled
+        # 程序活著但每輪都失敗（例如 DB 連不上、SQL 錯誤）
+        expr: time() - order_expiry_last_success_timestamp_seconds > 300
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "逾時取消 job 超過 5 分鐘沒有成功完成一輪，請看 order_expirer log"
+
+      - alert: PendingOrdersOverdue
+        # 每輪掃描後仍有逾時未處理的訂單：job 跟不上下單量（調大 batch / 縮短間隔）或被卡住
+        expr: orders_pending_overdue > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "持續有超過付款期限仍為 PENDING 的訂單（{{ $value }} 筆）"

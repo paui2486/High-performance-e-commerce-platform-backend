@@ -776,7 +776,7 @@
       "gridPos": {
         "x": 0,
         "y": 59,
-        "w": 24,
+        "w": 12,
         "h": 8
       },
       "fieldConfig": {
@@ -807,6 +807,79 @@
           "refId": "A",
           "expr": "sum by (from_status, to_status) (increase(order_status_transitions_total[5m]))",
           "legendFormat": "{{from_status}} → {{to_status}}"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "type": "timeseries",
+      "title": "Unpaid order expiry",
+      "description": "逾時取消的訂單數、仍逾時未處理的訂單、距上次成功掃描秒數",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 59,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "increase(orders_expired_total[5m])",
+          "legendFormat": "expired / 5m"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "orders_pending_overdue",
+          "legendFormat": "overdue still pending"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "time() - order_expiry_last_success_timestamp_seconds",
+          "legendFormat": "seconds since last sweep"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "D",
+          "expr": "increase(order_expiry_runs_total{result=\"error\"}[5m])",
+          "legendFormat": "failed sweeps / 5m"
         }
       ]
     }

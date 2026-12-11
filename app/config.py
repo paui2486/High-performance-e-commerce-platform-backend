@@ -52,6 +52,14 @@ class Settings(BaseSettings):
     # 不受應用層限流的來源網段（逗號分隔 CIDR），例如壓測機、內部健康檢查。預設不豁免任何來源。
     RATE_LIMIT_EXEMPT_CIDRS: str = ""
 
+    # 未付款訂單逾時取消（app/jobs/expire_orders.py，由 order_expirer 容器執行）
+    # 下單即扣庫存；超過期限未付款的訂單自動取消並歸還庫存，避免「下單不付款」佔住庫存。
+    ORDER_PAYMENT_TIMEOUT_MINUTES: int = 30
+    ORDER_EXPIRY_INTERVAL_SECONDS: float = 30.0   # 掃描間隔
+    ORDER_EXPIRY_BATCH_SIZE: int = 200            # 每筆交易最多處理的訂單數（交易短、鎖持有時間短）
+    ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS: float = 60.0  # 單輪上限：DB 卡住（半斷線）時放棄本輪，下輪重試
+    ORDER_EXPIRER_METRICS_PORT: int = 9101
+
     # 觀測性
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"          # json | text

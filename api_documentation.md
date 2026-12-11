@@ -390,7 +390,9 @@
 ### 1. 建立訂單
 
 *   **Endpoint:** `POST /orders/`
-*   **說明:** 從當前購物車的內容建立一張新訂單。
+*   **說明:** 從當前購物車的內容建立一張新訂單。下單時即扣除庫存。
+*   **付款期限:** 訂單須在建立後 `ORDER_PAYMENT_TIMEOUT_MINUTES`（預設 30 分鐘）內付款，期限見回應的 `payment_deadline`。
+    逾時未付款的訂單會被背景 job 自動取消（`status: cancelled`、`payment_status: failed`）並歸還庫存。
 *   **認證:** `Bearer <access_token>`
 *   **請求主體 (Request Body):** `application/json`
     ```json
@@ -405,11 +407,12 @@
       "id": 1,
       "order_number": "ORD123456789",
       "total_amount": 1000.00,
-      "status": "PENDING",
-      "payment_status": "UNPAID",
+      "status": "pending",
+      "payment_status": "pending",
       "buyer_id": 1,
       "created_at": "2025-11-14T12:00:00Z",
       "updated_at": "2025-11-14T12:00:00Z",
+      "payment_deadline": "2025-11-14T12:30:00Z",
       "shipping_address": "123 Example St, City",
       "notes": "請在下午送達",
       "order_items": [
@@ -468,9 +471,13 @@
 ### 4. 模擬訂單付款
 
 *   **Endpoint:** `POST /orders/{order_id}/pay`
-*   **說明:** 模擬對一張訂單進行付款。
+*   **說明:** 模擬對一張訂單進行付款。只有訂單本人、狀態為 `pending` 且未超過 `payment_deadline` 時可付款。
 *   **認證:** `Bearer <access_token>`
-*   **成功回應 (Success Response):** `200 OK` (回傳更新後的訂單詳情，`payment_status` 應為 `PAID`)
+*   **成功回應 (Success Response):** `200 OK`（回傳更新後的訂單詳情：`status: paid`、`payment_status: completed`、`payment_deadline: null`）
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Payment deadline has passed"`：已超過付款期限（以資料庫時間判斷），訂單即將被自動取消
+    *   `400 Bad Request` `"Order cannot be paid"`：訂單已付款、已取消（含逾時自動取消）
+    *   `404 Not Found`：訂單不存在或不是本人的訂單
 *   **範例 cURL:**
     ```bash
     curl -X POST "http://your-domain.com/orders/1/pay" \

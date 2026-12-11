@@ -474,7 +474,7 @@ COMMIT;
 
 - ~~🔴 Redis 使用 `allkeys-lru`，黑名單可被淘汰~~ → 已修正，見 7.10。
 - ~~商品價格缺少 DB 層 `CHECK (price > 0)`~~ → 已修正，見 7.10。
-- 待付款訂單會無限期佔住庫存，下單限流只能降低濫用速度，仍需要「逾時未付款自動取消」機制。
+- ~~待付款訂單會無限期佔住庫存~~ → 已修正，見 7.12。
 - Redis 卡住時，登入要多等 1.5 秒（3 次呼叫各 0.5 秒 timeout）。可以加入 circuit breaker，連續失敗後短時間內直接跳過 Redis。
 - 要送出告警通知需要另外部署 Alertmanager（目前只能在 Prometheus Alerts 頁面查看）。
 - 正式環境應把容器 log 送到集中式系統（Loki / ELK）；容器重建後 `docker logs` 會消失。這次 A/B 測試時就遇到過。
@@ -630,6 +630,46 @@ COMMIT;
 - 逐端點與混合負載全部 0 失敗、0 個 429、0 次 connection reset。
 - 800 users：789 RPS，p95 24 ms。
 - nginx 新舊設定同時段交錯 A/B：health 7,119 / 7,421（舊）vs 7,139 / 7,505（新），差異在雜訊範圍內。同一設定兩回合之間本身就差 4–10%。
+
+### 7.12 未付款訂單逾時取消
+
+**問題**：下單即扣庫存，但待付款訂單永遠不會過期。
+- 測試環境當時有 85 筆 PENDING 訂單，最久的已 243 分鐘，佔住 111 件庫存。
+- 惡意或忘記付款的訂單會讓商品顯示缺貨（搶購時尤其嚴重）。下單限流只能降低速度，無法釋放已佔住的庫存。
+- `orders` 也沒有能支援「找出逾時待付款訂單」的索引，隨訂單累積只能全表掃描。
+
+**設計**
+
+| 元件 | 做法 | 為什麼 |
+|---|---|---|
+| 獨立 job | `order_expirer` 服務（`app/jobs/expire_orders.py`），每 30 秒一輪 | 不放在 API worker 內：否則 2 容器 × 2 worker 各跑一份，API 擴容時 job 數量跟著變；job 與 API 的例外、連線互相隔離 |
+| 認領訂單 | `UPDATE orders … WHERE id IN (SELECT … ORDER BY created_at LIMIT 200 FOR UPDATE SKIP LOCKED) AND status='PENDING' RETURNING id` | `SKIP LOCKED`：跳過正被付款（持有列鎖）或被其他 expirer 處理的訂單，多開 expirer 也不會重複歸還庫存 |
+| 歸還庫存 | 依 `product_id` 彙總 → `ORDER BY id FOR UPDATE` 鎖商品 → 逐商品加回 | 與下單扣庫存相同的上鎖順序，避免 deadlock |
+| 分批 | 每批 200 筆一筆交易，直到某批不足 200 | 交易短、鎖持有時間短，不擋下單與付款 |
+| 付款期限 | `/pay` 的 CAS 加上 `created_at > now() - timeout` | 以 **DB 時鐘** 判斷，與 job 同一個時鐘；job 停擺時逾時訂單也不能付款 |
+| 單輪上限 | `asyncio.wait_for(…, 60 s)` | DB 半斷線時 asyncpg 可能無限期等待；逾時放棄本輪，該批整筆 rollback、下一輪重新認領 |
+| 部分索引 | `ix_orders_pending_created_at ON orders (created_at) WHERE status='PENDING'`（migration 0003，`CREATE INDEX CONCURRENTLY`） | 只收錄待付款訂單，大小與歷史訂單量無關；建索引不鎖表 |
+| API | 回應新增 `payment_deadline`；逾時付款回 400 `Payment deadline has passed`；逾時取消後 `payment_status = failed` | 前端可顯示倒數，並區分「逾時」與「已付款／已取消」 |
+| 觀測 | metrics：`orders_expired_total`、`order_expiry_runs_total{result}`、`order_expiry_last_success_timestamp_seconds`、`orders_pending_overdue`；dashboard 新增 Unpaid order expiry 面板 | — |
+| 告警 | `OrderExpirerDown`（target 消失 5 分鐘）、`OrderExpirerStalled`（超過 5 分鐘沒有成功一輪）、`PendingOrdersOverdue`（逾時未處理 > 0 持續 10 分鐘） | 規則共 15 條 |
+
+**驗證**
+
+| 項目 | 結果 |
+|---|---|
+| 既有逾時訂單 | job 啟動第一輪 0.14 秒取消 85 筆（`cancelled / failed`）；3 個商品共 111 件庫存精確歸還，其餘 100,002 個商品庫存完全不變 |
+| 部分索引（交易內灌 100 萬筆歷史訂單後 rollback） | 索引 16 kB（heap 89 MB）；掃描 **0.09 ms**（Index Scan）vs 強制 Seq Scan **78 ms**。目前 239 筆時 planner 選 Seq Scan，屬正確選擇 |
+| 付款 vs 逾時取消競態 | 3 輪共 550 筆訂單，期限設在 0–3 秒內，期限前後 4 秒內隨機付款，**3 個 expirer 同時以 0.2 秒間隔掃描**：付款成功 221 筆 ⇔ 最終 `paid` 221 筆，不一致 0；非法狀態 0；庫存差異 0；3 個 expirer 處理筆數加總等於取消筆數（33 + 44 + 18 = 95），沒有重複處理 |
+| 期限邊界 | 期限前 5 秒付款 → 200；期限後 1 秒付款（expirer 已停止）→ 400 `Payment deadline has passed`；expirer 恢復後第一輪即取消該筆 |
+| DB 卡住（`docker pause` 15 秒，單輪上限設 5 秒） | 兩輪記錄 `expiry sweep timed out`，恢復後自動繼續成功，程序不中斷 |
+| `docker stop` | 0.3 秒內收到 SIGTERM 正常結束（`order expirer stopped`） |
+| 壓測（loadtest overlay，800 users 混合負載 60 秒，中途灌入 5,000 筆逾時訂單） | 794 RPS、p95 18 ms、0 失敗（前次 789 RPS / 24 ms）；5,000 筆在 0.3 秒內以 25 批取消，庫存精確歸還；expirer CPU ≈ 0% |
+| 正式設定 | 回到正式設定後 40 次登入出現 429；Prometheus 7 個 target up、15 條規則健康 |
+
+**注意**
+- `ORDER_PAYMENT_TIMEOUT_MINUTES` 在 API 與 job 必須相同；compose 已讓兩者讀同一個變數。
+- 驗證時發現 `POST /orders/` 每請求 11 條 SQL，會觸發 `SlowQueriesPerRequest`（門檻 10）。這是既有下單流程（購物車鎖、逐商品扣庫存、寫訂單與明細、清購物車、重新載入），本次未改動，列入後續優化。
+- 測試中在交易內插入 100 萬筆後 rollback，`orders.id` sequence 不會回捲（PostgreSQL 的 sequence 不受交易控制），之後的訂單 id 從 1,000,xxx 開始，不影響功能。
 
 ## 8. 驗收指標（建議）
 

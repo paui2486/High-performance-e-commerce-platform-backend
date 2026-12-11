@@ -11,6 +11,10 @@ scrape_configs:
     static_configs:
       - targets: ["app1:8000", "app2:8000"]
 
+  - job_name: order_expirer
+    static_configs:
+      - targets: ["order_expirer:9101"]
+
   - job_name: postgres
     static_configs:
       - targets: ["postgres_exporter:9187"]

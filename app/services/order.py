@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import HTTPException, status
@@ -6,6 +7,7 @@ from app.repositories.cart import cart_repo
 from app.repositories.product import product_repo
 from app.models.order import OrderStatus, PaymentStatus
 from app.models.user import UserRole
+from app.config import get_settings
 from app.observability.metrics import ORDER_TRANSITIONS
 from app.schemas.order import Order, OrderCreate
 from app.schemas.user import User
@@ -123,9 +125,19 @@ class OrderService:
             expected_status=OrderStatus.PENDING,
             new_status=OrderStatus.PAID,
             new_payment_status=PaymentStatus.COMPLETED,
+            # 付款期限以 DB 時間判斷，與逾時取消 job 同一個時鐘：
+            # 期限一過，即使 job 尚未掃到這筆訂單，也不能再付款
+            created_within=timedelta(minutes=get_settings().ORDER_PAYMENT_TIMEOUT_MINUTES),
         )
         if not paid:
-            # 不是 PENDING（已付款、已取消，或剛好被同時取消）
+            current = await order_repo.get_order_with_items(db, order_id)
+            if current is not None and current.status == OrderStatus.PENDING:
+                # 仍是 PENDING 卻更新失敗 → 已超過付款期限（等待逾時 job 取消並歸還庫存）
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Payment deadline has passed"
+                )
+            # 不是 PENDING（已付款、已取消／逾時取消，或剛好被同時取消）
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Order cannot be paid"

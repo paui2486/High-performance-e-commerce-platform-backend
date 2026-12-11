@@ -69,6 +69,8 @@ class OrderInDB(OrderBase):
     buyer_id: int
     created_at: datetime
     updated_at: datetime
+    # 待付款訂單的付款期限（created_at + ORDER_PAYMENT_TIMEOUT_MINUTES）；逾時未付款會自動取消
+    payment_deadline: Optional[datetime] = None
     
     class Config:
         from_attributes = True

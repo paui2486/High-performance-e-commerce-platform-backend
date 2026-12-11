@@ -32,6 +32,7 @@ services:
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
     depends_on:
       - postgres_master
       - redis
@@ -57,10 +58,41 @@ services:
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
     depends_on:
       - postgres_master
       - redis
       - redis_cache
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+
+  # 未付款訂單逾時取消（app/jobs/expire_orders.py）。與 API 同一個 image，獨立程序執行，
+  # 每 ORDER_EXPIRY_INTERVAL_SECONDS 掃描一次；多開也安全（SKIP LOCKED），但一個就夠。
+  # metrics 在 :9101（只在 ecommerce_network 內，由 Prometheus 抓取）。
+  order_expirer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "app.jobs.expire_orders"]
+    environment:
+      - SECRET_KEY=${SECRET_KEY}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - DATABASE_WRITE_HOST=postgres_master
+      - DATABASE_WRITE_PASSWORD=${POSTGRES_PASSWORD}
+      - DATABASE_READ_HOST=postgres_master
+      - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
+      - REDIS_HOST=redis
+      - REDIS_CACHE_HOST=redis_cache
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+      - DEBUG=false
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
+      - ORDER_EXPIRY_INTERVAL_SECONDS=${ORDER_EXPIRY_INTERVAL_SECONDS:-30}
+      # 單一程序：不用 multiprocess 模式，直接由 prometheus_client 的 http server 提供 metrics
+      - PROMETHEUS_MULTIPROC_DIR=
+    depends_on:
+      - postgres_master
     networks:
       - ecommerce_network
     restart: unless-stopped

@@ -1,5 +1,6 @@
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
+from datetime import timedelta
 from decimal import Decimal
 from fastapi import HTTPException
 from app.services.order import OrderService, OrderStatus, PaymentStatus
@@ -151,6 +152,7 @@ async def test_simulate_payment_success(db_session):
             expected_status=OrderStatus.PENDING,
             new_status=OrderStatus.PAID,
             new_payment_status=PaymentStatus.COMPLETED,
+            created_within=timedelta(minutes=30),
         )
 
 
@@ -166,8 +168,22 @@ async def test_simulate_payment_other_buyer_gets_404(db_session):
 @pytest.mark.asyncio
 async def test_simulate_payment_not_pending_or_concurrently_cancelled(db_session):
     mock_order = MockOrder(1, 1, Decimal('100.00'), OrderStatus.PENDING, PaymentStatus.PENDING)
+    cancelled = MockOrder(1, 1, Decimal('100.00'), OrderStatus.CANCELLED, PaymentStatus.FAILED)
+    with patch("app.repositories.order.order_repo.get_order_with_items", side_effect=[mock_order, cancelled]), \
+         patch("app.repositories.order.order_repo.compare_and_set_status", new_callable=AsyncMock, return_value=False):
+        with pytest.raises(HTTPException) as exc:
+            await OrderService.simulate_payment(db_session, 1, 1)
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Order cannot be paid"
+
+
+@pytest.mark.asyncio
+async def test_simulate_payment_after_deadline(db_session):
+    """CAS 失敗但訂單仍是 PENDING → 已超過付款期限（逾時 job 尚未掃到）。"""
+    mock_order = MockOrder(1, 1, Decimal('100.00'), OrderStatus.PENDING, PaymentStatus.PENDING)
     with patch("app.repositories.order.order_repo.get_order_with_items", return_value=mock_order), \
          patch("app.repositories.order.order_repo.compare_and_set_status", new_callable=AsyncMock, return_value=False):
         with pytest.raises(HTTPException) as exc:
             await OrderService.simulate_payment(db_session, 1, 1)
     assert exc.value.status_code == 400
+    assert exc.value.detail == "Payment deadline has passed"
