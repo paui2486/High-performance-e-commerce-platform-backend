@@ -26,12 +26,14 @@ services:
       - DATABASE_READ_HOST=postgres_master
       - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
       - REDIS_HOST=redis
+      - REDIS_CACHE_HOST=redis_cache
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     depends_on:
       - postgres_master
       - redis
+      - redis_cache
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -48,12 +50,14 @@ services:
       - DATABASE_READ_HOST=postgres_master
       - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
       - REDIS_HOST=redis
+      - REDIS_CACHE_HOST=redis_cache
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
     depends_on:
       - postgres_master
       - redis
+      - redis_cache
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -84,13 +88,23 @@ services:
       - ecommerce_network
     restart: unless-stopped
 
+  # 狀態 Redis：token 黑名單、限流計數。noeviction —— 記憶體滿時拒絕寫入（app 回 503 / 限流 fail-open），
+  # 而不是默默淘汰黑名單讓已登出的 token 重新生效。AOF 持久化，重啟後黑名單仍在。
   redis:
     image: redis:7-alpine
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
     volumes:
       - redis_data:/data
     ports:
       - "6379:6379"
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+
+  # 快取 Redis：使用者快取等可重建的資料。allkeys-lru，滿了淘汰最久未用的 key；不持久化。
+  redis_cache:
+    image: redis:7-alpine
+    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
     networks:
       - ecommerce_network
     restart: unless-stopped

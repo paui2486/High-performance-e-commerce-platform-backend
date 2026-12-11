@@ -3,10 +3,12 @@
 
 - 驗證 JWT 簽章、到期時間與 token 類型（純 CPU，不查 DB）
 - 檢查 Redis 黑名單（登出、refresh token 輪替後的舊 token）
-- 使用者資料快取於 Redis（TTL USER_CACHE_TTL 秒），快取未命中才查 DB
+- 使用者資料快取於「快取 Redis」（TTL USER_CACHE_TTL 秒），快取未命中才查 DB
+- 黑名單存在「狀態 Redis」（noeviction），不會因記憶體壓力被淘汰
 
 Redis 故障策略：
 - 黑名單查詢失敗 → fail-closed（503），寧可暫時無法使用，也不放行可能已登出的 token
+- 黑名單寫入失敗（例如狀態 Redis 記憶體已滿而拒絕寫入）→ 503，登出 / refresh 不會假裝成功
 - 使用者快取讀寫失敗 → 退回查 DB，僅記錄 log
 """
 import hashlib
@@ -18,7 +20,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.exceptions import RedisError
 
-from app.database import ReadSessionLocal, redis_client
+from app.database import ReadSessionLocal, redis_cache_client, redis_client
 from app.models.user import UserRole
 from app.observability import context as request_context
 from app.observability.metrics import REDIS_ERRORS
@@ -70,15 +72,26 @@ async def is_token_revoked(payload: dict, token: str) -> bool:
 async def revoke_token(payload: dict, token: str) -> None:
     """把 token 列入黑名單直到它原本的到期時間（之後 JWT 本身就失效，不必再保留）。"""
     remaining = int(payload.get("exp", 0) - time.time())
-    if remaining > 0:
+    if remaining <= 0:
+        return
+    try:
         await redis_client.set(_BLACKLIST_KEY.format(_token_id(payload, token)), "1", ex=remaining)
+    except RedisError as exc:
+        # 寫不進黑名單 = token 仍然有效。必須讓呼叫端失敗（登出回 503、refresh 不發新 token），
+        # 不能回 200 讓使用者以為已經登出。
+        REDIS_ERRORS.labels("token_blacklist").inc()
+        logger.error("Token revocation failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service temporarily unavailable, please retry",
+        )
 
 
 async def load_user(user_id: int) -> Optional[User]:
     """先讀 Redis 快取，未命中再查 DB 並回填。"""
     key = _USER_CACHE_KEY.format(user_id)
     try:
-        cached = await redis_client.get(key)
+        cached = await redis_cache_client.get(key)
         if cached:
             return User.model_validate_json(cached)
     except RedisError as exc:
@@ -93,7 +106,7 @@ async def load_user(user_id: int) -> Optional[User]:
         user = User.model_validate(db_user)
 
     try:
-        await redis_client.set(key, user.model_dump_json(), ex=USER_CACHE_TTL)
+        await redis_cache_client.set(key, user.model_dump_json(), ex=USER_CACHE_TTL)
     except RedisError as exc:
         REDIS_ERRORS.labels("user_cache").inc()
         logger.warning("User cache write failed: %s", exc)
@@ -102,7 +115,7 @@ async def load_user(user_id: int) -> Optional[User]:
 
 async def invalidate_user_cache(user_id: int) -> None:
     """變更使用者狀態（停用、改角色等）後呼叫，讓變更立即生效。"""
-    await redis_client.delete(_USER_CACHE_KEY.format(user_id))
+    await redis_cache_client.delete(_USER_CACHE_KEY.format(user_id))
 
 
 async def get_current_user(

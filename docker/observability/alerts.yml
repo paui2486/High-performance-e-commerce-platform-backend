@@ -73,9 +73,25 @@ groups:
         annotations:
           summary: "PostgreSQL 連線數超過 max_connections 的 85%"
 
-      - alert: RedisMemoryHigh
-        expr: redis_memory_used_bytes / redis_memory_max_bytes > 0.9 and redis_memory_max_bytes > 0
-        for: 10m
+      # 狀態 Redis 為 noeviction：記憶體滿時拒絕寫入 → 登出 / refresh 回 503、限流 fail-open
+      - alert: StateRedisMemoryHigh
+        expr: (redis_memory_used_bytes{purpose="state"} / redis_memory_max_bytes{purpose="state"} > 0.8) and redis_memory_max_bytes{purpose="state"} > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "狀態 Redis 記憶體超過 80%；滿了之後登出 / refresh 會失敗（503）、限流失效"
+
+      - alert: StateRedisEvictionPolicyWrong
+        # redis_exporter 以 redis_instance_info 的 maxmemory_policy label 回報淘汰策略
+        expr: absent(redis_instance_info{purpose="state", maxmemory_policy="noeviction"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "無法確認狀態 Redis 的 maxmemory-policy 為 noeviction（黑名單可能被淘汰）"
+
+      - alert: CacheRedisEvictingHeavily
+        expr: rate(redis_evicted_keys_total{purpose="cache"}[5m]) > 100
+        for: 15m
         labels: {severity: warning}
         annotations:
-          summary: "Redis 記憶體使用超過 maxmemory 90%（allkeys-lru 會開始淘汰黑名單 / 限流 key）"
+          summary: "快取 Redis 每秒淘汰超過 100 個 key，快取命中率下降，考慮加大 maxmemory"

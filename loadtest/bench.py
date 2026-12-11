@@ -35,6 +35,13 @@ class CartView(FastHttpUser):
     @task
     def t(self): self.client.get("/api/v1/cart/", headers=self.h, name="/cart/")
 
+class CartAdd(FastHttpUser):
+    """加入購物車（寫入路徑：查商品 + upsert）。避開前 1,000 號商品（部分已被其他測試扣光庫存）。"""
+    wait_time = constant(0)
+    def on_start(self): self.h = {"Authorization": f"Bearer {random.choice(TOKENS)}"}
+    @task
+    def t(self): self.client.post("/api/v1/cart/items", json={"product_id": random.randint(1000, 100000), "quantity": 1}, headers=self.h, name="/cart/items")
+
 class Login(FastHttpUser):
     wait_time = constant(0)
     @task

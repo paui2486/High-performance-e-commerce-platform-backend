@@ -11,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.config import get_settings
-from app.database import ReadSessionLocal, engine, redis_client
+from app.database import ReadSessionLocal, engine, redis_cache_client, redis_client
 from app.observability.db import instrument_engine
 from app.observability.log import setup_logging
 from app.observability.metrics import DB_POOL_TIMEOUTS, render as render_metrics
@@ -33,6 +33,8 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down")
     await engine.dispose()
     await redis_client.aclose()
+    if redis_cache_client is not redis_client:
+        await redis_cache_client.aclose()
 
 
 app = FastAPI(
@@ -114,9 +116,12 @@ async def _check_db() -> None:
 
 @app.get("/health/ready")
 async def readiness_check():
-    """Readiness：DB 與 Redis 都可用才回 200，供負載平衡器 / k8s 決定是否導流量進來。"""
+    """Readiness：DB 與 Redis（狀態 / 快取）都可用才回 200，供負載平衡器 / k8s 決定是否導流量進來。"""
     checks = {}
-    for name, probe in (("database", _check_db), ("redis", redis_client.ping)):
+    probes = [("database", _check_db), ("redis", redis_client.ping)]
+    if redis_cache_client is not redis_client:
+        probes.append(("redis_cache", redis_cache_client.ping))
+    for name, probe in probes:
         try:
             await asyncio.wait_for(probe(), timeout=2)
             checks[name] = "ok"

@@ -52,4 +52,6 @@ ENV PROMETHEUS_MULTIPROC_DIR=/tmp/prometheus_multiproc
 # --no-access-log：access log 改由 app 的 ObservabilityMiddleware 以 JSON 輸出（含 route、DB 統計、request_id）
 # --forwarded-allow-ips "*"：app 容器不對外開 port，只有 nginx 連得到；
 #   nginx 以 $remote_addr 覆寫 X-Forwarded-For（見 docker/nginx.conf），client 無法偽造來源 IP
-CMD ["sh", "-c", "rm -rf \"$PROMETHEUS_MULTIPROC_DIR\" && mkdir -p \"$PROMETHEUS_MULTIPROC_DIR\" && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --log-level info --no-access-log --proxy-headers --forwarded-allow-ips '*'"]
+# --timeout-keep-alive 75：必須大於 nginx upstream 的 keepalive_timeout（60s）。
+#   uvicorn 預設 5 秒就關閉閒置連線，nginx 仍會重用它而收到 connection reset（GET 會重試，POST 直接 502）
+CMD ["sh", "-c", "rm -rf \"$PROMETHEUS_MULTIPROC_DIR\" && mkdir -p \"$PROMETHEUS_MULTIPROC_DIR\" && exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --log-level info --no-access-log --timeout-keep-alive 75 --proxy-headers --forwarded-allow-ips '*'"]

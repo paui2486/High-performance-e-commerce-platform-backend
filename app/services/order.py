@@ -47,7 +47,8 @@ class OrderService:
         user_id: int, 
         order_in: OrderCreate
     ) -> Order:
-        cart_items = await cart_repo.get_user_cart_items(db, user_id)
+        # 鎖住購物車列，避免下單期間並發加入的商品被一起清空（見 cart_repo.get_user_cart_items）
+        cart_items = await cart_repo.get_user_cart_items(db, user_id, for_update=True)
         
         if not cart_items:
             raise HTTPException(
@@ -105,7 +106,8 @@ class OrderService:
         
         order = await order_repo.create_order_with_items(db, order_data, order_items_data)
         
-        await cart_repo.clear_cart(db, user_id)
+        # 只刪除這張訂單用到的購物車列；下單期間並發加入的新商品留在購物車
+        await cart_repo.clear_cart(db, user_id, item_ids=[c.id for c in cart_items])
         
         return await order_repo.get_order_with_items(db, order.id)
     

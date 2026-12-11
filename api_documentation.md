@@ -131,8 +131,13 @@
 ### 5. 使用者登出
 
 *   **Endpoint:** `POST /auth/logout`
-*   **說明:** 使用者登出。後端目前僅回傳成功訊息，前端需自行清除 token。
+*   **說明:** 使用者登出。後端會註銷目前的 access token；若 body 帶 `refresh_token` 也一併註銷（建議帶上，否則該 refresh token 在到期前仍可換發新 token）。
 *   **認證:** `Bearer <access_token>`
+*   **請求主體 (選填):** `application/json`
+    ```json
+    { "refresh_token": "..." }
+    ```
+*   **錯誤回應:** `503`：註銷暫時無法寫入，**token 仍然有效**。請依 `Retry-After` 重試，不要當作已登出。
 *   **成功回應 (Success Response):** `200 OK`
     ```json
     {
@@ -303,7 +308,8 @@
 ### 2. 添加商品到購物車
 
 *   **Endpoint:** `POST /cart/items`
-*   **說明:** 將指定數量的商品加入購物車。如果商品已存在，則會更新數量。
+*   **說明:** 將指定數量的商品加入購物車。如果商品已存在，則累加數量（並發請求也不會遺失數量）。
+*   **錯誤回應:** `404` 商品不存在或已下架；`400 Insufficient stock`：累加後的購物車數量超過庫存（不只檢查這次加入的數量）。
 *   **認證:** `Bearer <access_token>`
 *   **請求主體 (Request Body):** `application/json`
     ```json

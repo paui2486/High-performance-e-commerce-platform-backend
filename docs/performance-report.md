@@ -472,12 +472,116 @@ COMMIT;
 
 ### 7.9 已知限制與後續
 
-- **🔴 Redis 使用 `allkeys-lru`**：記憶體滿時可能淘汰 token 黑名單和限流 key，**已登出的 token 會重新生效**。建議把安全狀態（黑名單、限流）與快取分到不同的 Redis，或改用 `noeviction` / `volatile-ttl`，並以 `RedisMemoryHigh` 告警監控。
-- 商品價格缺少 DB 層 `CHECK (price > 0)`（見 7.8 第 3 點）。
+- ~~🔴 Redis 使用 `allkeys-lru`，黑名單可被淘汰~~ → 已修正，見 7.10。
+- ~~商品價格缺少 DB 層 `CHECK (price > 0)`~~ → 已修正，見 7.10。
 - 待付款訂單會無限期佔住庫存，下單限流只能降低濫用速度，仍需要「逾時未付款自動取消」機制。
 - Redis 卡住時，登入要多等 1.5 秒（3 次呼叫各 0.5 秒 timeout）。可以加入 circuit breaker，連續失敗後短時間內直接跳過 Redis。
 - 要送出告警通知需要另外部署 Alertmanager（目前只能在 Prometheus Alerts 頁面查看）。
 - 正式環境應把容器 log 送到集中式系統（Loki / ELK）；容器重建後 `docker logs` 會消失。這次 A/B 測試時就遇到過。
+- `PUT /cart/items/{product_id}` 更新數量時不檢查庫存，仍是「讀 → 改 → flush → refresh」3 條 SQL。
+- docker-compose 把 PostgreSQL（5432）與 Redis（6379）對外發布 port，且 Redis 沒有密碼；正式環境應移除 `ports` 或只綁定 127.0.0.1。
+
+### 7.10 第二階段收尾：Redis 拆分、購物車寫入、價格約束
+
+**A. 已登出的 token 會重新生效（Redis 淘汰策略）**
+
+重現：登出後舊 token 回 401；把 Redis 塞滿，觸發淘汰 34,354 個 key 之後，黑名單全部消失，**同一個 token 回到 200**。
+
+修正：
+- 拆成兩台 Redis：
+  - **狀態 Redis**（`redis`）：放黑名單和限流，設 `noeviction`，開 AOF。
+  - **快取 Redis**（`redis_cache`）：放使用者快取，設 `allkeys-lru`，不持久化。
+- 狀態 Redis 滿了會拒絕寫入，黑名單寫入失敗時，登出 / refresh 回 503，不再假裝成功。
+- 告警新增 `StateRedisMemoryHigh`（> 80%）、`StateRedisEvictionPolicyWrong`、`CacheRedisEvictingHeavily`。
+- `/health/ready` 同時檢查兩台 Redis。
+
+驗證：
+
+| 情境 | 結果 |
+|---|---|
+| 同樣塞滿狀態 Redis | 淘汰 0 個 key，黑名單仍在，已登出 token 仍是 401 |
+| 狀態 Redis 滿時登出 | 503（token 仍可用，client 被明確告知登出失敗） |
+| 狀態 Redis 滿時登入 | 200（限流 fail-open） |
+| 快取 Redis 塞滿 | 正常淘汰 64 個 key，功能不受影響 |
+| 誤把狀態 Redis 設成 `allkeys-lru` | 下一次 scrape 時告警表達式就觸發；改回後解除 |
+
+修正過程中也修了兩個監控設定的錯誤：
+- 原本告警用的 metric `redis_config_maxmemory_policy` 並不存在，正確的是 `redis_instance_info` 的 `maxmemory_policy` label。
+- 自訂的 target label `role` 跟 exporter 原有的 `role`（master / replica）衝突，已改名為 `purpose`。
+
+**B. `POST /cart/items`：6 條 SQL，而且並發時會遺失數量**
+
+重現：同一使用者並發 20 次「加入 1 個」，全部回 200，**購物車只剩 4 個**。原因是「讀 → 在 Python 裡 +1 → 寫回」的 lost update。
+
+修正：
+- 改用一條原子 upsert：`INSERT … ON CONFLICT (user_id, product_id) DO UPDATE SET quantity = cart_items.quantity + EXCLUDED.quantity RETURNING …`，加上查商品共 **2 條 SQL**。
+- 改用「累加後的數量」檢查庫存。原本只檢查這次加入的數量，可以分多次加到超過庫存。
+- 下單時清空購物車原本是 SELECT 全部再逐筆 DELETE（N+1 條 SQL），改成一條 DELETE。
+
+修正過程的測試又發現一個既有問題：
+- **下單期間並發加入的其他商品會被一起刪掉**：既不在購物車，也不在訂單裡，實測 5/5 遺失。
+- 原因是 `FOR UPDATE` 只鎖得住已經存在的列，並發 INSERT 的新列不受影響，而整批刪除又會把它一起刪掉。
+- 改為下單時 `SELECT … FOR UPDATE OF cart_items` 鎖住要下單的列，並且只刪除這些列（`DELETE … WHERE id IN (…)`）。
+
+驗證：
+
+| 情境 | 修正前 | 修正後 |
+|---|---|---|
+| 並發 20 次加入同一商品 | 購物車剩 4 | 購物車 20（兩輪皆一致） |
+| 每個加入購物車請求的 SQL 數（Prometheus 量測） | 6 | 2.00 |
+| 庫存 5，每次加 2，加 4 次 | 4 次全部成功（購物車 8） | 200, 200, 400, 400（購物車 4） |
+| 下單期間並發加入其他商品，30 輪 | 5/5 遺失 | 30/30 保留在購物車 |
+| CartAdd 50 users（同時段交錯 A/B） | 551 / 548 RPS，p50 78 / 85 ms | 650 / 627 RPS（**+16%**），p50 65 / 70 ms |
+
+**C. 價格約束**
+
+- 商品 model 新增 `CHECK (price > 0)`；migration `0002`：
+  - 先以 `NOT VALID` 加上約束：新寫入立即受檢查，不必掃描全表。
+  - 既有資料全部合規時接著 `VALIDATE`；有違規資料時只輸出警告，不讓 migration 失敗，也不擅自修改資料。
+- 「價格 > 0」的驗證從共用的 `ProductBase` 移到 `ProductCreate` / `ProductUpdate`：回應 schema 不再因為一筆舊資料讓讀取永遠回 500。
+- 補上 `ProductUpdate` 原本完全沒有的價格與庫存驗證（之前可以把價格改成 0 或負數）。
+
+驗證：
+
+| 情境 | 結果 |
+|---|---|
+| 測試 DB 跑 migration | 1 筆違規 → `NOT VALID` 加警告；修正該筆後 `VALIDATE` 成功 |
+| SQL 直接寫入 price=0 | 被 DB 拒絕 |
+| 讀取價格 0 的舊商品 | 500 → 200 |
+| API 建立 price=0 | 422 |
+| API 更新 price 為 0、−10，或 stock 為 −1 | 422 |
+| API 更新 price 為 120 | 200 |
+
+**D. 壓測過程發現：upstream keepalive 競態**
+
+- 混合負載 52,929 個請求中出現 1 個 502。nginx log 顯示是 `Connection reset by peer`。
+- 原因：uvicorn 預設閒置 5 秒就關閉 keepalive 連線，nginx 卻會保留 60 秒並重用。GET 會靠 `proxy_next_upstream` 重試，**POST（下單、付款）不會重試，會直接 502**。
+- 修正：uvicorn `--timeout-keep-alive 75`，nginx upstream `keepalive_timeout 60s`。
+- 驗證：反覆「高並發 4 秒 → 閒置 8 秒」的重現腳本，connection reset 從 4 次降到 0 次。
+
+**E. 壓測結果**（疊加 `docker-compose.loadtest.yml` 豁免限流）
+
+逐端點（50 users，登入 20 users）：
+
+| 端點 | RPS | p50 / p95 / p99（ms） | 失敗 |
+|---|---|---|---|
+| /health | 7,884 | 5 / 8 / 11 | 0 |
+| 商品列表 | 1,415 | 30 / 61 / 140 | 0 |
+| 商品詳情 | 1,684 | 23 / 62 / 140 | 0 |
+| 搜尋 | 1,174 | 37 / 70 / 150 | 0 |
+| 購物車 | 1,288 | 33 / 72 / 130 | 0 |
+| 深分頁 | 322 | 140 / 320 / 390 | 0 |
+| 登入 | 14.7 | 1,300 / 1,500 / 1,600 | 0 |
+
+混合負載（keepalive 修正後）：
+
+| users | RPS | p50 / p95 / p99（ms） | 失敗 | `/cart/items` p95 |
+|---|---|---|---|---|
+| 800 | 787 | 6 / 23 / 850 | 0 | 45 ms |
+| 1,000 | 982 | 7 / 30 / 760 | 0 | 61 ms |
+
+- 同一天修正前的 1,000 users 是 881 RPS、p95 710 ms。keepalive 連線反覆重建可能是原因之一，但 VM 本身也有波動，不把差距全部歸因於修正。
+- 切回正式設定（不疊壓測檔）後再確認限流仍然有效：40 個並發登入中 30 個 429；400 個並發商品詳情中 138 個 429。
 
 ## 8. 驗收指標（建議）
 
@@ -499,24 +603,23 @@ cd docker && docker compose up -d
 # 建表
 docker compose exec app1 alembic upgrade head
 
-# 壓測機與服務在同一台時，nginx 看到的來源是 docker bridge gateway（例：172.18.0.1）。
-# 壓測前把它加進兩層限流的豁免名單，否則註冊 / 登入 / 大量請求會被 429 擋下：
-echo "172.18.0.1 1;" > nginx-ratelimit-exempt.conf
-echo "RATE_LIMIT_EXEMPT_CIDRS=172.18.0.1/32" >> .env
-docker compose up -d app1 app2 nginx
+# 壓測模式：疊加 docker-compose.loadtest.yml，豁免壓測來源的 nginx 與 app 兩層限流
+# （預設豁免 docker bridge 網段；遠端壓測機請設 LOADTEST_EXEMPT_CIDRS 並編輯 nginx-ratelimit-exempt.loadtest.conf）
+docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d
 
 # 建立測試帳號
 python ../loadtest/create_users.py http://localhost 200
 # 逐 endpoint 壓測：run.sh <label> <UserClass> <users> <host> [secs]
 ../loadtest/run.sh list ProductList 50 http://localhost 25
-../loadtest/run.sh login Login 50 http://localhost 25
+../loadtest/run.sh cartadd CartAdd 50 http://localhost 30
+../loadtest/run.sh login Login 20 http://localhost 25
 # 混合流量容量曲線
-for u in 100 300 500 800; do ../loadtest/run.sh mix_$u Browse $u http://localhost 40; done
+for u in 100 300 500 800 1000; do ../loadtest/run.sh mix_$u Browse $u http://localhost 60; done
 
 # 觀測性堆疊（Grafana http://localhost:3000、Prometheus http://localhost:9090）
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 docker compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
 
-# 壓測結束後記得清空豁免名單
-git checkout nginx-ratelimit-exempt.conf
+# 壓測結束：不帶 loadtest 檔重新 up，恢復限流
+docker compose -f docker-compose.yml up -d app1 app2 nginx
 ```

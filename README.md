@@ -45,6 +45,16 @@ docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXT
 | `ACCESS_LOG` | `false` | 每個請求一行 app access log（慢請求與 5xx 永遠記錄）；高流量下開啟約降低 6–24% 吞吐量 |
 | `SLOW_REQUEST_MS` | `500` | 慢請求門檻 |
 | `REDIS_SOCKET_TIMEOUT` | `0.5` | Redis 指令逾時（秒） |
+| `REDIS_HOST` | `localhost` | **狀態 Redis**（token 黑名單、限流）。必須設 `maxmemory-policy noeviction` |
+| `REDIS_CACHE_HOST` | 同 `REDIS_HOST` | **快取 Redis**（使用者快取）。可設 `allkeys-lru`；docker compose 預設為 `redis_cache` |
+
+### 壓測
+
+壓測時疊加 `docker-compose.loadtest.yml`，豁免壓測來源的兩層限流；結束後不帶此檔重新 up 即恢復：
+```bash
+docker-compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d   # 壓測模式
+docker-compose -f docker-compose.yml up -d app1 app2 nginx                    # 恢復正式設定
+```
 
 ### 方式二：本地開發
 

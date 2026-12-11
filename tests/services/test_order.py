@@ -14,7 +14,11 @@ class MockProduct:
         self.is_active = is_active
 
 class MockCartItem:
+    _next_id = 1
+
     def __init__(self, product, quantity):
+        self.id = MockCartItem._next_id
+        MockCartItem._next_id += 1
         self.product = product
         self.product_id = product.id
         self.quantity = quantity
@@ -105,7 +109,7 @@ async def test_create_order_from_cart_success(db_session):
         ]
 
         # Verify cart cleared
-        mock_clear_cart.assert_called_once_with(db_session, 1)
+        mock_clear_cart.assert_called_once_with(db_session, 1, item_ids=[c.id for c in cart_items])
 
 @pytest.mark.asyncio
 async def test_create_order_from_cart_stock_taken_concurrently(db_session):

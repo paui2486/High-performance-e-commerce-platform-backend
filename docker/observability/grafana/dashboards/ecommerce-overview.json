@@ -657,7 +657,7 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "Redis ops/s & memory",
+      "title": "Redis ops/s, memory, evictions (state / cache)",
       "description": "",
       "datasource": {
         "type": "prometheus",
@@ -696,7 +696,7 @@
           },
           "refId": "A",
           "expr": "rate(redis_commands_processed_total[1m])",
-          "legendFormat": "ops/s"
+          "legendFormat": "{{purpose}} ops/s"
         },
         {
           "datasource": {
@@ -705,7 +705,16 @@
           },
           "refId": "B",
           "expr": "redis_memory_used_bytes / 1e6",
-          "legendFormat": "memory MB"
+          "legendFormat": "{{purpose}} memory MB"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "rate(redis_evicted_keys_total[1m])",
+          "legendFormat": "{{purpose}} evicted/s"
         }
       ]
     },

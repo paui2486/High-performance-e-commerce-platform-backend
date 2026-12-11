@@ -51,16 +51,28 @@ ReadSessionLocal = async_sessionmaker(bind=read_only_engine, **_session_kwargs)
 # 向後兼容
 WriteSessionLocal = SessionLocal
 
-# Redis 連線
-redis_client = redis.Redis(
-    host=settings.REDIS_HOST,
-    port=settings.REDIS_PORT,
+_redis_common = dict(
     password=settings.REDIS_PASSWORD if settings.REDIS_PASSWORD else None,
-    db=settings.REDIS_DB,
     decode_responses=True,
     socket_timeout=settings.REDIS_SOCKET_TIMEOUT,
     socket_connect_timeout=settings.REDIS_CONNECT_TIMEOUT,
 )
+
+# 狀態 Redis：token 黑名單、限流計數。資料不可遺失，部署時須設 maxmemory-policy noeviction。
+redis_client = redis.Redis(
+    host=settings.REDIS_HOST, port=settings.REDIS_PORT, db=settings.REDIS_DB, **_redis_common
+)
+
+# 快取 Redis：可被淘汰的資料（使用者快取）。未另外設定時與狀態 Redis 相同。
+if settings.REDIS_CACHE_HOST:
+    redis_cache_client = redis.Redis(
+        host=settings.REDIS_CACHE_HOST,
+        port=settings.REDIS_CACHE_PORT or settings.REDIS_PORT,
+        db=settings.REDIS_CACHE_DB,
+        **_redis_common,
+    )
+else:
+    redis_cache_client = redis_client
 
 
 class Base(DeclarativeBase):

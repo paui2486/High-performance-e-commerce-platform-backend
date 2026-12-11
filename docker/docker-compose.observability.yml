@@ -50,6 +50,14 @@ services:
       - ecommerce_network
     restart: unless-stopped
 
+  redis_cache_exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    environment:
+      - REDIS_ADDR=redis://redis_cache:6379
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+
   nginx_exporter:
     image: nginx/nginx-prometheus-exporter:1.3.0
     command:

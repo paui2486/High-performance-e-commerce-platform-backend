@@ -1,0 +1,19 @@
+# 壓測專用覆蓋設定：豁免壓測來源的 nginx 與 app 兩層限流，避免限流干擾測試結果。
+# ⚠️ 只在壓測時疊加，正式環境不要使用：
+#   docker compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d
+# 壓測結束後不帶此檔重新 up 即恢復限流：
+#   docker compose -f docker-compose.yml up -d app1 app2 nginx
+#
+# 預設豁免 docker bridge 網段（壓測機與服務同一台時，nginx 看到的來源是 bridge gateway，例：172.18.0.1）。
+# 壓測機在別台時，設 LOADTEST_EXEMPT_CIDRS 並把該 IP 加進 nginx-ratelimit-exempt.loadtest.conf。
+# 註：帳號登入失敗鎖定不受豁免影響（壓測請使用正確密碼）。
+services:
+  app1:
+    environment:
+      - RATE_LIMIT_EXEMPT_CIDRS=${LOADTEST_EXEMPT_CIDRS:-172.16.0.0/12,127.0.0.1/32}
+  app2:
+    environment:
+      - RATE_LIMIT_EXEMPT_CIDRS=${LOADTEST_EXEMPT_CIDRS:-172.16.0.0/12,127.0.0.1/32}
+  nginx:
+    volumes:
+      - ./nginx-ratelimit-exempt.loadtest.conf:/etc/nginx/ratelimit-exempt.conf:ro

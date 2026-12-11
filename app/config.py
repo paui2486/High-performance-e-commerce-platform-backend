@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     REDIS_PORT: int = 6379
     REDIS_PASSWORD: Optional[str] = None
     REDIS_DB: int = 0
+    # 快取用 Redis（使用者快取，未來的商品快取）。與上面的「狀態 Redis」分開：
+    # - 狀態 Redis（token 黑名單、限流計數）必須設 maxmemory-policy noeviction，絕不能被淘汰，
+    #   否則記憶體壓力下黑名單被 LRU 淘汰，已登出的 token 會重新生效
+    # - 快取 Redis 設 allkeys-lru，滿了淘汰最久未用的 key 即可
+    # 未設定時沿用 REDIS_HOST / REDIS_PORT（本機開發用；正式部署請分開）
+    REDIS_CACHE_HOST: Optional[str] = None
+    REDIS_CACHE_PORT: Optional[int] = None
+    REDIS_CACHE_DB: int = 0
     # Redis 指令正常在 1 ms 內完成。沒有 timeout 時，Redis 卡住（網路分割、慢指令阻塞）會讓請求無限期等待，
     # fail-open / fail-closed 都來不及發生，請求在 app 內堆積直到整個服務不可用。
     REDIS_SOCKET_TIMEOUT: float = 0.5

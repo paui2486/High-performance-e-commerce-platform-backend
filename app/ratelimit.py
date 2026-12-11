@@ -139,8 +139,11 @@ def limit_per_ip(rule: RateLimit):
 
 def limit_per_user(rule: RateLimit):
     # 依賴 get_current_user：FastAPI 在同一請求內會快取 dependency 結果，不會重複驗證 token
-    async def dependency(current_user: User = Depends(get_current_user)) -> None:
+    async def dependency(request: Request, current_user: User = Depends(get_current_user)) -> None:
         if not get_settings().RATE_LIMIT_ENABLED:
+            return
+        # 豁免來源（壓測機、內部批次）對所有規則都豁免，不只 per-IP 規則
+        if is_exempt(client_ip(request)):
             return
         await enforce(rule, str(current_user.id))
 

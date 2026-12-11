@@ -98,8 +98,18 @@ async def test_per_user_limit_keys_on_user_id(settings):
     gcra = AsyncMock(return_value=[1, 0])
     dep = ratelimit.limit_per_user(RULE).dependency
     with patch.object(ratelimit, "_gcra", gcra):
-        await dep(current_user=SimpleNamespace(id=42))
+        await dep(req("8.8.8.8"), current_user=SimpleNamespace(id=42))
     assert gcra.call_args.kwargs["keys"] == ["rl:test_rule:42"]
+
+
+@pytest.mark.asyncio
+async def test_per_user_limit_honours_exempt_source(settings):
+    settings.RATE_LIMIT_EXEMPT_CIDRS = "172.16.0.0/12"
+    gcra = AsyncMock(return_value=[0, 1000])
+    dep = ratelimit.limit_per_user(RULE).dependency
+    with patch.object(ratelimit, "_gcra", gcra):
+        await dep(req("172.18.0.1"), current_user=SimpleNamespace(id=42))
+    gcra.assert_not_called()
 
 
 # ---- 登入失敗計數 -------------------------------------------------------------

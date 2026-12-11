@@ -3,24 +3,44 @@ from typing import Optional
 from decimal import Decimal
 
 
+def _check_price(v: Optional[Decimal]) -> Optional[Decimal]:
+    if v is not None and v <= 0:
+        raise ValueError('價格必須大於 0')
+    return v
+
+
+def _check_stock(v: Optional[int]) -> Optional[int]:
+    if v is not None and v < 0:
+        raise ValueError('庫存不可為負數')
+    return v
+
+
 class ProductBase(BaseModel):
+    """
+    商品共用欄位。
+
+    輸入驗證（價格 > 0、庫存 >= 0）只放在 ProductCreate / ProductUpdate：
+    回應 schema（Product）若也套用，DB 中任何一筆不合規的舊資料都會讓讀取該商品永遠回 500
+    （實測：價格為 0 的商品每次 GET 都是 ResponseValidationError）。資料正確性由 DB CHECK 約束保證。
+    """
     name: str
     description: Optional[str] = None
     price: Decimal
     stock_quantity: int = 0
     category: Optional[str] = None
     image_url: Optional[str] = None
-    
-    @field_validator('price')
-    @classmethod
-    def validate_price(cls, v):
-        if v <= 0:
-            raise ValueError('價格必須大於 0')
-        return v
 
 
 class ProductCreate(ProductBase):
-    pass
+    @field_validator('price')
+    @classmethod
+    def validate_price(cls, v):
+        return _check_price(v)
+
+    @field_validator('stock_quantity')
+    @classmethod
+    def validate_stock(cls, v):
+        return _check_stock(v)
 
 
 class ProductUpdate(BaseModel):
@@ -31,6 +51,17 @@ class ProductUpdate(BaseModel):
     category: Optional[str] = None
     image_url: Optional[str] = None
     is_active: Optional[bool] = None
+
+    # 原本更新時完全不檢查，可把價格改為 0 或負數
+    @field_validator('price')
+    @classmethod
+    def validate_price(cls, v):
+        return _check_price(v)
+
+    @field_validator('stock_quantity')
+    @classmethod
+    def validate_stock(cls, v):
+        return _check_stock(v)
 
 
 class ProductInDB(ProductBase):

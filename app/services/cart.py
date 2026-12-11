@@ -54,19 +54,24 @@ class CartService:
                 detail="Insufficient stock"
             )
         
-        cart_item = await cart_repo.add_to_cart(db, user_id, product_id, quantity)
-        updated_item = await cart_repo.get_cart_item(db, user_id, product_id)
-        await db.refresh(updated_item, ["product"])
-        
-        subtotal = updated_item.product.price * updated_item.quantity
+        # 共 2 條 SQL：查商品 + 原子 upsert（原本 6 條）
+        item = await cart_repo.add_quantity(db, user_id, product_id, quantity)
+
+        # 以累加後的「購物車總數量」檢查庫存（原本只檢查這次加入的數量，可以分多次加超過庫存）。
+        # 拋出 4xx 時 CommitBeforeResponseRoute 不會 commit，get_db 會 rollback 這次 upsert。
+        if item.quantity > product.stock_quantity:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Insufficient stock"
+            )
         
         return CartItemSchema(
-            id=updated_item.id,
-            user_id=updated_item.user_id,
-            product_id=updated_item.product_id,
-            quantity=updated_item.quantity,
-            product=updated_item.product,
-            subtotal=subtotal
+            id=item.id,
+            user_id=item.user_id,
+            product_id=item.product_id,
+            quantity=item.quantity,
+            product=product,
+            subtotal=product.price * item.quantity
         )
 
 

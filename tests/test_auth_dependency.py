@@ -27,7 +27,8 @@ def redis_mock():
     m = AsyncMock()
     m.exists.return_value = 0
     m.get.return_value = None
-    with patch.object(auth, "redis_client", m):
+    # 測試中狀態 Redis 與快取 Redis 指向同一個 mock
+    with patch.object(auth, "redis_client", m), patch.object(auth, "redis_cache_client", m):
         yield m
 
 
@@ -102,3 +103,36 @@ async def test_require_seller(redis_mock):
         await auth.require_seller(current_user=make_user(role=UserRole.BUYER))
     assert exc.value.status_code == 403
     assert (await auth.require_seller(current_user=make_user(role=UserRole.SELLER))).role == UserRole.SELLER
+
+
+@pytest.mark.asyncio
+async def test_revoke_failure_raises_503_instead_of_pretending_success():
+    """狀態 Redis 拒絕寫入（例如 noeviction 下記憶體已滿）時，登出 / refresh 不能回 200。"""
+    from redis.exceptions import ResponseError
+
+    state = AsyncMock()
+    state.set.side_effect = ResponseError("OOM command not allowed when used memory > 'maxmemory'.")
+    token = create_access_token(1)
+    with patch.object(auth, "redis_client", state):
+        with pytest.raises(HTTPException) as exc:
+            await auth.revoke_token(decode_token(token), token)
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_blacklist_uses_state_redis_and_user_cache_uses_cache_redis():
+    state, cache = AsyncMock(), AsyncMock()
+    state.exists.return_value = 0
+    cache.get.return_value = make_user(id=7).model_dump_json()
+    token = create_access_token(7)
+    with patch.object(auth, "redis_client", state), patch.object(auth, "redis_cache_client", cache):
+        user = await auth.get_current_user(creds(token))
+        await auth.revoke_token(decode_token(token), token)
+        await auth.invalidate_user_cache(7)
+    assert user.id == 7
+    state.exists.assert_awaited_once()
+    state.set.assert_awaited_once()          # 黑名單寫入狀態 Redis
+    cache.get.assert_awaited_once_with("user:7")
+    cache.delete.assert_awaited_once_with("user:7")
+    cache.exists.assert_not_called()
+    state.get.assert_not_called()
