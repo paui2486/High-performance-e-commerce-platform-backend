@@ -60,6 +60,37 @@ Client ──► nginx (least_conn, limit_req 10r/s/IP)
 | B. search 400 users | **99.3% 失敗**：先出現 `TooManyConnectionsError` (500)，接著 nginx 判定兩台 upstream 全掛 → 129,961 次 **502 `no live upstreams`** |
 | C. 200 人同時搶購庫存 50 的商品 | 成立 **74 筆訂單、賣出 74 件（超賣 48%）**，庫存卻顯示 0；另有 45 次 add-to-cart 因 `too many clients` 回 500 |
 
+### 3.4 移除 nginx `limit_req` 後重測（正式 nginx，port 80）
+
+`docker/nginx.conf` 已移除 `limit_req_zone` / `limit_req`。
+
+**(a) 原 `locustfile.py`，200 users / 60 s（與 3.1 同條件）**
+
+| Endpoint | 有限流（3.1） | 移除限流 | 移除後的失敗原因 |
+|---|---:|---:|---|
+| 整體 | 69.6% | **16.8%** | — |
+| register | 86.0% | 15.0%（avg 6.2 s） | 500 `too many clients` |
+| login | 93.0% | 57.0%（p95 8.1 s） | 502 `no live upstreams` |
+| products | 98.9% | 14.6% | 502 |
+| `/health` | 0% | **14.7%** | 502（連不碰 DB 的端點也受波及） |
+
+因果鏈：`on_start` 中 200 人同時註冊/登入 → bcrypt 阻塞 event loop（B1）→ 已拿到 DB 連線的 request 卡著不釋放 → 連線數衝破 100（B2）→ 500 / connection reset → nginx `max_fails=1` 把兩台 upstream 都踢掉 → 全站 502。**移除限流只是把瓶頸從 nginx 推回應用層。**
+
+**(b) 逐 endpoint 飽和測試（50 users）**：與 3.2 數值一致（誤差 < 5%；list 因全表 UPDATE 留下 dead tuple 略降至 1,091 rps），證實 3.2 測得的就是應用本身的上限。
+
+**(c) 已登入使用者混合流量的容量曲線**（list 10 : detail 8 : cart 4 : search 2 : add-to-cart 1，think time 0.5–1.5 s，各 40 s）
+
+| Users | 總 RPS | 失敗率 | 成功 RPS | list p99 | app CPU | PG CPU |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 99 | 0% | 99 | 150 ms | 16% | 48% |
+| 300 | 295 | 0.1% | 294 | 590 ms | 44% | 144% |
+| 500 | 460 | **30.2%** | 321 | 860 ms | 46–61% | 166% |
+| 800 | 738 | **74.4%** | **189** | 1,400 ms | 32–39% | 99% |
+
+- **容量上限約 300 併發使用者 / ~320 成功 RPS**；超過後 goodput 不升反降（典型的 congestion collapse）。
+- 失敗時 app CPU 仍未滿載 → 瓶頸不是運算能力，而是 **search 慢查詢佔住連線 → 連線池/`max_connections` 耗盡 → nginx upstream 被標記為 down** 的連鎖反應（B2 + B4）。
+- 建議：正式環境**不要直接拿掉限流**，改為 Phase 1 #8 的分級限流（login 嚴、瀏覽寬，並以真實 client IP 計算），同時優先處理 B1/B2/B4。
+
 ## 4. 瓶頸分析（依嚴重度排序）
 
 ### 🔴 B1. bcrypt 同步運算阻塞 event loop

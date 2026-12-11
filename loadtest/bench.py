@@ -1,6 +1,6 @@
 """Per-endpoint saturation benchmark. Select class(es) on CLI."""
 import random, json, os
-from locust import FastHttpUser, task, constant
+from locust import FastHttpUser, task, constant, between
 
 TOKENS = json.load(open(os.environ.get("BENCH_TOKENS", os.path.join(os.path.dirname(__file__), "tokens.json"))))
 
@@ -41,3 +41,18 @@ class Login(FastHttpUser):
     def t(self):
         i = random.randint(0, len(TOKENS)-1)
         self.client.post("/api/v1/auth/login", data={"username": f"bench{i}", "password": "benchpass123"}, name="/auth/login")
+
+class Browse(FastHttpUser):
+    """Realistic mix for already-logged-in users (no bcrypt in the loop)."""
+    wait_time = between(0.5, 1.5)
+    def on_start(self): self.h = {"Authorization": f"Bearer {random.choice(TOKENS)}"}
+    @task(10)
+    def list(self): self.client.get(f"/api/v1/products/?skip={random.randint(0,200)}&limit=20", name="/products/ list")
+    @task(8)
+    def detail(self): self.client.get(f"/api/v1/products/{random.randint(1,100000)}", name="/products/{id}")
+    @task(2)
+    def search(self): self.client.get(f"/api/v1/products/?search=abc{random.randint(0,9)}", name="/products/?search")
+    @task(4)
+    def cart(self): self.client.get("/api/v1/cart/", headers=self.h, name="/cart/")
+    @task(1)
+    def add(self): self.client.post("/api/v1/cart/items", json={"product_id": random.randint(1,100000), "quantity": 1}, headers=self.h, name="/cart/items")
