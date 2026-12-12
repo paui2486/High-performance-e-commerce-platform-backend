@@ -90,6 +90,12 @@ class Settings(BaseSettings):
     ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS: float = 60.0  # 單輪上限：DB 卡住（半斷線）時放棄本輪，下輪重試
     ORDER_EXPIRER_METRICS_PORT: int = 9101
 
+    # 商品讀取快取（app/services/product_cache.py，存在快取 Redis）
+    PRODUCT_CACHE_ENABLED: bool = True
+    PRODUCT_CACHE_TTL: int = 30            # 詳情；寫入後會主動失效，TTL 只是兜底
+    PRODUCT_NEGATIVE_TTL: int = 10         # 不存在 / 已下架商品的 404 快取
+    PRODUCT_LIST_CACHE_TTL: int = 10       # 列表不主動失效，價格 / 庫存最多舊這麼久
+
     # 觀測性
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"          # json | text

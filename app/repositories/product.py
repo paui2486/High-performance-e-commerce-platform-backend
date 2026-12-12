@@ -3,6 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import Integer, column, select, update, and_, or_, values
 from app.models.product import Product
 from app.repositories.base import BaseRepository
+from app.services.product_cache import mark_products_changed
 
 
 class ProductRepository(BaseRepository[Product]):
@@ -15,9 +16,16 @@ class ProductRepository(BaseRepository[Product]):
         skip: int = 0, 
         limit: int = 100,
         category: Optional[str] = None,
-        search: Optional[str] = None
+        search: Optional[str] = None,
+        after_id: Optional[int] = None,
     ) -> List[Product]:
+        """
+        after_id（keyset pagination）：只取 id > after_id 的商品，沿 PK index 直接定位起點，
+        成本與頁深無關；skip（OFFSET）必須先掃過並丟棄前面所有列，第 9 萬筆要掃 9 萬列。
+        """
         query = select(Product).where(Product.is_active == True)
+        if after_id is not None:
+            query = query.where(Product.id > after_id)
         
         if category:
             query = query.where(Product.category == category)
@@ -40,7 +48,9 @@ class ProductRepository(BaseRepository[Product]):
             query = query.order_by(Product.id + 0)
         else:
             query = query.order_by(Product.id)
-        query = query.offset(skip).limit(limit)
+        if skip:
+            query = query.offset(skip)
+        query = query.limit(limit)
         result = await db.execute(query)
         return list(result.scalars().all())
     
@@ -83,7 +93,9 @@ class ProductRepository(BaseRepository[Product]):
             .execution_options(synchronize_session=False)
         )
         result = await db.execute(stmt)
-        return {row[0]: row[1] for row in result.all()}
+        remaining = {row[0]: row[1] for row in result.all()}
+        mark_products_changed(db, remaining)
+        return remaining
 
     async def increase_stock_bulk(self, db: AsyncSession, quantities: Dict[int, int]) -> None:
         """
@@ -106,6 +118,7 @@ class ProductRepository(BaseRepository[Product]):
             .values(stock_quantity=Product.stock_quantity + v.c.qty)
             .execution_options(synchronize_session=False)
         )
+        mark_products_changed(db, ids)
 
     async def increase_stock(
         self,
@@ -121,6 +134,7 @@ class ProductRepository(BaseRepository[Product]):
             .execution_options(synchronize_session=False)
         )
         await db.execute(stmt)
+        mark_products_changed(db, [product_id])
 
 
 product_repo = ProductRepository()

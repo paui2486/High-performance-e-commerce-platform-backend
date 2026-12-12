@@ -1,5 +1,5 @@
 """Per-endpoint saturation benchmark. Select class(es) on CLI."""
-import itertools, random, json, os, uuid
+import base64, itertools, random, json, os, uuid
 from locust import FastHttpUser, task, constant, between
 
 TOKENS = json.load(open(os.environ.get("BENCH_TOKENS", os.path.join(os.path.dirname(__file__), "tokens.json"))))
@@ -14,10 +14,34 @@ class ProductList(FastHttpUser):
     @task
     def t(self): self.client.get(f"/api/v1/products/?skip={random.randint(0,200)}&limit=20", name="/products/ list")
 
+def cursor(last_id):
+    """與 app/services/product_cache.encode_cursor 相同格式（壓測用；正式 client 應原樣帶回 X-Next-Cursor）。"""
+    return base64.urlsafe_b64encode(f"id:{last_id}".encode()).rstrip(b"=").decode()
+
 class ProductDeepPage(FastHttpUser):
+    """OFFSET 深分頁。skip 上限 10,000（更深回 422）；舊版 API 測 90,000+ 時設 BENCH_DEEP_SKIP=90000"""
+    wait_time = constant(0)
+    base = int(os.environ.get("BENCH_DEEP_SKIP", "9000"))
+    @task
+    def t(self): self.client.get(f"/api/v1/products/?skip={random.randint(self.base, self.base + 900)}&limit=20", name="/products/ deep-offset")
+
+class ProductDeepCursor(FastHttpUser):
+    """keyset 深分頁：與 ProductDeepPage(BENCH_DEEP_SKIP=90000) 同樣的頁深，改用 cursor"""
     wait_time = constant(0)
     @task
-    def t(self): self.client.get(f"/api/v1/products/?skip={random.randint(90000,99900)}&limit=20", name="/products/ deep-offset")
+    def t(self): self.client.get(f"/api/v1/products/?cursor={cursor(random.randint(90000,99900))}&limit=20", name="/products/ deep-cursor")
+
+class ProductWalk(FastHttpUser):
+    """依 X-Next-Cursor 一頁一頁往下翻（無限捲動），每位使用者從隨機頁深開始，翻 50 頁後重來"""
+    wait_time = constant(0)
+    def on_start(self): self.reset()
+    def reset(self): self.next, self.pages = cursor(random.randint(0, 99000)), 0
+    @task
+    def t(self):
+        r = self.client.get(f"/api/v1/products/?cursor={self.next}&limit=20", name="/products/ walk")
+        self.next, self.pages = r.headers.get("X-Next-Cursor"), self.pages + 1
+        if not self.next or self.pages >= 50:
+            self.reset()
 
 class ProductSearch(FastHttpUser):
     wait_time = constant(0)
@@ -28,6 +52,14 @@ class ProductDetail(FastHttpUser):
     wait_time = constant(0)
     @task
     def t(self): self.client.get(f"/api/v1/products/{random.randint(1,100000)}", name="/products/{id}")
+
+class ProductDetailHot(FastHttpUser):
+    """較接近真實的熱度分布：80% 請求集中在 1,000 個熱門商品，其餘平均分散"""
+    wait_time = constant(0)
+    @task
+    def t(self):
+        pid = random.randint(1, 1000) if random.random() < 0.8 else random.randint(1, 100000)
+        self.client.get(f"/api/v1/products/{pid}", name="/products/{id} hot")
 
 class CartView(FastHttpUser):
     wait_time = constant(0)

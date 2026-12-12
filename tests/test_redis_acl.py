@@ -20,6 +20,7 @@ from redis.exceptions import NoScriptError
 from app import ratelimit
 from app.database import redis_client
 from app.dependencies import auth
+from app.services import product_cache
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "docker" / "redis" / "start-redis.sh"
 
@@ -50,6 +51,8 @@ def _keys(args) -> list:
         return list(args[3:3 + n])
     if name in ("ping", "script|load", "time"):
         return []
+    if name == "del":
+        return list(args[1:])
     return [args[1]]
 
 
@@ -92,6 +95,7 @@ def rec():
     with patch.object(aioredis.Redis, "execute_command", exec_cmd), \
          patch.object(Pipeline, "execute", pipe_exec), \
          patch.object(auth, "redis_cache_client", cache_client), \
+         patch.object(product_cache, "redis_cache_client", cache_client), \
          patch.object(ratelimit, "get_settings", return_value=SimpleNamespace(RATE_LIMIT_ENABLED=True)):
         yield r
 
@@ -109,6 +113,12 @@ async def _exercise_every_redis_path():
          patch.object(auth.user_repo, "get", AsyncMock(return_value=user)):
         await auth.load_user(1)                                 # 快取未命中：GET → 查 DB → SET
     await auth.invalidate_user_cache(1)
+    # 商品快取：詳情未命中回填（正常與 404 負快取）、列表未命中回填、寫入後失效
+    await product_cache.get_product_json(7, AsyncMock(return_value=b'{"id":7}'))
+    await product_cache.get_product_json(8, AsyncMock(return_value=None))
+    key = product_cache.list_cache_key(cursor=None, skip=0, limit=20, category="cat1")
+    await product_cache.get_list_json(key, AsyncMock(return_value=(b"[]", None)))
+    await product_cache.invalidate_products([7, 8])
     await ratelimit.hit(ratelimit.LOGIN_PER_IP, "1.2.3.4")      # GCRA（含 NOSCRIPT → SCRIPT LOAD）
     await ratelimit.check_login_allowed("someone")              # 登入失敗計數
     await ratelimit.record_login_failure("someone")

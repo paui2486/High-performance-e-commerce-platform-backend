@@ -159,19 +159,29 @@
 ### 1. 取得商品列表
 
 *   **Endpoint:** `GET /products/`
-*   **說明:** 取得所有上架的商品，支援分頁、分類過濾和關鍵字搜尋。
+*   **說明:** 取得所有上架的商品，依 `id` 遞增排序，支援分頁、分類過濾和關鍵字搜尋。
 *   **查詢參數 (Query Parameters):**
-    *   `skip` (int, optional): 跳過的商品數量，預設 0。
-    *   `limit` (int, optional): 回傳的商品數量，預設 20，最大 100。
-    *   `category` (string, optional): 分類名稱。
-    *   `search` (string, optional): 搜尋關鍵字 (商品名稱或描述)。
+    *   `cursor` (string, optional): **keyset 分頁（建議）**。第一頁不帶；之後帶入上一頁回應的 `X-Next-Cursor`。
+        cursor 是不透明字串，請原樣帶回、不要自行解析或組合。不論翻到第幾頁，成本都相同。
+    *   `skip` (int, optional, **deprecated**): OFFSET 分頁，預設 0，**上限 10,000**（超過回 `422`）。
+        頁越深越慢（資料庫要先掃過並丟棄前面所有列），只為相容保留，新程式請用 `cursor`。
+        `cursor` 與 `skip` 不可同時使用（`400`）。
+    *   `limit` (int, optional): 回傳的商品數量，預設 20，範圍 1–100。
+    *   `category` (string, optional): 分類名稱（最長 100 字元）。
+    *   `search` (string, optional): 搜尋關鍵字 (商品名稱或描述，最長 100 字元)。可與 `cursor` 一起使用。
+*   **回應標頭 (Response Headers):**
+    *   `X-Next-Cursor`: 下一頁的 cursor。**沒有這個標頭表示已是最後一頁。**
+    *   `Link`: 同一個下一頁的 RFC 8288 連結，例如 `</api/v1/products/?limit=20&cursor=aWQ6MjA>; rel="next"`（保留原本的查詢條件）。
+    *   `X-Cache`: `HIT` / `MISS`（非搜尋查詢會快取最多約 10 秒）或 `BYPASS`（搜尋不快取）。
+*   **資料新鮮度:** 列表是快取的，列表上的價格 / 庫存最多落後約 10 秒；以商品詳情與結帳時的檢查為準。
+*   **錯誤回應:** `400`（cursor 格式錯誤、cursor 與 skip 同時使用）、`422`（參數超出範圍）。
 *   **成功回應 (Success Response):** `200 OK`
     ```json
     [
       {
         "name": "高品質 T-shirt",
         "description": "舒適好穿",
-        "price": 500.00,
+        "price": "500.00",
         "stock_quantity": 100,
         "category": "衣服",
         "image_url": "http://example.com/image.jpg",
@@ -183,20 +193,39 @@
     ```
 *   **範例 cURL:**
     ```bash
-    # 取得前 10 項分類為 "衣服" 的商品
-    curl -X GET "http://your-domain.com/products/?limit=10&category=衣服"
+    # 第一頁：取得前 10 項分類為 "衣服" 的商品
+    curl -i "http://your-domain.com/api/v1/products/?limit=10&category=衣服"
+    # 回應標頭：X-Next-Cursor: aWQ6NDI
+
+    # 下一頁：帶入上一頁的 X-Next-Cursor（其他條件不變）
+    curl -i "http://your-domain.com/api/v1/products/?limit=10&category=衣服&cursor=aWQ6NDI"
+    ```
+*   **翻完所有頁的範例 (Python):**
+    ```python
+    import httpx
+    cursor, items = None, []
+    while True:
+        r = httpx.get("http://your-domain.com/api/v1/products/",
+                      params={"limit": 100, **({"cursor": cursor} if cursor else {})})
+        items += r.json()
+        cursor = r.headers.get("X-Next-Cursor")
+        if not cursor:
+            break
     ```
 
 ### 2. 取得單一商品詳情
 
 *   **Endpoint:** `GET /products/{product_id}`
-*   **說明:** 根據商品 ID 取得單一商品的詳細資訊。
+*   **說明:** 根據商品 ID 取得單一商品的詳細資訊。不存在或已下架回 `404`。
 *   **路徑參數 (Path Parameters):**
-    *   `product_id` (int): 商品的唯一 ID。
+    *   `product_id` (int): 商品的唯一 ID（≥ 1）。
+*   **快取:** 回應有 `X-Cache: HIT | MISS` 標頭。賣家修改 / 下架、下單、取消訂單後會立即失效，
+    其餘情況最多快取約 30 秒；`404` 會快取約 10 秒（商品建立時會立即失效）。
+    加入購物車與結帳一律以資料庫即時檢查為準，不受快取影響。
 *   **成功回應 (Success Response):** `200 OK` (同商品列表中的單一商品物件)
 *   **範例 cURL:**
     ```bash
-    curl -X GET "http://your-domain.com/products/1"
+    curl -X GET "http://your-domain.com/api/v1/products/1"
     ```
 
 ### 3. 建立商品 (需要賣家權限)

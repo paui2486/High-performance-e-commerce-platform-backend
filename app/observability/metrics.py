@@ -62,6 +62,11 @@ RATE_LIMITED = Counter(
     "rate_limit_rejections_total", "Requests rejected by the application rate limiter", ["limit"]
 )
 
+# 商品快取：kind=detail|list，result=hit|negative_hit|miss|error|invalidated
+PRODUCT_CACHE = Counter(
+    "product_cache_requests_total", "Product cache lookups and invalidations", ["kind", "result"]
+)
+
 # ---- Business --------------------------------------------------------------
 ORDER_TRANSITIONS = Counter(
     "order_status_transitions_total", "Order status transitions", ["from_status", "to_status"]

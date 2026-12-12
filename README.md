@@ -81,13 +81,25 @@ docker-compose -f docker-compose.yml up -d app1 app2 nginx order_expirer     # �
 > REDISCLI_AUTH="$(cat secrets/redis_admin_password)" redis-cli ping
 > ```
 
+### 商品快取與分頁
+
+- 商品列表請用 keyset 分頁：第一頁不帶參數，之後帶入回應標頭 `X-Next-Cursor`（沒有這個標頭表示最後一頁）。`skip` 仍可用，但上限 10,000，詳見 `api_documentation.md`。
+- 商品詳情與列表快取在快取 Redis（`app/services/product_cache.py`）。賣家修改、下單、取消訂單在 commit 後立即失效；列表最多舊 10 秒。購物車與結帳一律以 DB 為準。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `PRODUCT_CACHE_ENABLED` | `true` | 關閉時每次查 DB（排查問題用） |
+| `PRODUCT_CACHE_TTL` | `30` | 詳情 TTL（秒），寫入時會主動失效，TTL 只是兜底 |
+| `PRODUCT_NEGATIVE_TTL` | `10` | 不存在 / 已下架商品的 404 快取 |
+| `PRODUCT_LIST_CACHE_TTL` | `10` | 列表 TTL，不主動失效 |
+
 ### Redis 帳號（ACL）
 
 沒有密碼的連線一律 `NOAUTH`。帳號由 `docker/redis/start-redis.sh` 在啟動時依 secrets 產生：
 
 | 使用者 | 給誰用 | 權限 |
 |---|---|---|
-| `app` | API、order_expirer | 只開放程式用到的指令；狀態 Redis 只能存取 `bl:*`、`rl:*`，快取 Redis 只能存取 `user:*`。不能執行 `CONFIG`、`FLUSHALL`、`KEYS`、`DEBUG`… |
+| `app` | API、order_expirer | 只開放程式用到的指令；狀態 Redis 只能存取 `bl:*`、`rl:*`，快取 Redis 只能存取 `user:*`、`product:*`、`plist:*`。不能執行 `CONFIG`、`FLUSHALL`、`KEYS`、`DEBUG`… |
 | `exporter` | redis_exporter | 只能讀取狀態資訊（`INFO`、`CONFIG GET`…），不能讀寫任何 key |
 | `default` | 維運人員 | 全部權限，以 `redis_admin_password` 保護：`docker-compose exec redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_admin_password)" redis-cli'`。不停用它是因為 Redis 重播 AOF 時以 `default` 的權限執行 `MULTI/EXEC` 區塊，停用會讓多寫入的 Lua script 資料在重啟後遺失 |
 

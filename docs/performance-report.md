@@ -989,6 +989,76 @@ COMMIT;
 - **`RedisAclDenied` 觸發時**：用管理員帳號執行 `ACL LOG` 查看被拒絕的使用者、指令與 key，再決定要補白名單還是追查來源（白名單外的指令也可能是入侵跡象）。
 - **`docker/.env.backup.20251103_172124`** 是早期提交進 git 的檔案，內容是範例值，不是真實密碼，建議之後刪除。
 
+### 7.19 Keyset pagination、商品快取
+
+**問題**
+1. **OFFSET 深分頁打爆 DB**：`GET /products/?skip=90000` 要沿 PK 掃過並丟棄 9 萬列（`EXPLAIN`：Index Scan 90,020 列、16,037 buffers、28.7 ms）。50 users 打深頁只有 **234 RPS**，PostgreSQL CPU **318%**（4 核幾乎滿載），任何人都能用一個網址拖慢整個 DB。
+2. **商品詳情 / 列表每次都查 DB + ORM + pydantic 序列化**：瓶頸是 app CPU（120%+ / 容器），不是 DB。
+
+**Keyset pagination**（`app/repositories/product.py`、`app/routers/products.py`）
+- 新增 `cursor` 參數：`WHERE id > :last_id ORDER BY id LIMIT n`，從 PK index 直接定位起點，成本與頁深無關（`EXPLAIN`：6 buffers、0.04 ms）。分類、搜尋都可搭配 cursor。
+- 回應 body 仍是 `List[Product]`，舊 client 不受影響；下一頁放在標頭 `X-Next-Cursor` 與 RFC 8288 `Link: <…>; rel="next"`，沒有標頭就是最後一頁。
+- cursor 是不透明字串（base64url 的 `id:<n>`），解析失敗回 `400`。日後排序鍵改成 `(created_at, id)` 時，client 不必修改。
+- `skip` 標為 deprecated，**上限 10,000**（超過回 `422`），堵住深 OFFSET 拖垮 DB 的入口。`cursor` 與 `skip` 同時使用回 `400`。
+- 其他輸入上限：`limit` 1–100、`category` / `search` ≤ 100 字元、`product_id` 1 ~ 2⁶³−1（超出 BIGINT 範圍直接 422，不送進 DB）。
+
+**商品快取**（`app/services/product_cache.py`，快取 Redis，allkeys-lru）
+
+| | 詳情 `product:{id}` | 列表 `plist:<hash>` |
+|---|---|---|
+| 存什麼 | 序列化好的 JSON bytes，命中時直接回傳（不跑 ORM、不跑 pydantic） | JSON bytes + 下一頁 cursor |
+| TTL | 30 s ± 20% jitter（避免同時過期） | 10 s ± 20% |
+| 失效 | **commit 後主動刪除**：賣家建立 / 修改 / 下架、下單扣庫存、買家 / 賣家取消、逾時取消歸還庫存 | 不主動失效（分頁組合太多），價格 / 庫存最多舊 10 s |
+| 404 | 負快取 10 s，防止隨機 id 打穿到 DB；建立商品時會失效 | — |
+| 搜尋 | — | 不快取（組合無限、命中率低） |
+
+- **commit 後才失效**：寫入時以 `mark_products_changed` 記在 `AsyncSession.info`，`CommitBeforeResponseRoute` commit 成功後才 `DEL`（`order_expirer` 在每批 commit 後做同樣的事）。如果在 commit 前刪除，併發的讀取會在 commit 前用舊資料回填。rollback 時（例如 Idempotency-Key 併發重送）由 SQLAlchemy `after_rollback` 事件丟棄待失效清單；回 4xx 的請求不會 commit，也不會失效。
+- **Stampede**：同一個 worker 內同一個 key 同時未命中時，只有一個請求查 DB，其他請求等待並共用結果（singleflight，例外也一起傳遞）。實測 100 個併發未命中只查 1 次 DB。
+- **Redis 故障**：讀寫失敗一律降級為查 DB（`redis_errors_total{component="product_cache"}`）。失效失敗只記錄 `product_cache_invalidate`，不讓已 commit 的請求變成錯誤，最多舊一個 TTL。兩者都會觸發既有的 `RedisErrors` 告警。
+- **正確性不依賴快取**：加入購物車與結帳一律以 DB 即時檢查（`Product.can_fulfill`，見 7.17）。快取只用在「瀏覽」，最壞情況是看到幾秒前的庫存數字。
+- ACL：快取 Redis 的 `app` 加上 `~product:* ~plist:*`，指令不變（`GET SET DEL`）。`tests/test_redis_acl.py` 也涵蓋新路徑。
+- 開關與 TTL：`PRODUCT_CACHE_ENABLED`、`PRODUCT_CACHE_TTL`、`PRODUCT_NEGATIVE_TTL`、`PRODUCT_LIST_CACHE_TTL`；指標 `product_cache_requests_total{kind, result}`；回應標頭 `X-Cache: HIT | MISS | BYPASS`。
+
+**實作中發現的 bug（已修正，測試補強）**：快取 Redis 的 client 設了 `decode_responses=True`（使用者快取需要 str），讀回來的是 `str` 而不是 `bytes`。結果 **404 負快取命中時回 200、body 是 `-`**，列表快取命中則是 `TypeError` → 500。單元測試的 FakeRedis 回傳 bytes，所以沒抓到；第一輪壓測 list 出現 5 萬筆 500 才發現。修正方式是讀取後統一轉回 bytes，並讓 FakeRedis 比照真實 client 回傳 str；端對端腳本也補上「負快取命中時狀態碼仍是 404」與「命中 / 未命中回應逐位元組相同」的檢查。
+
+**前後對照**（壓測設定、50 users、30 s、各 endpoint 單獨飽和；同一台機器、同一份資料）
+
+| 場景 | 修改前 | 修改後 | DB CPU（前 → 後） |
+|---|---|---|---|
+| 深分頁（第 9 萬筆起） | OFFSET：**234 RPS**、p99 470 ms | cursor、不開快取：**1,331 RPS**（5.7×）<br>cursor + 快取：**2,220 RPS**、p99 90 ms | 318% → 46% / 22% |
+| 中段分頁（第 9,000 筆起，OFFSET 仍可用） | 870 RPS、p99 310 ms | 3,181 RPS、p99 57 ms（列表快取） | 164% → 23% |
+| 列表前 200 頁 | 1,290 RPS、p99 300 ms | **3,584 RPS**、p99 36 ms | 44% → 1% |
+| 列表，10 users（非飽和） | — | 2,568 RPS、**p99 9 ms**（驗收目標 < 20 ms） | 1% |
+| 詳情，熱門分布（80% 落在 1,000 個商品） | 1,565 RPS、p99 240 ms | **3,371 RPS**、p99 47 ms | 44% → 12% |
+| 詳情，10 萬個 id 均勻隨機 | 1,595 RPS | 1,705 RPS（30 s 內命中率低，主要省在 404 與重複 id） | 44% → 37% |
+| 無限捲動（從隨機頁深依 `X-Next-Cursor` 連翻 50 頁，幾乎都未命中） | （OFFSET 無對應） | 1,349 RPS、p99 160 ms | 41% |
+| 搜尋（不快取，回歸檢查） | 1,158 RPS（7.18 時期） | 1,167 RPS | 不變 |
+
+- 深分頁的 DB 成本從「與頁深成正比」變成固定；剩下的瓶頸回到 app CPU（每個容器 115–125%）。
+- 混合負載（Browse，800 users）：784 RPS，app CPU 73%（之前 85–89%）；300 users 時各 endpoint p95 ≤ 13 ms。p99 的數百毫秒到 1 秒出現在 locust 同時啟動所有 user 的那一秒，與先前各輪相同。
+
+**功能驗證**（實際堆疊，`cache_e2e.py` 22 項全部通過）
+
+| 項目 | 結果 |
+|---|---|
+| 先查尚未建立的 id（404 被負快取）→ 建立商品 → 立即 GET | 200（負快取已失效） |
+| 賣家改價、下架、重新上架 | 下一次 GET 立即反映（`X-Cache: MISS`） |
+| 下單扣庫存、買家取消、`order_expirer` 逾時取消 | 詳情庫存立即正確（7 → 10、8 → 10） |
+| 賣家改別人的商品（403） | 快取保留（失敗的請求不失效） |
+| 以 cursor 翻完整張表（limit 100） | 1,001 頁、100,001 筆 = DB 上架商品，0 重複 0 遺漏，最慢一頁 53 ms |
+| 分類 + cursor、搜尋 + cursor | 與 DB 結果完全一致 |
+| 快取命中與未命中 | body、`X-Next-Cursor`、`Link` 逐位元組相同；`price` 仍是字串 `"12.50"`，中文不轉義 |
+| 錯誤參數 | 壞 cursor 400、cursor + skip 400、`skip=90000` 422、`skip=10000` 200 |
+| ACL | 快取 Redis 0 筆 NOPERM |
+| 單元測試 | 225 passed（新增 38 項：cursor 編解碼、命中 / 負快取 / singleflight / 例外傳遞 / Redis 故障降級、commit 後失效與 rollback 丟棄、路由行為與序列化一致性） |
+
+**已知限制**
+- 快取失效只在同一個 Redis：日後快取改成多區域或多台時，需要改用 pub/sub 或版本號。
+- cache-aside 仍有極小的回填競態：讀到舊資料的請求在 `DEL` 之後才寫回。這種情況由 TTL 兜底，最多舊 30 s。
+- 改用 read replica 時要注意：commit 後立即失效、但 replica 尚未追上時，讀取會把舊資料回填。屆時改為延遲二次刪除，或讓失效後的第一次讀取走 primary。
+- singleflight 只在 worker 內：4 個 worker 同時未命中，最多查 4 次 DB。
+- 前端若以 `skip` 翻超過 10,000 筆會收到 422，需改用 cursor（API 文件已更新）。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
@@ -999,7 +1069,7 @@ COMMIT;
 | 搶購超賣 | 74/50 | **0 超賣** | 0 超賣 |
 | 400 users search 失敗率 | 99.3% | < 1% | 0% |
 | search RPS | 76 | 76（不變） | > 1,000 |
-| products list p99 | 83 ms | < 80 ms | < 20 ms（cache hit） |
+| products list p99 | 83 ms | < 80 ms | < 20 ms（cache hit）→ **9 ms**（10 users，7.19） |
 
 ## 9. 重現方式
 

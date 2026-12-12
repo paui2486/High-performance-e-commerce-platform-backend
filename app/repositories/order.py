@@ -7,6 +7,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models.order import Order, OrderItem, OrderStatus, PaymentStatus
 from app.models.product import Product
 from app.repositories.base import BaseRepository
+from app.services.product_cache import mark_products_changed
 import uuid
 
 
@@ -158,6 +159,7 @@ class OrderRepository(BaseRepository[Order]):
                 .values(stock_quantity=Product.stock_quantity + quantity)
                 .execution_options(synchronize_session=False)
             )
+        mark_products_changed(db, product_ids)
         return list(cancelled)
 
     async def count_overdue(self, db: AsyncSession, timeout: timedelta) -> int:

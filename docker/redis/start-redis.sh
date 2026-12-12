@@ -43,9 +43,10 @@ case "$role" in
         APP_CMDS='+get +set +exists +del +incrby +expire +ttl +time +evalsha +script|load'
         ;;
     cache)
-        # user:*  使用者快取（app/dependencies/auth.py）：GET / SET / DEL
-        # 新增快取種類（例如商品快取）時，要在這裡加上 key 前綴
-        APP_KEYS='~user:*'
+        # user:*     使用者快取（app/dependencies/auth.py）：GET / SET / DEL
+        # product:*  商品詳情快取、plist:* 商品列表快取（app/services/product_cache.py）：GET / SET / DEL
+        # 新增快取種類時，要在這裡加上 key 前綴
+        APP_KEYS='~user:* ~product:* ~plist:*'
         APP_CMDS='+get +set +del'
         ;;
     *)

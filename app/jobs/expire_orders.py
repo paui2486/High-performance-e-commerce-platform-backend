@@ -28,6 +28,7 @@ from app.models.order import OrderStatus
 from app.observability.log import setup_logging
 from app.observability.metrics import ORDER_TRANSITIONS
 from app.repositories.order import order_repo
+from app.services.product_cache import invalidate_marked
 
 log = logging.getLogger("app.jobs.expire_orders")
 
@@ -59,6 +60,8 @@ async def run_once(session_factory=SessionLocal, timeout: timedelta = None, batc
             except BaseException:
                 await db.rollback()
                 raise
+            # 庫存已歸還：刪除這些商品的詳情快取（失敗只記錄，TTL 兜底）
+            await invalidate_marked(db)
         if ids:
             total += len(ids)
             ORDERS_EXPIRED.inc(len(ids))

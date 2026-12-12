@@ -30,6 +30,7 @@ def compiled(stmt):
 @pytest.mark.asyncio
 async def test_add_quantity_is_single_atomic_upsert():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = MagicMock(scalar_one=lambda: "row")
     assert await cart_repo.add_quantity(db, 1, 5, 2) == "row"
     assert db.execute.await_count == 1
@@ -43,6 +44,7 @@ async def test_add_quantity_is_single_atomic_upsert():
 @pytest.mark.asyncio
 async def test_clear_cart_is_single_delete():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     await cart_repo.clear_cart(db, 7)
     assert db.execute.await_count == 1
     assert compiled(db.execute.call_args.args[0]).startswith("DELETE FROM cart_items WHERE cart_items.user_id")
@@ -51,6 +53,7 @@ async def test_clear_cart_is_single_delete():
 @pytest.mark.asyncio
 async def test_take_cart_items_is_single_delete_returning():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = MagicMock(all=lambda: [(3, 2), (5, 1)])
     assert await cart_repo.take_cart_items(db, 7) == [(3, 2), (5, 1)]
     assert db.execute.await_count == 1
@@ -89,6 +92,7 @@ async def test_cart_lists_unavailable_items_and_totals_only_available():
 async def test_lock_for_order_locks_in_id_order():
     from app.repositories.product import product_repo
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = MagicMock()
     db.execute.return_value.scalars.return_value.all.return_value = []
     await product_repo.lock_for_order(db, [9, 3])
@@ -99,6 +103,7 @@ async def test_lock_for_order_locks_in_id_order():
 async def test_decrease_stock_bulk_is_single_guarded_update():
     from app.repositories.product import product_repo
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = MagicMock(all=lambda: [(3, 8), (9, 0)])
     assert await product_repo.decrease_stock_bulk(db, {9: 1, 3: 2}) == {3: 8, 9: 0}
     assert db.execute.await_count == 1
@@ -221,6 +226,7 @@ async def test_update_quantity_not_in_cart_404_takes_precedence():
 @pytest.mark.asyncio
 async def test_set_quantity_is_single_update_returning():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = MagicMock(scalar_one_or_none=lambda: None)
     assert await cart_repo.set_quantity(db, 1, 5, 3) is None
     assert db.execute.await_count == 1
@@ -233,6 +239,7 @@ async def test_set_quantity_is_single_update_returning():
 @pytest.mark.asyncio
 async def test_cart_items_listed_in_insertion_order():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = MagicMock()
     db.execute.return_value.scalars.return_value.all.return_value = []
     await cart_repo.get_user_cart_items(db, 1)

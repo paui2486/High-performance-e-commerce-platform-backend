@@ -34,6 +34,7 @@ class _Result:
 @pytest.mark.asyncio
 async def test_expire_batch_sql_shape():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.side_effect = [
         _Result(scalars=[11, 12]),                 # UPDATE orders ... RETURNING id
         _Result(rows=[(3, 2), (7, 5)]),            # SUM(quantity) GROUP BY product_id
@@ -63,6 +64,7 @@ async def test_expire_batch_sql_shape():
 @pytest.mark.asyncio
 async def test_expire_batch_nothing_overdue_skips_restock():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.side_effect = [_Result(scalars=[])]
     assert await order_repo.expire_overdue_batch(db, timedelta(minutes=30), 200) == []
     assert db.execute.await_count == 1
@@ -71,6 +73,7 @@ async def test_expire_batch_nothing_overdue_skips_restock():
 @pytest.mark.asyncio
 async def test_cas_with_payment_deadline_uses_db_clock():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = _Result(scalar=1)
     assert await order_repo.compare_and_set_status(
         db, 5, OrderStatus.PENDING, OrderStatus.PAID, PaymentStatus.COMPLETED,
@@ -82,6 +85,7 @@ async def test_cas_with_payment_deadline_uses_db_clock():
 @pytest.mark.asyncio
 async def test_cas_without_deadline_has_no_time_condition():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = _Result(scalar=None)
     assert not await order_repo.compare_and_set_status(db, 5, OrderStatus.PAID, OrderStatus.PROCESSING)
     assert "created_at" not in _sql(db.execute.await_args.args[0])
@@ -101,6 +105,7 @@ class _Session:
 @pytest.mark.asyncio
 async def test_run_once_loops_until_partial_batch():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     batches = [[1, 2, 3], [4, 5, 6], [7]]
     before = expire_orders.ORDERS_EXPIRED._value.get()
     with patch.object(order_repo, "expire_overdue_batch", AsyncMock(side_effect=batches)) as exp, \
@@ -116,6 +121,7 @@ async def test_run_once_loops_until_partial_batch():
 @pytest.mark.asyncio
 async def test_run_once_rolls_back_and_raises_on_error():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     with patch.object(order_repo, "expire_overdue_batch", AsyncMock(side_effect=RuntimeError("db down"))):
         with pytest.raises(RuntimeError):
             await expire_orders.run_once(lambda: _Session(db), timedelta(minutes=30), batch_size=3)

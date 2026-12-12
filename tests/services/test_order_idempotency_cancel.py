@@ -241,6 +241,7 @@ async def test_cancel_lost_race_is_409_and_does_not_restock(db):
 @pytest.mark.asyncio
 async def test_increase_stock_bulk_locks_in_id_order_then_single_update():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     await product_repo.increase_stock_bulk(db, {12: 1, 10: 2})
     lock_sql, update_sql = [
         str(c.args[0].compile(dialect=postgresql.dialect())) for c in db.execute.await_args_list]
@@ -252,5 +253,6 @@ async def test_increase_stock_bulk_locks_in_id_order_then_single_update():
 @pytest.mark.asyncio
 async def test_increase_stock_bulk_empty_is_noop():
     db = AsyncMock()
+    db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     await product_repo.increase_stock_bulk(db, {})
     db.execute.assert_not_awaited()
