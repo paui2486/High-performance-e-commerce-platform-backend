@@ -6,6 +6,27 @@
 
 **認證方式:** 所有需要認證的 API 端點，都需要在 HTTP Header 中帶入 `Authorization` 欄位，格式為 `Bearer <access_token>`。
 
+### 通用回應行為
+
+**`X-Request-ID`**：每個回應都帶有此 header，500 錯誤的 body 也會附上 `request_id`。回報問題時請提供這個值，後端可以用它對照 nginx 與 app 的 log。
+
+**限流（429 Too Many Requests）**：超過限制時回 429，並帶 `Retry-After` header（秒）。前端應等待該秒數後再重試，不要立即重送。
+
+| 範圍 | 限制 |
+|---|---|
+| 所有 API（每個 IP） | 100 次 / 秒（可瞬間 200），同時 100 條連線 |
+| `/api/v1/auth/*`（每個 IP） | 5 次 / 秒（可瞬間 20） |
+| 登入（每個 IP） | 20 次 / 分鐘（可瞬間 10） |
+| 登入失敗（每個帳號，不分 IP） | 15 分鐘內失敗 5 次 → 暫停登入至視窗結束，期間正確密碼也回 429 |
+| 註冊（每個 IP） | 10 次 / 小時（可瞬間 5） |
+| 刷新 token（每個 IP） | 30 次 / 分鐘（可瞬間 10） |
+| 建立訂單（每位使用者） | 10 次 / 分鐘（可瞬間 5） |
+| 訂單付款（每位使用者） | 20 次 / 分鐘（可瞬間 10） |
+
+**503 Service Unavailable**：服務暫時過載（DB 連線池耗盡）或認證服務暫時無法使用，會帶 `Retry-After`，可稍後重試。
+
+**健康檢查**：`GET /health`（process 存活）、`GET /health/ready`（DB 與 Redis 皆可用才回 200，否則 503）。
+
 ---
 
 ## 認證 (Auth)
@@ -110,8 +131,13 @@
 ### 5. 使用者登出
 
 *   **Endpoint:** `POST /auth/logout`
-*   **說明:** 使用者登出。後端目前僅回傳成功訊息，前端需自行清除 token。
+*   **說明:** 使用者登出。後端會註銷目前的 access token；若 body 帶 `refresh_token` 也一併註銷（建議帶上，否則該 refresh token 在到期前仍可換發新 token）。
 *   **認證:** `Bearer <access_token>`
+*   **請求主體 (選填):** `application/json`
+    ```json
+    { "refresh_token": "..." }
+    ```
+*   **錯誤回應:** `503`：註銷暫時無法寫入，**token 仍然有效**。請依 `Retry-After` 重試，不要當作已登出。
 *   **成功回應 (Success Response):** `200 OK`
     ```json
     {
@@ -133,19 +159,30 @@
 ### 1. 取得商品列表
 
 *   **Endpoint:** `GET /products/`
-*   **說明:** 取得所有上架的商品，支援分頁、分類過濾和關鍵字搜尋。
+*   **說明:** 取得所有上架的商品，依 `id` 遞增排序，支援分頁、分類過濾和關鍵字搜尋。
+    資料可能落後數秒（快取最多 10 秒，加上唯讀副本最多 5 秒）；剛修改的商品請以 `GET /products/{id}` 或購物車為準。
 *   **查詢參數 (Query Parameters):**
-    *   `skip` (int, optional): 跳過的商品數量，預設 0。
-    *   `limit` (int, optional): 回傳的商品數量，預設 20，最大 100。
-    *   `category` (string, optional): 分類名稱。
-    *   `search` (string, optional): 搜尋關鍵字 (商品名稱或描述)。
+    *   `cursor` (string, optional): **keyset 分頁（建議）**。第一頁不帶；之後帶入上一頁回應的 `X-Next-Cursor`。
+        cursor 是不透明字串，請原樣帶回、不要自行解析或組合。不論翻到第幾頁，成本都相同。
+    *   `skip` (int, optional, **deprecated**): OFFSET 分頁，預設 0，**上限 10,000**（超過回 `422`）。
+        頁越深越慢（資料庫要先掃過並丟棄前面所有列），只為相容保留，新程式請用 `cursor`。
+        `cursor` 與 `skip` 不可同時使用（`400`）。
+    *   `limit` (int, optional): 回傳的商品數量，預設 20，範圍 1–100。
+    *   `category` (string, optional): 分類名稱（最長 100 字元）。
+    *   `search` (string, optional): 搜尋關鍵字 (商品名稱或描述，最長 100 字元)。可與 `cursor` 一起使用。
+*   **回應標頭 (Response Headers):**
+    *   `X-Next-Cursor`: 下一頁的 cursor。**沒有這個標頭表示已是最後一頁。**
+    *   `Link`: 同一個下一頁的 RFC 8288 連結，例如 `</api/v1/products/?limit=20&cursor=aWQ6MjA>; rel="next"`（保留原本的查詢條件）。
+    *   `X-Cache`: `HIT` / `MISS`（非搜尋查詢會快取最多約 10 秒）或 `BYPASS`（搜尋不快取）。
+*   **資料新鮮度:** 列表是快取的，列表上的價格 / 庫存最多落後約 10 秒；以商品詳情與結帳時的檢查為準。
+*   **錯誤回應:** `400`（cursor 格式錯誤、cursor 與 skip 同時使用）、`422`（參數超出範圍）。
 *   **成功回應 (Success Response):** `200 OK`
     ```json
     [
       {
         "name": "高品質 T-shirt",
         "description": "舒適好穿",
-        "price": 500.00,
+        "price": "500.00",
         "stock_quantity": 100,
         "category": "衣服",
         "image_url": "http://example.com/image.jpg",
@@ -157,20 +194,39 @@
     ```
 *   **範例 cURL:**
     ```bash
-    # 取得前 10 項分類為 "衣服" 的商品
-    curl -X GET "http://your-domain.com/products/?limit=10&category=衣服"
+    # 第一頁：取得前 10 項分類為 "衣服" 的商品
+    curl -i "http://your-domain.com/api/v1/products/?limit=10&category=衣服"
+    # 回應標頭：X-Next-Cursor: aWQ6NDI
+
+    # 下一頁：帶入上一頁的 X-Next-Cursor（其他條件不變）
+    curl -i "http://your-domain.com/api/v1/products/?limit=10&category=衣服&cursor=aWQ6NDI"
+    ```
+*   **翻完所有頁的範例 (Python):**
+    ```python
+    import httpx
+    cursor, items = None, []
+    while True:
+        r = httpx.get("http://your-domain.com/api/v1/products/",
+                      params={"limit": 100, **({"cursor": cursor} if cursor else {})})
+        items += r.json()
+        cursor = r.headers.get("X-Next-Cursor")
+        if not cursor:
+            break
     ```
 
 ### 2. 取得單一商品詳情
 
 *   **Endpoint:** `GET /products/{product_id}`
-*   **說明:** 根據商品 ID 取得單一商品的詳細資訊。
+*   **說明:** 根據商品 ID 取得單一商品的詳細資訊。不存在或已下架回 `404`。
 *   **路徑參數 (Path Parameters):**
-    *   `product_id` (int): 商品的唯一 ID。
+    *   `product_id` (int): 商品的唯一 ID（≥ 1）。
+*   **快取:** 回應有 `X-Cache: HIT | MISS` 標頭。賣家修改 / 下架、下單、取消訂單後會立即失效，
+    其餘情況最多快取約 30 秒；`404` 會快取約 10 秒（商品建立時會立即失效）。
+    加入購物車與結帳一律以資料庫即時檢查為準，不受快取影響。
 *   **成功回應 (Success Response):** `200 OK` (同商品列表中的單一商品物件)
 *   **範例 cURL:**
     ```bash
-    curl -X GET "http://your-domain.com/products/1"
+    curl -X GET "http://your-domain.com/api/v1/products/1"
     ```
 
 ### 3. 建立商品 (需要賣家權限)
@@ -210,7 +266,11 @@
       "price": 950.00
     }
     ```
+*   **只送要修改的欄位**：`name`、`price`、`stock_quantity`、`is_active` 不可為 `null`（不修改請省略），送 `null` 回 `422`。
+    `description`、`category`、`image_url` 可以送 `null` 清空。
 *   **成功回應 (Success Response):** `200 OK` (回傳更新後的商品物件)
+*   **錯誤回應:**
+    *   `422 Unprocessable Entity`：價格 ≤ 0、庫存 < 0，或上述欄位送了 `null`
 *   **範例 cURL:**
     ```bash
     curl -X PUT "http://your-domain.com/products/1" \
@@ -245,7 +305,11 @@
 ### 1. 取得購物車內容
 
 *   **Endpoint:** `GET /cart/`
-*   **說明:** 取得當前使用者的購物車內容。
+*   **說明:** 取得當前使用者的購物車內容，依加入順序排列。所有項目都會列出，包含目前無法結帳的項目：
+    *   `available`：是否可結帳。
+    *   `unavailable_reason`：`inactive`（商品已下架，結帳時略過並留在購物車，可自行移除）、
+        `insufficient_stock`（數量超過庫存，需調整數量才能結帳）。
+    *   `total_amount` 只計入 `available: true` 的項目，等於結帳成功時的訂單金額。
 *   **認證:** `Bearer <access_token>`
 *   **成功回應 (Success Response):** `200 OK`
     ```json
@@ -267,7 +331,9 @@
             "seller_id": 2,
             "is_active": true
           },
-          "subtotal": 1000.00
+          "subtotal": 1000.00,
+          "available": true,
+          "unavailable_reason": null
         }
       ],
       "total_amount": 1000.00
@@ -282,7 +348,8 @@
 ### 2. 添加商品到購物車
 
 *   **Endpoint:** `POST /cart/items`
-*   **說明:** 將指定數量的商品加入購物車。如果商品已存在，則會更新數量。
+*   **說明:** 將指定數量的商品加入購物車。如果商品已存在，則累加數量（並發請求也不會遺失數量）。
+*   **錯誤回應:** `404` 商品不存在或已下架；`400 Insufficient stock`：累加後的購物車數量超過庫存（不只檢查這次加入的數量）。
 *   **認證:** `Bearer <access_token>`
 *   **請求主體 (Request Body):** `application/json`
     ```json
@@ -303,7 +370,7 @@
 ### 3. 更新購物車項目數量
 
 *   **Endpoint:** `PUT /cart/items/{product_id}`
-*   **說明:** 更新購物車中某個商品的數量。
+*   **說明:** 將購物車中某個商品的數量設為指定值（不是累加）。
 *   **認證:** `Bearer <access_token>`
 *   **請求主體 (Request Body):** `application/json`
     ```json
@@ -312,6 +379,13 @@
     }
     ```
 *   **成功回應 (Success Response):** `200 OK` (回傳更新後的購物車項目)
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Insufficient stock"`：數量超過目前庫存（數量不會被修改）
+    *   `400 Bad Request` `"Product is no longer available"`：商品已下架，請從購物車移除
+    *   `404 Not Found` `"Cart item not found"`：購物車中沒有這個商品
+    *   `422 Unprocessable Entity`：`quantity` ≤ 0
+*   **注意:** 購物車不保留庫存。結帳時會在鎖定商品後再檢查一次；庫存在加入購物車後減少時，
+    `GET /cart/` 會把該項目標示為 `insufficient_stock`，以此 API 把數量調降到庫存內即可結帳。
 *   **範例 cURL:**
     ```bash
     curl -X PUT "http://your-domain.com/cart/items/1" \
@@ -360,11 +434,30 @@
 
 `Tag: 訂單`
 
-### 1. 建立訂單
+> **結帳與拆單（2026-12 起，不相容變更）**
+> 一次結帳（checkout）會**依賣家拆成多筆訂單**：購物車中有 3 個賣家的商品，就產生 3 筆訂單，每筆只屬於一個賣家
+> （`seller_id`），各自出貨、取消、退款。`POST /orders/` 的回應因此從「一筆訂單」改為「一筆結帳 + 其下的訂單陣列」。
+> 舊 client 取訂單 id 請改讀 `orders[*].id`；付款可對整筆結帳付款（`POST /orders/checkouts/{checkout_id}/pay`），
+> 或沿用 `POST /orders/{order_id}/pay`（同樣一次付清整筆結帳）。
+> 拆單上線前建立的訂單各自對應一筆結帳（`checkout_id` = 訂單 id）；其中少數跨賣家的舊訂單 `seller_id` 為 `null`。
+
+### 1. 建立訂單（結帳）
 
 *   **Endpoint:** `POST /orders/`
-*   **說明:** 從當前購物車的內容建立一張新訂單。
+*   **說明:** 從當前購物車的內容結帳，**依賣家拆成多筆訂單**（同一個交易：任一賣家的商品庫存不足，整筆結帳失敗、不會只成立一部分）。下單時即扣除庫存。
+    已下架的商品不會進入訂單，會留在購物車（與 `GET /cart/` 的 `available: false` 一致）。
+*   **付款期限:** 訂單須在建立後 `ORDER_PAYMENT_TIMEOUT_MINUTES`（預設 30 分鐘）內付款，期限見回應的 `payment_deadline`。
+    逾時未付款的訂單會被背景 job 自動取消（`status: cancelled`、`payment_status: failed`）並歸還庫存。
 *   **認證:** `Bearer <access_token>`
+*   **Header（建議）:** `Idempotency-Key: <每次結帳產生的唯一值，例如 UUID>`
+    *   1–64 字元，只能包含英數字與 `. _ : -`；格式不符回 `422`。
+    *   同一使用者以同一個 key 重送（使用者連點、網路逾時後 client 自動重試）**只會建立一筆訂單**：
+        重送會回 `200` 與第一次建立的結帳（各訂單的目前狀態，例如已付款就是 `paid`），並帶 response header `Idempotent-Replayed: true`。
+    *   同時送達的重送也安全：後到的請求會等先到者完成後回傳同一筆結帳，不會扣兩次庫存。
+    *   同一個 key 搭配不同的 `shipping_address` / `notes` → `422` `"Idempotency-Key was already used with a different request"`。
+    *   key 永久對應該筆結帳，不會過期；不同使用者的 key 互不影響。
+    *   不帶 header 時行為與先前相同（每次請求都是新的下單）。
+    *   client 建議：進入結帳頁時產生 key，**重試沿用同一個 key**；下單成功、或使用者修改購物車後再產生新的 key。
 *   **請求主體 (Request Body):** `application/json`
     ```json
     {
@@ -372,39 +465,83 @@
       "notes": "請在下午送達"
     }
     ```
-*   **成功回應 (Success Response):** `200 OK` (回傳建立的訂單詳情)
+*   **成功回應 (Success Response):** `200 OK`（回傳結帳與拆出的訂單；`total_amount` = 各訂單金額總和）
     ```json
     {
-      "id": 1,
-      "order_number": "ORD123456789",
-      "total_amount": 1000.00,
-      "status": "PENDING",
-      "payment_status": "UNPAID",
+      "id": 42,
+      "checkout_number": "CHK-1A2B3C4D5E6F",
       "buyer_id": 1,
-      "created_at": "2025-11-14T12:00:00Z",
-      "updated_at": "2025-11-14T12:00:00Z",
+      "total_amount": 1300.00,
       "shipping_address": "123 Example St, City",
       "notes": "請在下午送達",
-      "order_items": [
+      "created_at": "2025-11-14T12:00:00Z",
+      "payment_deadline": "2025-11-14T12:30:00Z",
+      "orders": [
         {
-          "id": 1,
-          "order_id": 1,
-          "product_id": 1,
-          "quantity": 2,
-          "unit_price": 500.00,
-          "total_price": 1000.00,
-          "product": { ... }
+          "id": 101,
+          "order_number": "ORD-9F8E7D6C5B4A",
+          "checkout_id": 42,
+          "seller_id": 7,
+          "total_amount": 1000.00,
+          "status": "pending",
+          "payment_status": "pending",
+          "buyer_id": 1,
+          "created_at": "2025-11-14T12:00:00Z",
+          "updated_at": "2025-11-14T12:00:00Z",
+          "payment_deadline": "2025-11-14T12:30:00Z",
+          "shipping_address": "123 Example St, City",
+          "notes": "請在下午送達",
+          "order_items": [
+            {"id": 1, "order_id": 101, "product_id": 1, "quantity": 2, "unit_price": 500.00, "total_price": 1000.00, "product": { ... }}
+          ]
+        },
+        {
+          "id": 102,
+          "order_number": "ORD-0A1B2C3D4E5F",
+          "checkout_id": 42,
+          "seller_id": 9,
+          "total_amount": 300.00,
+          "status": "pending",
+          "...": "..."
         }
       ]
     }
     ```
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Cart is empty"`
+    *   `400 Bad Request` `"No available items in cart"`：購物車只剩已下架的商品
+    *   `400 Bad Request` `"Product '<name>' is no longer available"`：商品在結帳處理過程中剛好被下架（罕見），重試即可
+    *   `400 Bad Request` `"Insufficient stock for product '<name>'"`：庫存不足（在商品列鎖定後判斷，結果即為最終結果）
+    *   `409 Conflict` `"Stock changed while placing the order, please retry"`：防禦性檢查，正常不會發生
+    *   `422 Unprocessable Entity`：`Idempotency-Key` 格式不符，或同一個 key 搭配了不同的請求內容
+    *   任何錯誤都不會修改購物車與庫存（整筆交易 rollback）。下單成功時，購物車中進入訂單的商品會被移除；
+        已下架的商品、下單期間並發加入的其他商品會留在購物車。
 *   **範例 cURL:**
     ```bash
     curl -X POST "http://your-domain.com/orders/" \
     -H "Authorization: Bearer your_access_token" \
+    -H "Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000" \
     -H "Content-Type: application/json" \
     -d '{"shipping_address": "123 Example St, City"}'
     ```
+
+### 1a. 取得結帳
+
+*   **Endpoint:** `GET /orders/checkouts/{checkout_id}`
+*   **說明:** 買家查看一次結帳拆出的所有訂單（與建立時的回應格式相同，訂單為目前狀態）。
+*   **認證:** `Bearer <access_token>`
+*   **錯誤回應:** `404 Not Found`：結帳不存在或不是本人的
+
+### 1b. 結帳付款（模擬）
+
+*   **Endpoint:** `POST /orders/checkouts/{checkout_id}/pay`
+*   **說明:** 一次付清整筆結帳的所有待付款訂單（單一 SQL，全部成功或全部不變）。結帳中已被買家取消的訂單不收款。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應:** `200 OK`（回傳結帳，各訂單 `status: paid`、`payment_status: completed`）
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Payment deadline has passed"`：已超過付款期限，訂單即將被自動取消
+    *   `400 Bad Request` `"Order cannot be paid"`：沒有待付款的訂單（已付款或全部取消）
+    *   `404 Not Found`：結帳不存在或不是本人的
 
 ### 2. 取得我的訂單列表
 
@@ -421,12 +558,24 @@
     -H "Authorization: Bearer your_access_token"
     ```
 
+### 2a. 賣家的訂單列表
+
+*   **Endpoint:** `GET /orders/sold`
+*   **說明:** 賣家查看賣給自己的訂單（`seller_id` 為自己），新到舊。
+*   **認證:** `Bearer <access_token>`（角色需為 `SELLER`）
+*   **查詢參數:** `skip`（0–10,000）、`limit`（預設 20，最大 100）
+
 ### 3. 取得訂單詳情
 
 *   **Endpoint:** `GET /orders/{order_id}`
 *   **說明:** 取得特定訂單的詳細資訊。
 *   **認證:** `Bearer <access_token>`
+*   **權限:**
+    *   `BUYER`：只能查看自己的訂單
+    *   `SELLER`：只能查看自己的訂單（`seller_id` 為自己）；拆單前的跨賣家舊訂單，包含自己商品的賣家都能查看
+    *   `ADMIN`：可查看所有訂單
 *   **成功回應 (Success Response):** `200 OK` (同建立訂單成功後的回應)
+*   **錯誤回應:** `404 Not Found`：訂單不存在**或**無權限查看（刻意不回 403，避免以訂單 id 探測訂單是否存在）
 *   **範例 cURL:**
     ```bash
     curl -X GET "http://your-domain.com/orders/1" \
@@ -436,32 +585,79 @@
 ### 4. 模擬訂單付款
 
 *   **Endpoint:** `POST /orders/{order_id}/pay`
-*   **說明:** 模擬對一張訂單進行付款。
+*   **說明:** 模擬付款。只有訂單本人、狀態為 `pending` 且未超過 `payment_deadline` 時可付款。
+    **會一次付清這筆訂單所屬結帳的所有待付款訂單**（同一次結帳只收一次款），回傳這筆訂單；
+    其他訂單的狀態請查 `GET /orders/checkouts/{checkout_id}`。這筆訂單已取消時回 `400`，不會替其他訂單付款。
 *   **認證:** `Bearer <access_token>`
-*   **成功回應 (Success Response):** `200 OK` (回傳更新後的訂單詳情，`payment_status` 應為 `PAID`)
+*   **成功回應 (Success Response):** `200 OK`（回傳更新後的訂單詳情：`status: paid`、`payment_status: completed`、`payment_deadline: null`）
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Payment deadline has passed"`：已超過付款期限（以資料庫時間判斷），訂單即將被自動取消
+    *   `400 Bad Request` `"Order cannot be paid"`：訂單已付款、已取消（含逾時自動取消、買家取消）
+    *   `404 Not Found`：訂單不存在或不是本人的訂單
 *   **範例 cURL:**
     ```bash
     curl -X POST "http://your-domain.com/orders/1/pay" \
     -H "Authorization: Bearer your_access_token"
     ```
 
-### 5. 更新訂單狀態 (需要賣家權限)
+### 5. 取消訂單（買家）
+
+*   **Endpoint:** `POST /orders/{order_id}/cancel`
+*   **說明:** 買家取消自己的訂單，庫存立即歸還。只影響這一筆（這個賣家的）訂單，同一次結帳的其他訂單不受影響。
+    *   `pending`（待付款）→ `cancelled`，`payment_status` 維持 `pending`
+    *   `paid`（已付款、賣家尚未開始處理）→ `cancelled`，`payment_status` 變為 `refunded`（模擬退款）
+    *   `processing` 之後賣家已開始處理，需聯絡賣家或管理員（`PUT /orders/{order_id}`）
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK`（回傳更新後的訂單詳情）
+*   **錯誤回應:**
+    *   `404 Not Found`：訂單不存在或不是本人的訂單（兩者回應相同）
+    *   `409 Conflict` `"Order is already cancelled"`：已取消（含逾時自動取消、賣家取消）
+    *   `409 Conflict` `"Order cannot be cancelled in status '<status>'; please contact the seller"`：`processing`、`shipped`、`delivered`
+    *   `409 Conflict` `"Order was modified concurrently, please retry"`：與付款、逾時取消或賣家操作同時發生且狀態剛好被改變；
+        重新讀取訂單後再決定（例如剛付款成功，可再取消一次並退款）
+*   **一致性:** 與付款、逾時取消 job、賣家操作同時發生時只有一方成功，庫存只會歸還一次。
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/orders/1/cancel" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 6. 更新訂單狀態 (需要賣家或管理員權限)
 
 *   **Endpoint:** `PUT /orders/{order_id}`
-*   **說明:** 賣家更新訂單的狀態 (例如：出貨)。
-*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER`)
-*   **請求主體 (Request Body):** `application/json`
+*   **說明:** 賣家或管理員推進訂單的出貨流程，或取消訂單。
+*   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER` 或 `ADMIN`)
+*   **權限:**
+    *   `SELLER`：只能更新自己的訂單（`seller_id` 為自己）；拆單前的跨賣家舊訂單回 `403`，需由管理員處理
+    *   `ADMIN`：可更新所有訂單
+*   **允許的狀態轉換:**
+
+    | 目前狀態 | 可變更為 |
+    |---|---|
+    | `paid` | `processing`、`cancelled` |
+    | `processing` | `shipped`、`cancelled` |
+    | `shipped` | `delivered` |
+    | `pending` | `cancelled` |
+    | `delivered`、`cancelled` | （終止狀態，不可變更） |
+
+    *   `pending → paid` 只能由買家透過 `POST /orders/{order_id}/pay` 完成。
+    *   取消訂單時會歸還庫存；若訂單已付款，`payment_status` 會變為 `refunded`。
+*   **請求主體 (Request Body):** `application/json`，**只接受 `status` 欄位**（狀態值為小寫）
     ```json
     {
-      "status": "SHIPPED",
-      "notes": "已於今日出貨"
+      "status": "shipped"
     }
     ```
 *   **成功回應 (Success Response):** `200 OK` (回傳更新後的訂單詳情)
+*   **錯誤回應:**
+    *   `404 Not Found`：訂單不存在或無權限
+    *   `403 Forbidden`：拆單前的跨賣家舊訂單（`seller_id` 為 `null`）
+    *   `409 Conflict`：不允許的狀態轉換，或訂單剛好被同時修改（請重新讀取後再試）
+    *   `422 Unprocessable Entity`：帶了 `status` 以外的欄位（例如 `payment_status`、`notes`）
 *   **範例 cURL:**
     ```bash
     curl -X PUT "http://your-domain.com/orders/1" \
     -H "Authorization: Bearer your_seller_access_token" \
     -H "Content-Type: application/json" \
-    -d '{"status": "SHIPPED"}'
+    -d '{"status": "shipped"}'
     ```

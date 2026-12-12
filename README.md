@@ -4,21 +4,229 @@
 
 ### 方式一：Docker Compose 部署（推薦）
 
-1. 進入 docker 目錄並複製環境變數：
+1. 進入 docker 目錄，建立一般設定與機密：
 ```bash
 cd docker
-cp .env.example .env
-# 編輯 .env 填入你的密鑰
+cp .env.example .env        # 一般設定（限流豁免、log 等級…），不放密碼
+./generate_secrets.sh       # 產生 docker/secrets/*（Docker secrets；已存在的不覆寫）
 ```
+機密以 Docker secrets 掛在容器的 `/run/secrets/`，app 以 `<名稱>_FILE` 讀取，不會出現在環境變數與 `docker inspect`。
+從舊版（密碼寫在 `.env`）升級：直接執行 `./generate_secrets.sh`，會沿用 `.env` 中的 PostgreSQL 密碼與 JWT / SECRET 金鑰
+（資料庫不必改密碼、使用者不會被登出），完成後依提示刪除 `.env` 中的機密。
 
 2. 啟動所有服務：
 ```bash
 docker-compose up -d
 ```
 
-3. 訪問：
+3. 建立資料表（首次部署）：
+```bash
+docker-compose exec app1 alembic upgrade head
+```
+app 經 PgBouncer 連資料庫，migration 則以 `DATABASE_MIGRATION_HOST` 直連 PostgreSQL。
+**從舊版升級**：先跑 `alembic upgrade head`（0006 把 `plan_cache_mode`、0007 把 `jit = off` 改設在資料庫層），再 `docker-compose restart pgbouncer`，讓既有的 server 連線重建後套用。
+`ALTER DATABASE` 只對之後新建的連線生效；PgBouncer 若在 migration 之前就連上，它的連線仍是舊設定。
+啟動時 app 會抽查一條連線，設定不對就在 log 留 warning。
+**升級到拆單版（migration 0008）**：`POST /orders/` 的回應改為「結帳 + 依賣家拆出的訂單陣列」（不相容變更，見 `api_documentation.md`「結帳與拆單」），
+client 需同步更新。0008 為每筆既有訂單建立一筆對應的結帳並回填 `seller_id`（實測 10 萬筆訂單 6.3 秒，索引以 `CONCURRENTLY` 建立）；
+請在離峰執行，期間不要下單。
+
+4. 訪問：
 - API 文件: http://localhost/docs
-- 健康檢查: http://localhost/health
+- 健康檢查: http://localhost/health（liveness）、http://localhost/health/ready（readiness，檢查 DB 與 Redis；另回報唯讀副本狀態）
+
+5.（選用）啟動監控堆疊：Prometheus + Grafana + exporters + 集中式 log（Loki + Alloy）
+```bash
+docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+```
+- Grafana: http://localhost:3000（admin / `docker/secrets/grafana_admin_password`），內建「E-commerce Backend Overview」dashboard
+  （密碼只在 Grafana 第一次初始化時套用；既有部署改密碼：`docker-compose exec grafana grafana cli admin reset-admin-password "$(cat secrets/grafana_admin_password)"`）
+- Prometheus: http://localhost:9090（告警規則：`docker/observability/alerts.yml`）
+- Alertmanager: http://localhost:9093（通知、靜音；設定見下方「告警通知」）
+- Loki: http://localhost:3100（log 查詢 API；平常從 Grafana 的 Explore 或「E-commerce Logs」dashboard 查）、Alloy UI: http://localhost:12345
+- 只綁定 127.0.0.1；app 的 `/metrics` 不經 nginx 對外
+
+### 限流與 log 設定
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `RATE_LIMIT_ENABLED` | `true` | 應用層限流開關 |
+| `RATE_LIMIT_EXEMPT_CIDRS` | 空 | 不受應用層限流的網段（例：壓測機）；nginx 層豁免設定在 `docker/nginx-ratelimit-exempt.conf` |
+| `LOG_LEVEL` | `INFO` | |
+| `LOG_FORMAT` | `json` | `json` 或 `text` |
+| `ACCESS_LOG` | `false` | 每個請求一行 app access log（慢請求與 5xx 永遠記錄）；高流量下開啟約降低 6–24% 吞吐量 |
+| `SLOW_REQUEST_MS` | `500` | 慢請求門檻 |
+| `REDIS_SOCKET_TIMEOUT` | `0.5` | Redis 指令逾時（秒） |
+| `REDIS_HOST` | `localhost` | **狀態 Redis**（token 黑名單、限流）。必須設 `maxmemory-policy noeviction` |
+| `REDIS_CACHE_HOST` | 同 `REDIS_HOST` | **快取 Redis**（使用者快取）。可設 `allkeys-lru`；docker compose 預設為 `redis_cache` |
+| `USER_LOCAL_CACHE_TTL` | `5` | 已登入請求的使用者資料在每個 worker 記憶體快取的秒數（0 = 停用）。命中時每個請求只剩一條 Redis 指令（黑名單）。停用帳號 / 改角色後，其他 worker 最多再接受這麼久；token 黑名單（登出）不受影響、立即生效 |
+| `USER_LOCAL_CACHE_MAX` | `10000` | 每個 worker 最多快取幾個使用者，滿了先淘汰最舊的 |
+
+### 未付款訂單逾時取消
+
+下單即扣庫存；`order_expirer` 服務（`python -m app.jobs.expire_orders`）定期取消逾時未付款的訂單並歸還庫存。
+升級既有資料庫時先執行 `alembic upgrade head`（0003 以 `CREATE INDEX CONCURRENTLY` 建立部分索引，不鎖表）。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `ORDER_PAYMENT_TIMEOUT_MINUTES` | `30` | 付款期限。**API 與 `order_expirer` 必須相同**（compose 已共用同一個變數） |
+| `ORDER_EXPIRY_INTERVAL_SECONDS` | `30` | 掃描間隔 |
+| `ORDER_EXPIRY_BATCH_SIZE` | `200` | 每筆交易處理的訂單數 |
+| `ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS` | `60` | 單輪上限；DB 卡住時放棄本輪、下輪重試 |
+| `ORDER_EXPIRER_METRICS_PORT` | `9101` | job 的 Prometheus metrics |
+
+手動補跑一輪：`docker-compose run --rm order_expirer python -m app.jobs.expire_orders --once`
+
+### 壓測
+
+壓測時疊加 `docker-compose.loadtest.yml`，豁免壓測來源的兩層限流；結束後不帶此檔重新 up 即恢復：
+```bash
+docker-compose -f docker-compose.yml -f docker-compose.loadtest.yml up -d   # 壓測模式
+docker-compose -f docker-compose.yml up -d app1 app2 nginx order_expirer     # 恢復正式設定
+```
+
+> PostgreSQL 與 Redis 不對外發布 port。需要從主機連線（psql、redis-cli、本機 uvicorn）時：
+> ```bash
+> docker-compose -f docker-compose.yml -f docker-compose.dev.yml up -d   # 只綁 127.0.0.1
+> REDISCLI_AUTH="$(cat secrets/redis_admin_password)" redis-cli ping
+> ```
+
+### 商品快取與分頁
+
+- 商品列表請用 keyset 分頁：第一頁不帶參數，之後帶入回應標頭 `X-Next-Cursor`（沒有這個標頭表示最後一頁）。`skip` 仍可用，但上限 10,000，詳見 `api_documentation.md`。
+- 商品詳情與列表快取在快取 Redis（`app/services/product_cache.py`）。賣家修改、下單、取消訂單在 commit 後立即失效；列表最多舊 10 秒。購物車與結帳一律以 DB 為準。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `PRODUCT_CACHE_ENABLED` | `true` | 關閉時每次查 DB（排查問題用） |
+| `PRODUCT_CACHE_TTL` | `30` | 詳情 TTL（秒），寫入時會主動失效，TTL 只是兜底 |
+| `PRODUCT_NEGATIVE_TTL` | `10` | 不存在 / 已下架商品的 404 快取 |
+| `PRODUCT_LIST_CACHE_TTL` | `10` | 列表 TTL，不主動失效 |
+
+### 資料庫連線池（PgBouncer）
+
+app 與 order_expirer 都經 PgBouncer 連 PostgreSQL（transaction pooling，`docker/pgbouncer/pgbouncer.ini`）：
+
+```
+app worker × N（各自的 SQLAlchemy pool，連到 PgBouncer） → PgBouncer → PostgreSQL（固定約 20 條，硬上限 40）
+```
+
+- 擴充 app 容器或 worker 不再受 PostgreSQL `max_connections`（100）限制。實測 4 個 app 容器時，直連會打滿 100 條連線、出現大量 `too many clients`；經 PgBouncer 0 筆連線錯誤，PostgreSQL 最多 28 條連線。
+- transaction pooling 下每筆交易可能換到不同的 server 連線，**不能依賴 session 狀態**：`SET`（請用 `SET LOCAL` 或資料庫層設定）、advisory lock、`LISTEN`、`WITH HOLD` cursor。prepared statement 由 PgBouncer 處理（`max_prepared_statements`）。
+- 監控：`pgbouncer_exporter`（唯讀統計帳號 `pgbouncer_stats`）；告警 `PgBouncerDown`、`PgBouncerClientsWaiting`。
+- 查看即時狀態：`docker-compose exec pgbouncer sh -c 'PGPASSWORD="$(cat /run/secrets/pgbouncer_stats_password)" psql -h 127.0.0.1 -p 6432 -U pgbouncer_stats pgbouncer -c "show pools"'`
+- 調整 `default_pool_size` 時要讓 `max_db_connections` 加上 exporter 與維運連線後，仍小於 PostgreSQL 的 `max_connections`。
+
+### Redis circuit breaker
+
+Redis「卡住」（不回應而不是拒絕連線）時，每條指令都要等滿 `REDIS_SOCKET_TIMEOUT`（0.5 秒）才失敗。
+每個 Redis client 各有一個 breaker（`app/redis_breaker.py`，每個 worker 各自計算）：連續失敗達門檻就開啟，這段時間內不連 Redis、直接走原本的故障分支。限流、帳號鎖定、快取 fail-open，token 黑名單 fail-closed 回 503。之後只放一個探測請求，探測成功才恢復。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `REDIS_BREAKER_ENABLED` | `true` | |
+| `REDIS_BREAKER_FAILURE_THRESHOLD` | `5` | 連續幾次連線失敗 / 逾時就開啟。Redis 回錯誤（NOPERM、NOSCRIPT…）不算 |
+| `REDIS_BREAKER_RESET_SECONDS` | `5` | 開啟多久後放一個探測請求 |
+
+指標：`redis_circuit_state{redis}`（0 關、1 半開、2 開）、`redis_circuit_opened_total`、`redis_circuit_rejected_total`；告警 `RedisCircuitOpen`。
+breaker 開啟期間，各元件「Redis 不可用」的 warning 不再每個請求輸出一筆，只記錄 breaker 的開啟與恢復。
+
+### 告警通知（Alertmanager）
+
+Prometheus 觸發的告警交給 Alertmanager（`docker/observability/alertmanager.yml`）處理：
+- **分組**：同一條規則、同一嚴重度合併成一則通知。
+- **節奏**：critical 等 10 秒、每小時提醒；warning 等 30 秒、每 4 小時提醒。解除時也會通知。
+- **抑制**：根因觸發時不送下游告警，例如 `RedisCircuitOpen` 時不送 `RedisErrors`，`PgBouncerDown` 時不送 DB 連線池 / 5xx / 延遲告警。
+
+啟用 Slack 通知：
+```bash
+cd docker
+printf '%s' 'https://hooks.slack.com/services/XXX/YYY/ZZZ' > secrets/alertmanager_slack_webhook   # 檔案權限維持 0444
+docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d --force-recreate alertmanager
+```
+- 檔案是空的（`generate_secrets.sh` 預設）時不送通知，告警仍可在 http://localhost:9093 查看與靜音，log 會提示。
+- 維修時先靜音，避免吵醒值班：`docker-compose exec alertmanager amtool silence add alertname=PgBouncerDown --duration=1h --comment=維修 --alertmanager.url=http://localhost:9093`
+- 告警管線本身也有監控：`AlertmanagerDown`、`AlertmanagerNotificationsFailing`（webhook 失效）。這兩條可能送不出去，需要從 Prometheus 的 Alerts 頁面確認。
+
+### 唯讀副本（read replica）
+
+`postgres_replica` 是主庫的串流複寫副本（hot standby），分擔「能容忍落後」的讀取：
+
+```
+商品列表 / 搜尋 → PgBouncer（ecommerce_replica）→ postgres_replica ←串流複寫（slot replica1）← postgres_master
+其他所有讀寫   → PgBouncer（ecommerce）        → postgres_master
+```
+
+- **第一次啟動**由 `docker/postgres/start-replica.sh` 自動完成：在主庫建立複寫帳號 `replicator`（密碼 `docker/secrets/replication_password`，`./generate_secrets.sh` 產生）
+  與複寫 slot，再以 `pg_basebackup` 複製資料（實測約 3 秒）。主庫改用版本控制中的 `docker/postgres/pg_hba.conf`。
+  **從舊版升級**：`./generate_secrets.sh` → `docker-compose up -d`（主庫會重建以套用 `hba_file`）→ `docker-compose restart pgbouncer`（載入新的 `ecommerce_replica`）。
+- **哪些讀取走副本**：只有商品列表 / 搜尋（`app/db_replica.py` 的 `replica_read`）。購物車、訂單、登入、商品詳情一律走主庫：
+  剛寫入就讀的資料（read-your-writes）在副本上可能還沒有；商品詳情的快取在寫入後主動失效，若從落後的副本回填，舊資料會留在快取中。
+- **自動降級**：每個 worker 每秒探測副本。副本不在串流、落後超過 `REPLICA_MAX_LAG_SECONDS`、探測失敗，或查詢在副本上失敗時，
+  改查主庫（失敗的那次查詢當場改到主庫重跑），恢復後自動切回。實測 kill 副本：17,654 個請求 0 失敗，52 ms 內切到主庫。
+- **監控**：`/health/ready` 的 `replica` 欄位（不影響 readiness）；指標 `db_replica_healthy`、`db_replica_lag_seconds`、`db_replica_reads_total{target}`；
+  告警 `PostgresReplicaDown`、`PostgresReplicaNotServing`、`ReplicationSlotInactive`、`ReplicationSlotWalRetainedHigh`。
+- **副本長時間停機**：主庫會為 slot 保留 WAL，上限 `max_slot_wal_keep_size=2GB`，超過後放棄 slot、副本需重建：
+  `docker-compose rm -sf postgres_replica && docker volume rm <project>_postgres_replica_data && docker-compose up -d postgres_replica`。
+- 未設定 `DATABASE_REPLICA_HOST`（例如本機開發）時不使用副本，所有讀取走主庫。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `DATABASE_REPLICA_HOST` / `_PORT` / `_NAME` | 未設定 / `5432` / `ecommerce` | 副本連線；compose 為 `pgbouncer` / `6432` / `ecommerce_replica`。帳號密碼未設定時沿用 `DATABASE_READ_*` |
+| `REPLICA_MAX_LAG_SECONDS` | `5` | 落後超過此秒數改查主庫。列表另有 10 秒快取，使用者看到的列表最多舊兩者相加 |
+| `REPLICA_CHECK_INTERVAL_SECONDS` | `1` | 探測間隔 |
+| `REPLICA_QUERY_TIMEOUT_SECONDS` | `2` | 副本上建立連線 / 單一查詢的上限，超過即改查主庫 |
+
+限制：單一副本、無自動 failover（主庫故障時副本不會自動升級為主庫，寫入中斷；需手動 `pg_ctl promote` 並改 PgBouncer 設定）。
+與主庫在同一台主機時只分攤 CPU / I/O，正式環境應放在另一台主機。
+
+### 集中式 log（Loki）
+
+所有容器的 stdout / stderr 由 Alloy 收集、送到 Loki（保留 7 天），app 不需要改程式：
+
+```
+各容器 → Docker json-file（每個容器最多 5 × 10 MB，自動輪替）→ Alloy（讀檔、解析）→ Loki → Grafana
+```
+
+- **查詢**：Grafana →「E-commerce Logs」dashboard，或 Explore 選 Loki。常用 LogQL：
+  - 某個請求從 nginx 到 app 的所有 log：`{service=~".+"} |= "<X-Request-ID>"`
+  - app 錯誤：`{service=~"app.*", level="ERROR"}`；PostgreSQL 錯誤（ERROR 與 DETAIL / STATEMENT 合併成一筆）：`{service="postgres_master", level="ERROR"}`
+  - 各服務錯誤量：`sum by (service) (count_over_time({service=~".+"} | detected_level="error" [5m]))`
+- **Label**：`service`（compose 服務名）、`container`、`stream`、`level`（app / PostgreSQL）。`request_id` 這類每個請求都不同的值放在 structured metadata 或用 `|=` 搜尋，不能當 label（每個值會變成一條 stream，Loki 索引會爆掉）。
+- **log 告警**（Loki ruler，`docker/observability/loki/rules/`，送到同一個 Alertmanager）：`AppErrorLogs`（app ERROR log 增加，但 5xx 告警未觸發時）、`PostgresErrorLogs`、`PostgresSlowQueries`。
+- **log 管線監控**（Prometheus）：`LogPipelineDown`、`LogsDropped`、`LogIngestionStalled`、`LokiRuleEvaluationFailing`。
+- **安全**：Alloy 只透過 `docker-socket-proxy` 讀取容器清單（拒絕所有寫入、exec），不直接掛 Docker socket；log 檔目錄以唯讀掛載。
+- **效能**：4 核心單機、每秒約 3,000 行 nginx log 時，收集端約 0.07 顆 CPU，吞吐與不收集時無差異（報告 §7.22）。nginx 的 log 等級由 nginx 自己寫入（`level` 欄位），收集端不逐行解析。
+- 限制：單機 Loki、檔案系統儲存；多台主機或長期保存請改用物件儲存（S3 / GCS）。Loki 停機時 Alloy 在記憶體重試約 10 分鐘，更久的部分會遺失（各容器的 json-file 仍有最近 50 MB）。
+
+### 登入（bcrypt）
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `BCRYPT_ROUNDS` | `12` | bcrypt cost（10–15）。每 +1 運算時間加倍：10 ≈ 58 ms、11 ≈ 113 ms、12 ≈ 229 ms。調整後，既有帳號在下次登入成功時自動以新 cost 重新雜湊 |
+| `PASSWORD_HASH_THREADS` | `2` | 每個 worker 同時進行的 bcrypt 數 |
+| `PASSWORD_HASH_QUEUE_TIMEOUT` | `2.0` | 等待 bcrypt 名額超過此秒數回 `503` + `Retry-After`（告警 `LoginHashingSaturated`） |
+| `PASSWORD_HASH_NICE` | `5` | bcrypt 執行緒的 nice。CPU 有空時登入吞吐不變；CPU 吃緊時讓給其他 API。越大其他 API 越快、登入越慢 |
+
+- 帳號不存在時也會做一次同成本的 bcrypt，回應時間與「密碼錯誤」相同，無法用回應時間探測帳號是否存在。
+- 需要更高的登入吞吐：`BCRYPT_ROUNDS=10` 實測 16 → 61 login/s，代價是外洩的雜湊被離線破解的成本降為 1/4（OWASP 建議下限為 10）。詳見效能報告 7.21。
+
+### Redis 帳號（ACL）
+
+沒有密碼的連線一律 `NOAUTH`。帳號由 `docker/redis/start-redis.sh` 在啟動時依 secrets 產生：
+
+| 使用者 | 給誰用 | 權限 |
+|---|---|---|
+| `app` | API、order_expirer | 只開放程式用到的指令；狀態 Redis 只能存取 `bl:*`、`rl:*`，快取 Redis 只能存取 `user:*`、`product:*`、`plist:*`。不能執行 `CONFIG`、`FLUSHALL`、`KEYS`、`DEBUG`… |
+| `exporter` | redis_exporter | 只能讀取狀態資訊（`INFO`、`CONFIG GET`…），不能讀寫任何 key |
+| `default` | 維運人員 | 全部權限，以 `redis_admin_password` 保護：`docker-compose exec redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_admin_password)" redis-cli'`。不停用它是因為 Redis 重播 AOF 時以 `default` 的權限執行 `MULTI/EXEC` 區塊，停用會讓多寫入的 Lua script 資料在重啟後遺失 |
+
+新增 Redis 操作（新指令或新的 key 前綴）時，要同步更新 `start-redis.sh` 的白名單；`tests/test_redis_acl.py` 會比對 app 實際送出的指令與白名單，漏開時測試失敗。
+正式環境若仍有漏網之魚，Redis 會記錄 NOPERM，`RedisAclDenied` 告警觸發（`ACL LOG` 可看到被拒絕的指令與使用者）。
+
+換密碼：刪除 `docker/secrets/` 中對應的檔案 → 重跑 `./generate_secrets.sh` → 重啟用到它的服務
+（Redis 密碼：`redis`、`redis_cache` 與 app / exporter；PostgreSQL 密碼要先在 DB 內 `ALTER USER`）。
 
 ### 方式二：本地開發
 

@@ -1,0 +1,16 @@
+# 本機開發用：讓主機上的工具（psql、DBeaver、redis-cli、本機跑的 uvicorn）直連資料庫。
+# 只綁 127.0.0.1，外部網路連不到。正式環境不要疊加此檔。
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
+# Redis 需要密碼（ACL，見 docker/redis/start-redis.sh）；管理員：
+#   REDISCLI_AUTH="$(cat secrets/redis_admin_password)" redis-cli -p 6379
+# 本機直接跑 uvicorn 時：REDIS_USERNAME=app REDIS_PASSWORD_FILE=docker/secrets/redis_app_password
+services:
+  postgres_master:
+    ports:
+      - "127.0.0.1:5432:5432"
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"
+  redis_cache:
+    ports:
+      - "127.0.0.1:6380:6379"

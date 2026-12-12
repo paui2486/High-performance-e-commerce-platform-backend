@@ -1,0 +1,242 @@
+# 告警規則。門檻依目前壓測結果訂定（見 docs/performance-report.md），調整部署規模後請一併檢視。
+# 通知由 Alertmanager 送出（docker/observability/alertmanager.yml：分組、抑制、Slack）。
+# 以 log 內容觸發的告警在 Loki ruler（docker/observability/loki/rules/），同樣送到 Alertmanager。
+groups:
+  - name: ecommerce-app
+    rules:
+      - alert: AppInstanceDown
+        expr: up{job="app"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} 無法抓取 /metrics"
+
+      - alert: High5xxRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_requests_total[5m])), 1) > 0.01
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "5xx 比例超過 1%（目前 {{ $value | humanizePercentage }}）"
+
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le, route) (rate(http_request_duration_seconds_bucket{route!~"/api/v1/auth/(login|register)"}[5m]))
+          ) > 0.5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.route }} p95 超過 500 ms（目前 {{ $value | humanizeDuration }}）"
+
+      # 每個容器 2 workers × (DB_POOL_SIZE 10 + DB_MAX_OVERFLOW 10) = 40 條連線（主庫、副本各自一個 pool）
+      - alert: DbPoolNearlyExhausted
+        expr: sum by (instance, pool) (db_pool_connections_in_use) / 40 > 0.8
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} DB 連線池（{{ $labels.pool }}）使用率超過 80%"
+
+      - alert: DbPoolTimeouts
+        expr: sum(increase(db_pool_timeouts_total[5m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "有請求因取不到 DB 連線而回 503"
+
+      # component!=""：redis_exporter 也輸出同名的 redis_errors_total{err=...}（Redis 伺服器端的錯誤統計），
+      # 不加條件會把兩者加總，例如 AOF 重播的錯誤就會讓這條告警一直觸發
+      - alert: RedisErrors
+        expr: sum by (component) (increase(redis_errors_total{component!=""}[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis 錯誤（{{ $labels.component }}）；token_blacklist 錯誤會讓已登入請求回 503"
+
+      # ACL 拒絕（docker/redis/start-redis.sh 的白名單漏開指令或 key 前綴）。
+      # 限流、快取是 fail-open：請求照樣成功、功能卻悄悄失效（例：漏開 INCRBY → 帳號鎖定失效），只能靠這條發現
+      - alert: RedisAclDenied
+        expr: sum by (purpose) (increase(redis_errors_total{err="NOPERM"}[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis（{{ $labels.purpose }}）拒絕了沒有權限的指令；檢查 ACL LOG 與 start-redis.sh 白名單"
+
+      # circuit breaker 開啟：Redis 連續連不上 / 逾時，app 暫時不連 Redis（限流、快取 fail-open，黑名單 fail-closed 回 503）
+      - alert: RedisCircuitOpen
+        expr: sum by (redis) (increase(redis_circuit_opened_total[5m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Redis（{{ $labels.redis }}）circuit breaker 開啟；state 開啟時已登入請求回 503、登入的限流與帳號鎖定暫停"
+
+      # bcrypt 名額等待超過 PASSWORD_HASH_QUEUE_TIMEOUT：登入 / 註冊回 503（app/utils/security.py）
+      - alert: LoginHashingSaturated
+        expr: sum(increase(password_hash_rejected_total[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "登入 / 註冊因密碼雜湊忙碌被拒（5 分鐘內 {{ $value | humanize }} 次）；考慮擴充 app 或調整 BCRYPT_ROUNDS"
+
+      - alert: LoginBruteForceSuspected
+        expr: sum(increase(rate_limit_rejections_total{limit="login_account"}[10m])) > 50
+        labels: {severity: warning}
+        annotations:
+          summary: "10 分鐘內超過 50 次帳號登入鎖定，疑似暴力破解 / credential stuffing"
+
+      - alert: SlowQueriesPerRequest
+        expr: |
+          sum by (route) (rate(db_queries_total[10m]))
+            / (sum by (route) (rate(http_requests_total[10m])) > 0) > 10
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.route }} 平均每個請求超過 10 條 SQL，疑似 N+1 查詢"
+
+  - name: ecommerce-infra
+    rules:
+      - alert: PostgresConnectionsHigh
+        expr: sum by (role) (pg_stat_activity_count) / max by (role) (pg_settings_max_connections) > 0.85
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "PostgreSQL（{{ $labels.role }}）連線數超過 max_connections 的 85%"
+
+      # ---- 唯讀副本（docker/postgres/start-replica.sh、app/db_replica.py）----
+      # 副本掛掉不影響正確性（app 改查主庫），但主庫要多扛列表 / 搜尋的負載，而且複寫 slot 會開始累積 WAL
+      - alert: PostgresReplicaDown
+        expr: up{job="postgres", role="replica"} == 0 or pg_up{role="replica"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "PostgreSQL 唯讀副本無法連線：列表 / 搜尋改由主庫處理，複寫 slot 開始累積 WAL"
+
+      # app 判定副本不可用（未在串流、落後超過 REPLICA_MAX_LAG_SECONDS、探測失敗）；原因見 app 的 WARNING log。
+      # job="app"：order_expirer 也載入 metrics 模組（單程序模式下未設值的 Gauge 輸出 0），只看 API 的判定
+      - alert: PostgresReplicaNotServing
+        expr: min(db_replica_healthy{job="app"}) == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "唯讀副本不可用或落後過多，列表 / 搜尋改由主庫處理（app log: Replica unavailable）"
+
+      # slot 沒有連線中的副本：主庫會一直保留 WAL，直到 max_slot_wal_keep_size（2 GB）後放棄 slot、副本需重建
+      - alert: ReplicationSlotInactive
+        expr: pg_replication_slots_active{role="primary"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "複寫 slot {{ $labels.slot_name }} 沒有副本連線，主庫持續累積 WAL"
+
+      - alert: ReplicationSlotWalRetainedHigh
+        expr: pg_replication_slots_pg_wal_lsn_diff{role="primary"} > 1e9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "複寫 slot {{ $labels.slot_name }} 保留的 WAL 超過 1 GB（上限 2 GB，超過後副本需重建）"
+
+      - alert: PgBouncerDown
+        expr: up{job="pgbouncer"} == 0 or pgbouncer_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "PgBouncer 無法連線（app 的所有 DB 存取都經過它）"
+
+      # client 在 PgBouncer 排隊等 server 連線：default_pool_size 不夠或有長交易佔住連線
+      - alert: PgBouncerClientsWaiting
+        expr: max by (database) (pgbouncer_pools_client_maxwait_seconds{database!="pgbouncer"}) > 1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "PgBouncer 有 client 等待 server 連線超過 1 秒（{{ $labels.database }}）"
+
+      # 狀態 Redis 為 noeviction：記憶體滿時拒絕寫入 → 登出 / refresh 回 503、限流 fail-open
+      - alert: StateRedisMemoryHigh
+        expr: (redis_memory_used_bytes{purpose="state"} / redis_memory_max_bytes{purpose="state"} > 0.8) and redis_memory_max_bytes{purpose="state"} > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "狀態 Redis 記憶體超過 80%；滿了之後登出 / refresh 會失敗（503）、限流失效"
+
+      - alert: StateRedisEvictionPolicyWrong
+        # redis_exporter 以 redis_instance_info 的 maxmemory_policy label 回報淘汰策略
+        expr: absent(redis_instance_info{purpose="state", maxmemory_policy="noeviction"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "無法確認狀態 Redis 的 maxmemory-policy 為 noeviction（黑名單可能被淘汰）"
+
+      - alert: CacheRedisEvictingHeavily
+        expr: rate(redis_evicted_keys_total{purpose="cache"}[5m]) > 100
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "快取 Redis 每秒淘汰超過 100 個 key，快取命中率下降，考慮加大 maxmemory"
+
+      - alert: OrderExpirerDown
+        expr: up{job="order_expirer"} == 0 or absent(up{job="order_expirer"})
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "未付款訂單逾時取消 job 停止；逾時訂單不會被取消，庫存持續被佔住"
+
+      - alert: OrderExpirerStalled
+        # 程序活著但每輪都失敗（例如 DB 連不上、SQL 錯誤）
+        expr: time() - order_expiry_last_success_timestamp_seconds > 300
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "逾時取消 job 超過 5 分鐘沒有成功完成一輪，請看 order_expirer log"
+
+      - alert: PendingOrdersOverdue
+        # 每輪掃描後仍有逾時未處理的訂單：job 跟不上下單量（調大 batch / 縮短間隔）或被卡住
+        expr: orders_pending_overdue > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "持續有超過付款期限仍為 PENDING 的訂單（{{ $value }} 筆）"
+
+  - name: alerting-pipeline
+    rules:
+      - alert: AlertmanagerDown
+        expr: up{job="alertmanager"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Alertmanager 無法連線：所有告警都不會送出通知"
+
+      # 通知送不出去（webhook 失效、Slack 拒絕）。這條本身也可能送不出去，需要在 Prometheus / Alertmanager UI 查看
+      - alert: AlertmanagerNotificationsFailing
+        expr: sum by (integration) (increase(alertmanager_notifications_failed_total[10m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Alertmanager 送 {{ $labels.integration }} 通知失敗；檢查 webhook secret 與 Alertmanager log"
+
+  # 集中式 log 管線（Alloy → Loki）。log 斷掉時不會有任何錯誤，只會「查不到」，因此要主動監控
+  - name: log-pipeline
+    rules:
+      - alert: LogPipelineDown
+        expr: up{job=~"loki|alloy"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.job }} 無法連線：新的 log 不會進 Loki，log 告警（AppErrorLogs 等）也不會觸發"
+
+      # Alloy 重試用盡而丟棄（Loki 停機過久）或 Loki 拒收（超過 ingestion_rate_mb 等限制）
+      - alert: LogsDropped
+        expr: |
+          sum(increase(loki_write_dropped_entries_total[10m])) > 0
+            or sum by (reason) (increase(loki_discarded_samples_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "log 遺失中（{{ $labels.reason }}）：檢查 Loki 狀態與 limits_config"
+
+      # Alloy 有在跑，但完全沒有送出 log（例如 docker-socket-proxy 掛掉、探索不到容器）
+      - alert: LogIngestionStalled
+        expr: sum(rate(loki_write_sent_entries_total[10m])) == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Alloy 10 分鐘內沒有送出任何 log；檢查 Alloy UI（127.0.0.1:12345）與 docker-socket-proxy"
+
+      - alert: LokiRuleEvaluationFailing
+        expr: sum(increase(loki_prometheus_rule_evaluation_failures_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Loki log 告警規則評估失敗；log 告警可能不會觸發"

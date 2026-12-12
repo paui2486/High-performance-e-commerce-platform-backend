@@ -23,6 +23,9 @@ cryptography==41.0.7
 # Redis
 redis==5.0.1
 
+# 觀測性
+prometheus-client==0.21.1
+
 # 其他工具
 python-multipart==0.0.6
 python-decouple==3.8

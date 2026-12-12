@@ -51,3 +51,8 @@ htmlcov/
 
 # Alembic
 alembic/versions/*.pyc
+loadtest/tokens.json
+loadtest/results/
+
+# Docker secrets（docker/generate_secrets.sh 產生）
+docker/secrets/

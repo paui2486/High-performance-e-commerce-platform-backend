@@ -1,0 +1,235 @@
+# 觀測性堆疊：Prometheus + Grafana + exporters。與主 compose 一起啟動：
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+# Grafana: http://localhost:3000（admin / docker/secrets/grafana_admin_password）  Prometheus: http://localhost:9090
+# 集中式 log：Alloy 收集所有容器的 log → Loki（保留 7 天）→ Grafana Explore / 「Logs」儀表板查詢
+
+# 容器 log 輪替：Docker 預設 json-file 不限大小，長期執行會塞滿磁碟。每個容器最多 5 × 10 MB；
+# 完整歷史在 Loki（Alloy 透過 Docker API 讀取，輪替不影響收集）。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 告警通知：Prometheus 觸發的告警交給 Alertmanager 分組、抑制、去重後送到 Slack（docker/observability/alertmanager.yml）
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    entrypoint: ["sh", "/etc/alertmanager/start-alertmanager.sh"]
+    command: ["--web.external-url=http://localhost:9093"]
+    volumes:
+      - ./observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./observability/start-alertmanager.sh:/etc/alertmanager/start-alertmanager.sh:ro
+      - alertmanager_data:/alertmanager   # 靜音設定與通知紀錄，重啟後不會重複通知
+    secrets:
+      - alertmanager_slack_webhook
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    environment:
+      # 只在 Grafana 資料庫第一次初始化時套用；之後改密碼用 grafana cli admin reset-admin-password
+      - GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana_admin_password
+      - GF_USERS_ALLOW_SIGN_UP=false
+      # 不連 grafana.com 檢查更新 / 回傳統計（內網部署連不到，只會在 log 留下 ERROR，干擾 log 告警與查詢）
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
+      - GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES=false
+    secrets:
+      - grafana_admin_password
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  postgres_exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      - DATA_SOURCE_URI=postgres_master:5432/ecommerce?sslmode=disable
+      - DATA_SOURCE_USER=postgres
+      - DATA_SOURCE_PASS_FILE=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 唯讀副本（pg_up、連線數、pg_stat_statements…）。複寫 slot 與 WAL 保留量由主庫的 postgres_exporter 提供
+  postgres_replica_exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      - DATA_SOURCE_URI=postgres_replica:5432/ecommerce?sslmode=disable
+      - DATA_SOURCE_USER=postgres
+      - DATA_SOURCE_PASS_FILE=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # PgBouncer 連線池狀態（client 排隊數 cl_waiting、最長等待時間、server 連線使用數）。
+  # 以唯讀統計帳號 pgbouncer_stats 連 PgBouncer 的管理資料庫；密碼放在 pgpass 檔，連線字串不含密碼。
+  pgbouncer_exporter:
+    image: prometheuscommunity/pgbouncer-exporter:v0.11.0
+    # lib/pq 會忽略群組 / 其他人可讀的 pgpass（secret 檔是 0444），先複製成 0600 再啟動
+    entrypoint: ["sh", "-c", "umask 077 && cp /run/secrets/pgbouncer_exporter_pgpass /tmp/pgpass && exec /bin/pgbouncer_exporter"]
+    environment:
+      - PGBOUNCER_EXPORTER_CONNECTION_STRING=postgres://pgbouncer_stats@pgbouncer:6432/pgbouncer?sslmode=disable
+      - PGPASSFILE=/tmp/pgpass
+    secrets:
+      - pgbouncer_exporter_pgpass
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  redis_exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    environment:
+      - REDIS_ADDR=redis://redis:6379
+      # ACL 使用者 exporter：只能讀狀態資訊，不能讀寫 key
+      - REDIS_USER=exporter
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_exporter_password_map
+    secrets:
+      - redis_exporter_password_map
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  redis_cache_exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    environment:
+      - REDIS_ADDR=redis://redis_cache:6379
+      # ACL 使用者 exporter：只能讀狀態資訊，不能讀寫 key
+      - REDIS_USER=exporter
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_exporter_password_map
+    secrets:
+      - redis_exporter_password_map
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  nginx_exporter:
+    image: nginx/nginx-prometheus-exporter:1.3.0
+    command:
+      - --nginx.scrape-uri=http://nginx:8080/stub_status
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ---- 集中式 log -------------------------------------------------------------------------------
+  loki:
+    image: grafana/loki:3.7.11
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./observability/loki/loki.yml:/etc/loki/loki.yml:ro
+      - ./observability/loki/rules:/etc/loki/rules:ro
+      - loki_data:/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 收集器：讀取各容器的 Docker json-file、解析各服務的 log 格式、送往 Loki（docker/observability/alloy/config.alloy）
+  alloy:
+    image: grafana/alloy:v1.22.1
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+    volumes:
+      - ./observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      # Docker 寫 log 的目錄（唯讀）。直接讀檔比經 Docker API 串流省約 2/3 的 CPU（報告 §7.22）。
+      # 注意：此目錄也有各容器的設定檔（含環境變數）；本專案的機密都走 Docker secrets，環境變數裡只有檔案路徑。
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - alloy_data:/var/lib/alloy/data   # 每個 log 檔讀到哪裡（positions），重啟後從中斷處接著讀
+    ports:
+      - "127.0.0.1:12345:12345"          # Alloy UI：元件狀態與 pipeline 圖
+    depends_on:
+      - loki
+      - docker-socket-proxy
+    networks:
+      - ecommerce_network
+      - docker_api
+    restart: unless-stopped
+    logging: *default-logging
+
+  # Alloy 需要容器清單（container id → compose service）才知道每個 log 檔屬於誰。
+  # Docker socket 等同主機 root 權限，不直接掛給 Alloy：此 proxy 只放行 GET 的容器 / 網路清單，
+  # 拒絕建立、執行（exec）、刪除容器等寫入操作；且只在 internal 網路 docker_api 上，只有 Alloy 連得到。
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:v0.5.0
+    environment:
+      - CONTAINERS=1
+      - EVENTS=0
+      - NETWORKS=1     # discovery.docker 讀取容器所屬網路（只讀）
+      - PING=1
+      - VERSION=1
+      - POST=0
+      - DISABLE_IPV6=1   # 只在 IPv4 的 docker_api 網路上監聽
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker_api
+    restart: unless-stopped
+    logging: *default-logging
+
+networks:
+  docker_api:
+    internal: true   # 不能連外，也不在 ecommerce_network 上
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password
+  redis_exporter_password_map:
+    file: ./secrets/redis_exporter_password_map
+  pgbouncer_exporter_pgpass:
+    file: ./secrets/pgbouncer_exporter_pgpass
+  alertmanager_slack_webhook:
+    file: ./secrets/alertmanager_slack_webhook
+
+volumes:
+  alertmanager_data:
+  loki_data:
+  alloy_data:
+  prometheus_data:
+  grafana_data:

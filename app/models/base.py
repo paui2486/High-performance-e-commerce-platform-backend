@@ -10,6 +10,6 @@ class BaseModel(Base):
     def __tablename__(cls) -> str:
         return cls.__name__.lower()
     
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)  # PK 本身即有 unique index，不另建 ix_*_id
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

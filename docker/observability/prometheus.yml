@@ -1,0 +1,56 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: app
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app1:8000", "app2:8000"]
+
+  - job_name: order_expirer
+    static_configs:
+      - targets: ["order_expirer:9101"]
+
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres_exporter:9187"]
+        labels: {role: primary}
+      - targets: ["postgres_replica_exporter:9187"]
+        labels: {role: replica}
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: pgbouncer
+    static_configs:
+      - targets: ["pgbouncer_exporter:9127"]
+
+  - job_name: redis
+    static_configs:
+      - targets: ["redis_exporter:9121"]
+        labels: {purpose: state}
+      - targets: ["redis_cache_exporter:9121"]
+        labels: {purpose: cache}
+
+  - job_name: nginx
+    static_configs:
+      - targets: ["nginx_exporter:9113"]
+
+  # 集中式 log 管線本身（Loki 的寫入 / 丟棄、Alloy 的讀取 / 送出）
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]

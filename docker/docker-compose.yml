@@ -1,85 +1,317 @@
 
+# 容器 log 輪替：Docker 預設 json-file 不限大小，長期執行會塞滿磁碟。每個容器最多 5 × 10 MB；
+# 完整歷史在 Loki（docker-compose.observability.yml），Alloy 透過 Docker API 讀取，輪替不影響收集。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   nginx:
-    image: nginx:alpine
+    # 固定版本：upstream 的 resolve 參數需要 nginx ≥ 1.27.3
+    image: nginx:1.31-alpine
     ports:
       - "80:80"
     volumes:
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx-ratelimit-exempt.conf:/etc/nginx/ratelimit-exempt.conf:ro
     depends_on:
       - app1
       - app2
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   app1:
     build:
       context: ..
       dockerfile: docker/Dockerfile
     environment:
-      - SECRET_KEY=${SECRET_KEY}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
-      - DATABASE_WRITE_HOST=postgres_master
-      - DATABASE_WRITE_PASSWORD=${POSTGRES_PASSWORD}
-      - DATABASE_READ_HOST=postgres_master
-      - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
+      # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      - DATABASE_WRITE_HOST=pgbouncer
+      - DATABASE_WRITE_PORT=6432
+      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
+      - DATABASE_READ_HOST=pgbouncer
+      - DATABASE_READ_PORT=6432
+      - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
+      # 唯讀副本（經 PgBouncer 的 ecommerce_replica）：只有商品列表 / 搜尋走它，落後或故障時自動改查主庫
+      - DATABASE_REPLICA_HOST=pgbouncer
+      - DATABASE_REPLICA_PORT=6432
+      - DATABASE_REPLICA_NAME=ecommerce_replica
       - REDIS_HOST=redis
+      - REDIS_CACHE_HOST=redis_cache
+      # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
+      - REDIS_USERNAME=app
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
       - DEBUG=false
+      - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
+    secrets:
+      - secret_key
+      - jwt_secret_key
+      - postgres_password
+      - redis_app_password
     depends_on:
-      - postgres_master
+      - pgbouncer
       - redis
+      - redis_cache
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   app2:
     build:
       context: ..
       dockerfile: docker/Dockerfile
     environment:
-      - SECRET_KEY=${SECRET_KEY}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
-      - DATABASE_WRITE_HOST=postgres_master
-      - DATABASE_WRITE_PASSWORD=${POSTGRES_PASSWORD}
-      - DATABASE_READ_HOST=postgres_master
-      - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
+      # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      - DATABASE_WRITE_HOST=pgbouncer
+      - DATABASE_WRITE_PORT=6432
+      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
+      - DATABASE_READ_HOST=pgbouncer
+      - DATABASE_READ_PORT=6432
+      - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
+      # 唯讀副本（經 PgBouncer 的 ecommerce_replica）：只有商品列表 / 搜尋走它，落後或故障時自動改查主庫
+      - DATABASE_REPLICA_HOST=pgbouncer
+      - DATABASE_REPLICA_PORT=6432
+      - DATABASE_REPLICA_NAME=ecommerce_replica
       - REDIS_HOST=redis
+      - REDIS_CACHE_HOST=redis_cache
+      # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
+      - REDIS_USERNAME=app
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
       - DEBUG=false
+      - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
+    secrets:
+      - secret_key
+      - jwt_secret_key
+      - postgres_password
+      - redis_app_password
     depends_on:
-      - postgres_master
+      - pgbouncer
       - redis
+      - redis_cache
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
+
+  # 未付款訂單逾時取消（app/jobs/expire_orders.py）。與 API 同一個 image，獨立程序執行，
+  # 每 ORDER_EXPIRY_INTERVAL_SECONDS 掃描一次；多開也安全（SKIP LOCKED），但一個就夠。
+  # metrics 在 :9101（只在 ecommerce_network 內，由 Prometheus 抓取）。
+  order_expirer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "app.jobs.expire_orders"]
+    environment:
+      # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      - DATABASE_WRITE_HOST=pgbouncer
+      - DATABASE_WRITE_PORT=6432
+      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
+      - DATABASE_READ_HOST=pgbouncer
+      - DATABASE_READ_PORT=6432
+      - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
+      - REDIS_HOST=redis
+      - REDIS_CACHE_HOST=redis_cache
+      # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
+      - REDIS_USERNAME=app
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
+      - DEBUG=false
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
+      - ORDER_EXPIRY_INTERVAL_SECONDS=${ORDER_EXPIRY_INTERVAL_SECONDS:-30}
+      # 單一程序：不用 multiprocess 模式，直接由 prometheus_client 的 http server 提供 metrics
+      - PROMETHEUS_MULTIPROC_DIR=
+    secrets:
+      - secret_key
+      - jwt_secret_key
+      - postgres_password
+      - redis_app_password
+    depends_on:
+      - pgbouncer
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 連線池：app（每個 worker 一個 SQLAlchemy pool）→ PgBouncer → PostgreSQL 固定約 20 條連線（主庫與副本各自一組）。
+  # 擴充 app 容器 / worker 不再受 PostgreSQL max_connections 限制（docker/pgbouncer/pgbouncer.ini）。
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.1-p0
+    entrypoint: ["sh", "/usr/local/bin/start-pgbouncer.sh"]
+    volumes:
+      - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/start-pgbouncer.sh:/usr/local/bin/start-pgbouncer.sh:ro
+    secrets:
+      - postgres_password
+      - pgbouncer_stats_password
+    depends_on:
+      - postgres_master
+      - postgres_replica
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
 
   postgres_master:
     image: postgres:15
+    # pg_stat_statements：彙總每種 SQL 的呼叫次數與耗時，找出最耗資源的查詢
+    # log_min_duration_statement：超過 200 ms 的 SQL 寫進 log
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      - -c
+      - log_min_duration_statement=200
+      - -c
+      - track_io_timing=on
+      # 連線認證改用版本控制中的檔案（含 replicator 的串流複寫規則），見 postgres/pg_hba.conf
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      # 複寫 slot 讓主庫保留副本還沒收到的 WAL；副本長時間停機時最多保留 2 GB，
+      # 超過就放棄該 slot（副本需重建），而不是塞滿主庫的磁碟
+      - -c
+      - max_slot_wal_keep_size=2GB
     environment:
       - POSTGRES_DB=ecommerce
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      # 只在資料目錄第一次初始化時使用；之後改密碼要在 DB 內 ALTER USER，再更新 secrets/postgres_password
+      - POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    # 不發布 port：只有 ecommerce_network 內的服務（app、exporter）連得到。
+    # 本機開發需要直連時疊加 docker-compose.dev.yml（只綁 127.0.0.1）。
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
+  # 串流複寫的唯讀副本（hot standby）。第一次啟動時從主庫 pg_basebackup，之後以實體複寫 slot 持續串流
+  # （postgres/start-replica.sh）。app 只把能容忍落後的讀取（商品列表 / 搜尋）經 PgBouncer 的
+  # ecommerce_replica 送來這裡；副本停機或落後超過 REPLICA_MAX_LAG_SECONDS 時自動改查主庫（app/db_replica.py）。
+  postgres_replica:
+    image: postgres:15
+    entrypoint: ["sh", "/usr/local/bin/start-replica.sh"]
+    # 與主庫相同的 extension 與記錄設定；standby 的 max_connections 等不得小於主庫
+    command:
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      - -c
+      - log_min_duration_statement=200
+      - -c
+      - track_io_timing=on
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - hot_standby=on
+      # 副本把「正在讀的列」回報給主庫，主庫的 VACUUM 不會清掉它們：
+      # 避免副本上的查詢因 recovery 衝突被取消（代價是長查詢會延後主庫清理；列表查詢都是毫秒級）
+      - -c
+      - hot_standby_feedback=on
+    environment:
+      - PRIMARY_HOST=postgres_master
+      - REPLICATION_SLOT=replica1
+    secrets:
+      # postgres_password：啟動時以超級使用者確保主庫上的 replicator 帳號與 slot
+      - postgres_password
+      - replication_password
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./postgres/start-replica.sh:/usr/local/bin/start-replica.sh:ro
+    depends_on:
+      - postgres_master
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 狀態 Redis：token 黑名單、限流計數。noeviction —— 記憶體滿時拒絕寫入（app 回 503 / 限流 fail-open），
+  # 而不是默默淘汰黑名單讓已登出的 token 重新生效。AOF 持久化，重啟後黑名單仍在。
+  #
+  # ACL（docker/redis/start-redis.sh）：app / exporter 各自的密碼與最小權限，default 為管理員（admin 密碼）；
+  # app 不能執行 CONFIG、FLUSHALL、KEYS、DEBUG 等指令，也碰不到自己前綴以外的 key。
+  # start-redis.sh 以 exec 讓 redis-server 成為 PID 1，docker stop 時能收到 SIGTERM 正常寫完 AOF。
+  # 不發布 port（原本 0.0.0.0:6379 對外且無密碼：可清空黑名單、改設定，或以 CONFIG SET dir 寫檔取得執行權限）。
+  # 維運：docker compose exec redis sh -c 'REDISCLI_AUTH="$$(cat /run/secrets/redis_admin_password)" redis-cli'
   redis:
     image: redis:7-alpine
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: ["sh", "/usr/local/bin/start-redis.sh", "state",
+              "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     volumes:
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
       - redis_data:/data
-    ports:
-      - "6379:6379"
+    secrets: &redis_secrets
+      - redis_app_password
+      - redis_exporter_password
+      - redis_admin_password
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
+
+  # 快取 Redis：使用者快取等可重建的資料。allkeys-lru，滿了淘汰最久未用的 key；不持久化。
+  redis_cache:
+    image: redis:7-alpine
+    command: ["sh", "/usr/local/bin/start-redis.sh", "cache",
+              "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
+    secrets: *redis_secrets
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+# Docker secrets：檔案由 docker/generate_secrets.sh 產生（docker/secrets/，已加入 .gitignore）。
+# 容器內掛在 /run/secrets/<名稱>（唯讀），不會出現在 docker inspect 的環境變數中。
+secrets:
+  secret_key:
+    file: ./secrets/secret_key
+  jwt_secret_key:
+    file: ./secrets/jwt_secret_key
+  postgres_password:
+    file: ./secrets/postgres_password
+  redis_app_password:
+    file: ./secrets/redis_app_password
+  redis_exporter_password:
+    file: ./secrets/redis_exporter_password
+  pgbouncer_stats_password:
+    file: ./secrets/pgbouncer_stats_password
+  redis_admin_password:
+    file: ./secrets/redis_admin_password
+  replication_password:
+    file: ./secrets/replication_password
 
 volumes:
   postgres_data:
+  postgres_replica_data:
   redis_data:
 
 networks:

@@ -1,0 +1,122 @@
+// Grafana Alloy：收集本機所有 compose 容器的 stdout / stderr，整理後送到 Loki。
+// app 不需要改任何程式：它照樣把 JSON log 寫到 stdout，由 Docker 寫成 json-file、Alloy 讀檔。
+//
+// Label（建立索引、決定 stream，必須是低基數）：service、container、stream、level（app / PostgreSQL）
+// Structured metadata（不建索引、可直接篩選）：app 的 request_id、user_id、logger、status、route
+// request_id 若當 label，每個請求都會開一條新 stream，Loki 的索引會爆掉。
+//
+// 效能（4 CPU 單機、nginx 每秒約 2,800 行 access log 的實測，docs/performance-report.md §7.22）：
+// - 讀取：直接讀 Docker 的 json-file，不經 Docker API 串流 log（後者多一層 dockerd + proxy，CPU 約 3 倍）
+// - 解析：只解析量少的 app / PostgreSQL log；nginx 的等級由 nginx 自己寫進 log（$log_level），
+//   Loki 自動辨識為 detected_level，Alloy 不逐行處理 nginx log
+
+// ---- 容器探索：經 docker-socket-proxy 讀取容器清單（只讀），用來把 log 檔對應到 compose service ----
+discovery.docker "containers" {
+  host             = "tcp://docker-socket-proxy:2375"
+  refresh_interval = "10s"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  // 只收 docker compose 啟動的容器（有 service label 的）
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex         = ".+"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/?(.*)"
+    target_label  = "container"
+  }
+  // Docker json-file 的位置：/var/lib/docker/containers/<id>/<id>-json.log（唯讀掛載給 Alloy）
+  rule {
+    source_labels = ["__meta_docker_container_id"]
+    target_label  = "__path__"
+    replacement   = "/var/lib/docker/containers/$1/$1-json.log"
+  }
+}
+
+local.file_match "containers" {
+  path_targets = discovery.relabel.containers.output
+}
+
+loki.source.file "containers" {
+  targets    = local.file_match.containers.targets
+  forward_to = [loki.process.pipeline.receiver]
+  // 第一次看到某個檔案時從結尾開始讀（不重送容器過去的 log）；之後依 positions 接續，重啟不重送、不漏送。
+  // log 輪替（max-size）時 Alloy 會跟著換到新檔。
+  tail_from_end = true
+}
+
+loki.process "pipeline" {
+  // json-file 每行是 {"log": "...", "stream": "stdout", "time": "..."}：取出原始內容、stream 與時間
+  stage.docker { }
+
+  // 檔名每個容器不同、重建就換，不需要當 label
+  stage.label_drop {
+    values = ["filename"]
+  }
+
+  // ---- app / order_expirer：app/observability/log.py 輸出的 JSON（平常只有 WARNING 以上，量很少）----
+  stage.match {
+    selector = "{service=~\"app.*|order_expirer\"}"
+
+    stage.json {
+      expressions = {
+        level      = "level",
+        logger     = "logger",
+        request_id = "request_id",
+        user_id    = "user_id",
+        status     = "status",
+        route      = "route",
+      }
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+    stage.structured_metadata {
+      values = { request_id = "", user_id = "", logger = "", status = "", route = "" }
+    }
+  }
+
+  // ---- PostgreSQL：一筆錯誤會跨多行（ERROR / DETAIL / STATEMENT），先合併成一筆 ----
+  stage.match {
+    selector = "{service=\"postgres_master\"}"
+
+    // PostgreSQL 每一行都帶時間前綴（log_line_prefix），因此以「時間 + 主等級」判斷新紀錄的開頭，
+    // DETAIL / HINT / CONTEXT / STATEMENT / QUERY 行併入前一筆，查詢時錯誤與觸發它的 SQL 在同一筆。
+    stage.multiline {
+      firstline     = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+ \\S+ \\[\\d+\\] (?:LOG|ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DEBUG\\d?):"
+      max_wait_time = "3s"
+    }
+    stage.regex {
+      expression = "^\\S+ \\S+ \\S+ \\[\\d+\\] (?P<pg_level>[A-Z]+):"
+    }
+    stage.template {
+      source   = "level"
+      template = "{{ if regexMatch \"^(ERROR|FATAL|PANIC)$\" .pg_level }}ERROR{{ else if eq .pg_level \"WARNING\" }}WARNING{{ else if .pg_level }}INFO{{ end }}"
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  // Loki 暫時無法寫入（重啟、升級）時在記憶體中重試，最長退避 5 分鐘、重試 10 次。
+  // 磁碟 WAL 在 Alloy v1.22 仍屬 experimental，未啟用；Loki 停機超過約 10 分鐘的部分會遺失
+  // （容器的 json-file 仍保有最近 50 MB，可用 docker logs 查）。
+  endpoint {
+    url                 = "http://loki:3100/loki/api/v1/push"
+    max_backoff_period  = "5m"
+    max_backoff_retries = 10
+  }
+}

@@ -1,8 +1,9 @@
-from typing import List, Optional
+from typing import Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_, or_
+from sqlalchemy import Integer, column, select, update, and_, or_, values
 from app.models.product import Product
 from app.repositories.base import BaseRepository
+from app.services.product_cache import mark_products_changed
 
 
 class ProductRepository(BaseRepository[Product]):
@@ -15,9 +16,16 @@ class ProductRepository(BaseRepository[Product]):
         skip: int = 0, 
         limit: int = 100,
         category: Optional[str] = None,
-        search: Optional[str] = None
+        search: Optional[str] = None,
+        after_id: Optional[int] = None,
     ) -> List[Product]:
+        """
+        after_id（keyset pagination）：只取 id > after_id 的商品，沿 PK index 直接定位起點，
+        成本與頁深無關；skip（OFFSET）必須先掃過並丟棄前面所有列，第 9 萬筆要掃 9 萬列。
+        """
         query = select(Product).where(Product.is_active == True)
+        if after_id is not None:
+            query = query.where(Product.id > after_id)
         
         if category:
             query = query.where(Product.category == category)
@@ -30,23 +38,103 @@ class ProductRepository(BaseRepository[Product]):
                 )
             )
         
-        query = query.offset(skip).limit(limit)
+        # 明確排序，否則 PostgreSQL 不保證分頁結果穩定（可能重複或漏資料）
+        if search:
+            # 搜尋時刻意以 `id + 0` 排序，讓 planner 無法選擇「沿 PK 依序掃描再逐列過濾」：
+            # PostgreSQL 對 ILIKE '%kw%' 的命中數估計是抽樣推測，一旦高估就會走 PK 掃描，
+            # 罕見關鍵字可能掃過數萬列（實測 0.5 ms → 55 ms，且隨關鍵字隨機發生）。
+            # 改為一律先用 trigram GIN index 取出命中列再 top-N 排序，成本與命中數成正比、可預期。
+            # 代價：命中整張表的超泛用關鍵字較慢（10 萬筆約 45 ms）→ 長期解法見效能報告 Phase 2（全文檢索 / 搜尋引擎）。
+            query = query.order_by(Product.id + 0)
+        else:
+            query = query.order_by(Product.id)
+        if skip:
+            query = query.offset(skip)
+        query = query.limit(limit)
         result = await db.execute(query)
         return list(result.scalars().all())
     
-    async def update_stock(
-        self, 
-        db: AsyncSession, 
-        product_id: int, 
-        quantity_change: int
-    ) -> Optional[Product]:
-        product = await self.get(db, id=product_id)
-        if product and product.stock_quantity + quantity_change >= 0:
-            product.stock_quantity += quantity_change
-            await db.flush()
-            await db.refresh(product)
-            return product
-        return None
+    async def lock_for_order(self, db: AsyncSession, product_ids: List[int]) -> Dict[int, Product]:
+        """
+        下單用：依 id 順序鎖定商品列並取得最新的價格 / 庫存 / 上架狀態。
+
+        ORDER BY id + FOR UPDATE：PostgreSQL 依排序後的順序逐列上鎖，所有下單交易（以及逾時取消 job）
+        都以相同順序取鎖，多商品訂單之間不會 deadlock。
+        鎖定後讀到的庫存即為權威值：在本交易 commit 前沒有其他交易能修改這些列，
+        後續的檢查不再是「可能過時的 fast-fail」。
+        populate_existing：若 identity map 已有這些商品（例如先前的請求流程載入過），以鎖定後的值覆蓋。
+        """
+        stmt = (
+            select(Product)
+            .where(Product.id.in_(product_ids))
+            .order_by(Product.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        result = await db.execute(stmt)
+        return {p.id: p for p in result.scalars().all()}
+
+    async def decrease_stock_bulk(self, db: AsyncSession, quantities: Dict[int, int]) -> Dict[int, int]:
+        """
+        一條 UPDATE … FROM (VALUES …) 扣減多個商品的庫存，回傳 {product_id: 扣減後庫存}。
+        呼叫前應已以 lock_for_order 依序鎖定這些商品（UPDATE 本身無法保證上鎖順序）。
+
+        WHERE 以 Product.can_fulfill(qty)（可購買且庫存足夠）為條件：即使呼叫端漏了檢查也不會超賣、
+        也不會賣出下架商品；回傳筆數少於商品數代表有商品不可購買或不存在，呼叫端必須 rollback。
+        """
+        v = values(column("id", Integer), column("qty", Integer), name="v").data(
+            sorted(quantities.items())
+        )
+        stmt = (
+            update(Product)
+            .where(Product.id == v.c.id, Product.can_fulfill(v.c.qty))
+            .values(stock_quantity=Product.stock_quantity - v.c.qty)
+            .returning(Product.id, Product.stock_quantity)
+            .execution_options(synchronize_session=False)
+        )
+        result = await db.execute(stmt)
+        remaining = {row[0]: row[1] for row in result.all()}
+        mark_products_changed(db, remaining)
+        return remaining
+
+    async def increase_stock_bulk(self, db: AsyncSession, quantities: Dict[int, int]) -> None:
+        """
+        一次歸還多個商品的庫存（取消訂單）：2 條 SQL。
+        先依 id 排序鎖定商品列，與下單扣庫存（lock_for_order）、逾時取消的上鎖順序一致，
+        避免與同時進行的下單互相 deadlock；再以一條 UPDATE … FROM (VALUES …) 歸還。
+        """
+        if not quantities:
+            return
+        ids = sorted(quantities)
+        await db.execute(
+            select(Product.id).where(Product.id.in_(ids)).order_by(Product.id).with_for_update()
+        )
+        v = values(column("id", Integer), column("qty", Integer), name="v").data(
+            sorted(quantities.items())
+        )
+        await db.execute(
+            update(Product)
+            .where(Product.id == v.c.id)
+            .values(stock_quantity=Product.stock_quantity + v.c.qty)
+            .execution_options(synchronize_session=False)
+        )
+        mark_products_changed(db, ids)
+
+    async def increase_stock(
+        self,
+        db: AsyncSession,
+        product_id: int,
+        quantity: int
+    ) -> None:
+        """原子增加庫存（取消訂單時歸還）。"""
+        stmt = (
+            update(Product)
+            .where(Product.id == product_id)
+            .values(stock_quantity=Product.stock_quantity + quantity)
+            .execution_options(synchronize_session=False)
+        )
+        await db.execute(stmt)
+        mark_products_changed(db, [product_id])
 
 
 product_repo = ProductRepository()
