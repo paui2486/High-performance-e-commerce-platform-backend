@@ -1,6 +1,7 @@
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import HTTPException, status
+from app.models.product import UNAVAILABLE_INACTIVE, UNAVAILABLE_INSUFFICIENT_STOCK
 from app.repositories.cart import cart_repo
 from app.repositories.product import product_repo
 from app.schemas.cart import Cart, CartItem as CartItemSchema
@@ -18,12 +19,7 @@ class CartService:
         # 改為全部列出並標示是否可結帳；total_amount 只計入可結帳的項目。
         for item in cart_items:
             product = item.product
-            if not product.is_active:
-                reason = "inactive"
-            elif product.stock_quantity < item.quantity:
-                reason = "insufficient_stock"
-            else:
-                reason = None
+            reason = product.unavailable_reason(item.quantity)  # 與結帳共用同一個判斷（Product.can_fulfill）
 
             subtotal = product.price * item.quantity
             cart_items_with_subtotal.append(CartItemSchema(
@@ -49,13 +45,13 @@ class CartService:
         quantity: int
     ) -> CartItemSchema:
         product = await product_repo.get(db, id=product_id)
-        if not product or not product.is_active:
+        if not product or not product.is_purchasable:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Product not found or inactive"
             )
         
-        if product.stock_quantity < quantity:
+        if not product.can_fulfill(quantity):  # 這次加入的數量就已超過庫存：不必執行 upsert
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Insufficient stock"
@@ -66,7 +62,7 @@ class CartService:
 
         # 以累加後的「購物車總數量」檢查庫存（原本只檢查這次加入的數量，可以分多次加超過庫存）。
         # 拋出 4xx 時 CommitBeforeResponseRoute 不會 commit，get_db 會 rollback 這次 upsert。
-        if item.quantity > product.stock_quantity:
+        if not product.can_fulfill(item.quantity):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Insufficient stock"
@@ -104,12 +100,13 @@ class CartService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Cart item not found"
             )
-        if not product.is_active:
+        reason = product.unavailable_reason(quantity)
+        if reason == UNAVAILABLE_INACTIVE:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Product is no longer available"
             )
-        if quantity > product.stock_quantity:
+        if reason == UNAVAILABLE_INSUFFICIENT_STOCK:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Insufficient stock"

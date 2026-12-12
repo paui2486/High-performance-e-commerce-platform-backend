@@ -236,7 +236,11 @@
       "price": 950.00
     }
     ```
+*   **只送要修改的欄位**：`name`、`price`、`stock_quantity`、`is_active` 不可為 `null`（不修改請省略），送 `null` 回 `422`。
+    `description`、`category`、`image_url` 可以送 `null` 清空。
 *   **成功回應 (Success Response):** `200 OK` (回傳更新後的商品物件)
+*   **錯誤回應:**
+    *   `422 Unprocessable Entity`：價格 ≤ 0、庫存 < 0，或上述欄位送了 `null`
 *   **範例 cURL:**
     ```bash
     curl -X PUT "http://your-domain.com/products/1" \

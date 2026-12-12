@@ -52,6 +52,15 @@ class ProductUpdate(BaseModel):
     image_url: Optional[str] = None
     is_active: Optional[bool] = None
 
+    # 只送要改的欄位；這些欄位在 DB 是 NOT NULL，明確送 null 回 422。
+    # 原本會先寫入 NULL 再在回應驗證時 500（碰巧 rollback），價格 / 名稱則是 DB 拒絕後 500
+    @field_validator('name', 'price', 'stock_quantity', 'is_active')
+    @classmethod
+    def reject_null(cls, v):
+        if v is None:
+            raise ValueError('不可為 null；不修改請省略此欄位')
+        return v
+
     # 原本更新時完全不檢查，可把價格改為 0 或負數
     @field_validator('price')
     @classmethod

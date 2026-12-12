@@ -37,7 +37,7 @@ class CartRepository(BaseRepository[CartItem]):
             .where(
                 CartItem.user_id == user_id,
                 Product.id == CartItem.product_id,   # 多表條件 → PostgreSQL DELETE … USING products
-                Product.is_active.is_(True),
+                Product.is_purchasable,              # 與購物車顯示、結帳檢查共用同一個判斷
             )
             .returning(CartItem.product_id, CartItem.quantity)
         )

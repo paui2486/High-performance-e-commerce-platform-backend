@@ -844,6 +844,80 @@ COMMIT;
 - 先執行 `alembic upgrade head`，再更新 app。舊版 app 不讀寫新欄位，可以和新 schema 並存。
 - key 永久保留在訂單上，不會過期；client 每次結帳都應產生新的 key。
 
+### 7.17 購物車與結帳共用「可購買」判斷
+
+**問題**：「這個商品能不能買」寫了 10 份，分散在 4 個檔案、兩種語言：
+
+| 位置 | 寫法 |
+|---|---|
+| `GET /cart/` 標示 | Python：`not product.is_active`、`stock_quantity < quantity` |
+| 加入購物車（3 處） | Python |
+| 改數量（2 處） | Python |
+| 結帳取出購物車 | SQL：`products.is_active IS true` |
+| 結帳鎖定後檢查（2 處） | Python |
+| 扣庫存 | SQL：`stock_quantity >= qty`（沒有檢查上架） |
+
+7.14 的「購物車隱藏下架商品、結帳卻因它失敗」就是其中兩份不一致造成的。之後只要再加一個條件（例如賣家停權、限時販售），任何一處漏改，就會再出現一次。
+
+**實測的不一致：NULL**（`products.stock_quantity`、`is_active` 原本 nullable）
+
+| 商品狀態 | GET /cart/ | 加入 | 改數量 | 結帳 |
+|---|---|---|---|---|
+| `is_active = NULL` | **500** | 404 | 400 | 400 |
+| `stock_quantity = NULL` | **500** | **500** | **500** | **500** |
+
+- 同一個 NULL：Python 端 `None < 1` 拋 TypeError，SQL 端 `NULL >= 1` 則靜默為 false。
+- 賣家以 `PUT /products/{id}` 送 `{"stock_quantity": null}` 時，NULL 會先寫入，回應驗證失敗後回 500。整筆剛好 rollback，所以沒有真的寫進去，但只是碰巧。
+- 經由 SQL 或批次匯入寫入 NULL 時，所有把該商品放進購物車的買家都會卡住。
+
+**修正**
+1. **唯一定義**：`Product` 上的 SQLAlchemy hybrid，同一個函式本體在 Python 物件上回傳 bool，在類別上回傳 SQL 條件：
+   ```python
+   @hybrid_property
+   def is_purchasable(self):            # 商品層級：結帳時略過、留在購物車
+       return self.is_active == True    # SQL: products.is_active = true
+
+   @hybrid_method
+   def can_fulfill(self, quantity):     # 數量層級：結帳失敗，需調整數量
+       return self.is_purchasable & (self.stock_quantity >= quantity)
+
+   def unavailable_reason(self, quantity): ...   # "inactive" / "insufficient_stock" / None
+   ```
+2. **10 處全部改用它**，包含 SQL 的兩處：
+   - 結帳取出購物車：`WHERE Product.is_purchasable`
+   - 扣庫存：`WHERE Product.can_fulfill(v.qty)`。順帶補上「下架商品不可被扣庫存」這道防線。
+3. **守門測試**：掃描 `app/services/*.py` 和 `app/repositories/cart.py`，直接讀 `is_active` 或比較 `stock_quantity` 就失敗。拿修正前的程式碼驗證，10 處全部被抓出。
+4. **一致性測試**：同一個 hybrid 對「上架 × 庫存 × 數量」的所有組合，在 Python 與 SQL（SQLite）兩邊的結果必須完全相同。
+5. **migration 0005**：`stock_quantity` 和 `is_active` 改為 NOT NULL，並加上 server default。
+   - 回填：NULL 庫存 → 0；NULL 上架狀態 → false（原本兩邊都視為下架）。
+   - 以 `CHECK … NOT VALID` → `VALIDATE` → `SET NOT NULL` 的方式執行，每步各自 commit，避免長時間鎖表。
+6. **`ProductUpdate`**：`name`、`price`、`stock_quantity`、`is_active` 明確送 `null` 時回 422（原本 500）。
+
+**之後要加可購買條件時**：只改 `Product.is_purchasable` 或 `can_fulfill`。條件需要 join 其他表（例如賣家停權）時，另寫 `.expression`（相關子查詢），並在一致性測試補上組合。
+
+**驗證**
+
+| 項目 | 結果 |
+|---|---|
+| 隨機一致性（200 輪：1–5 個商品，加入後隨機下架或調降庫存，比對 `GET /cart/` 推導的結果與實際結帳） | 0 輪不一致：可下單 108 輪的訂單內容與金額 = 畫面上可結帳的項目與總額，下架商品留在購物車；含庫存不足 74 輪全部 400 且購物車不變；只剩下架 18 輪全部 400 `No available items in cart` |
+| migration 0005（事先放入 NULL 庫存與 NULL 上架狀態各一筆） | 回填為 0 / false；NOT NULL 與 default 生效；之後再寫 NULL 被 DB 拒絕；downgrade → upgrade 往返正常；約 10 萬筆商品共 1.4 秒 |
+| 賣家送 null（4 個欄位） | 422（原本 500） |
+| 回歸：下架商品 A/B/C 情境、PUT 數量、下單 × 並發加入 30/30、Idempotency / 取消全部項目、搶購 500 件 | 全部與修正前相同，0 超賣 |
+| 單元測試 | 177 passed（新增 30 項） |
+
+**效能**（新舊版交錯）
+
+| 測試 | 舊版 | 新版 |
+|---|---|---|
+| `GET /cart/`（5 輪） | 1,224 / 1,216 / 1,127 / 1,143 / 1,176 | 1,157 / 1,184 / 1,126 / 1,132 / 1,085 |
+| 加入購物車 | 662 / 635 | 650 / 659 |
+| 混合 800 users | 790 / 789 | 791 / 790 |
+| 下單（每單 5.00 條 SQL） | 133 / 135 | 126 / 134 |
+
+- `GET /cart/` 的差異方向不固定（0%–8%），因此用 microbenchmark 直接量判斷本身的成本：hybrid 每個項目 0.96 µs，原本 inline 寫法 0.30 µs。
+- 購物車平均 2 項，每個請求約多 1.3 µs，不到請求 CPU 時間的 0.5%，所以上表的差距屬於雜訊。
+- 扣庫存的 WHERE 多了 `is_active = true`，仍是 PK 查詢，SQL 數不變。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：

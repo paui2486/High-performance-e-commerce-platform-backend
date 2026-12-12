@@ -10,6 +10,7 @@ from app.repositories.order import order_repo
 from app.repositories.cart import cart_repo
 from app.repositories.product import product_repo
 from app.models.order import OrderStatus, PaymentStatus
+from app.models.product import UNAVAILABLE_INACTIVE, UNAVAILABLE_INSUFFICIENT_STOCK
 from app.models.user import UserRole
 from app.config import get_settings
 from app.observability.metrics import IDEMPOTENT_REPLAYS, ORDER_TRANSITIONS
@@ -137,15 +138,17 @@ class OrderService:
         order_items_data = []
         for product_id, quantity in sorted(quantities.items()):
             product = products.get(product_id)
-            # 步驟 1 只取出上架商品；這裡仍不可用代表兩步之間剛好被下架（或刪除），rollback 後購物車會標示它
-            if product is None or not product.is_active:
+            # 與購物車顯示共用同一個判斷（Product.unavailable_reason）。
+            # 商品列已鎖定：讀到的狀態與庫存在 commit 前不會被其他交易改變，檢查結果即為最終結果。
+            reason = UNAVAILABLE_INACTIVE if product is None else product.unavailable_reason(quantity)
+            # 步驟 1 只取出可購買的商品；這裡仍不可購買代表兩步之間剛好被下架（或刪除），rollback 後購物車會標示它
+            if reason == UNAVAILABLE_INACTIVE:
                 name = product.name if product else f"#{product_id}"
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Product '{name}' is no longer available"
                 )
-            # 商品列已鎖定：這裡讀到的庫存在 commit 前不會被其他交易改變，檢查結果即為最終結果
-            if product.stock_quantity < quantity:
+            if reason == UNAVAILABLE_INSUFFICIENT_STOCK:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Insufficient stock for product '{product.name}'"

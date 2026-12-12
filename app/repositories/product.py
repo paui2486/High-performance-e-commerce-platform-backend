@@ -69,15 +69,15 @@ class ProductRepository(BaseRepository[Product]):
         一條 UPDATE … FROM (VALUES …) 扣減多個商品的庫存，回傳 {product_id: 扣減後庫存}。
         呼叫前應已以 lock_for_order 依序鎖定這些商品（UPDATE 本身無法保證上鎖順序）。
 
-        WHERE 仍保留 stock_quantity >= qty：即使呼叫端漏了檢查也不會超賣；
-        回傳筆數少於商品數代表有商品庫存不足或不存在，呼叫端必須 rollback。
+        WHERE 以 Product.can_fulfill(qty)（可購買且庫存足夠）為條件：即使呼叫端漏了檢查也不會超賣、
+        也不會賣出下架商品；回傳筆數少於商品數代表有商品不可購買或不存在，呼叫端必須 rollback。
         """
         v = values(column("id", Integer), column("qty", Integer), name="v").data(
             sorted(quantities.items())
         )
         stmt = (
             update(Product)
-            .where(Product.id == v.c.id, Product.stock_quantity >= v.c.qty)
+            .where(Product.id == v.c.id, Product.can_fulfill(v.c.qty))
             .values(stock_quantity=Product.stock_quantity - v.c.qty)
             .returning(Product.id, Product.stock_quantity)
             .execution_options(synchronize_session=False)

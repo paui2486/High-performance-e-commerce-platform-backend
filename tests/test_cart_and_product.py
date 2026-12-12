@@ -17,7 +17,8 @@ def product(**kw):
     data = dict(id=5, name="p", description=None, price=Decimal("10.00"), stock_quantity=10,
                 category=None, image_url=None, is_active=True, seller_id=1)
     data.update(kw)
-    return SimpleNamespace(**data)
+    # 真正的 ORM 物件（transient）：service 透過 Product 上的可購買判斷（hybrid）檢查
+    return ProductModel(**data)
 
 
 # ---- 購物車：原子 upsert ----------------------------------------------------
@@ -56,13 +57,13 @@ async def test_take_cart_items_is_single_delete_returning():
     sql = compiled(db.execute.call_args.args[0])
     assert sql.startswith("DELETE FROM cart_items USING products WHERE cart_items.user_id")
     # 只取出上架中的商品，下架商品留在購物車
-    assert "products.id = cart_items.product_id AND products.is_active IS true" in sql
+    assert "products.id = cart_items.product_id AND products.is_active = true" in sql
     assert sql.endswith("RETURNING cart_items.product_id, cart_items.quantity")
 
 
 def _cart_row(id, product_id, quantity, **product_kw):
     return SimpleNamespace(id=id, user_id=1, product_id=product_id, quantity=quantity,
-                           product=Product.model_validate(product(id=product_id, **product_kw), from_attributes=True))
+                           product=product(id=product_id, **product_kw))
 
 
 @pytest.mark.asyncio
@@ -103,7 +104,8 @@ async def test_decrease_stock_bulk_is_single_guarded_update():
     assert db.execute.await_count == 1
     sql = compiled(db.execute.call_args.args[0])
     assert "FROM (VALUES" in sql
-    assert "products.stock_quantity >= v.qty" in sql
+    # 以 Product.can_fulfill(v.qty) 為條件：可購買（上架）且庫存足夠
+    assert "products.is_active = true AND products.stock_quantity >= v.qty" in sql
     assert "stock_quantity=(products.stock_quantity - v.qty)" in sql
     assert "RETURNING products.id, products.stock_quantity" in sql
 
