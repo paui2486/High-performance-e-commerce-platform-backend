@@ -2,7 +2,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings
-from pydantic import PostgresDsn, field_validator, model_validator
+from pydantic import Field, PostgresDsn, field_validator, model_validator
 from typing import Any, Dict, Optional
 
 # 可以改由檔案提供的機密設定：設定 <名稱>_FILE=/run/secrets/... 時，從檔案讀取。
@@ -80,6 +80,13 @@ class Settings(BaseSettings):
     REDIS_BREAKER_FAILURE_THRESHOLD: int = 5
     REDIS_BREAKER_RESET_SECONDS: float = 5.0
     
+    # 密碼雜湊（app/utils/security.py）。bcrypt cost 每 +1 運算時間加倍：10 ≈ 58 ms、11 ≈ 113 ms、12 ≈ 229 ms（單核實測）。
+    # 改變後，既有帳號在下次登入成功時自動以新的 cost 重新雜湊。OWASP 建議 bcrypt cost 至少 10。
+    BCRYPT_ROUNDS: int = Field(default=12, ge=10, le=15)
+    PASSWORD_HASH_THREADS: int = Field(default=2, ge=1)        # 每個 worker 同時進行的 bcrypt 數
+    PASSWORD_HASH_QUEUE_TIMEOUT: float = 2.0                   # 等待名額超過此秒數回 503
+    PASSWORD_HASH_NICE: int = Field(default=5, ge=0, le=19)    # bcrypt 執行緒的 nice：越大越讓 CPU 給其他 API（見效能報告 7.21）
+
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 30

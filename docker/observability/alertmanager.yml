@@ -1,0 +1,46 @@
+# Alertmanager：接收 Prometheus 的告警（docker/observability/alerts.yml），分組、抑制、去重後送到 Slack。
+#
+# 通知管道：Slack incoming webhook，URL 放在 Docker secret docker/secrets/alertmanager_slack_webhook。
+# 該檔為空時 start-alertmanager.sh 會拿掉下方 BEGIN slack ~ END slack 區塊：告警仍會進 Alertmanager
+# （http://localhost:9093 可查看、靜音），只是不送出通知。
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: oncall
+  # 同一條規則、同一嚴重度的告警合併成一則通知（例如兩台 app 同時異常只發一則）
+  group_by: [alertname, severity]
+  group_wait: 30s        # 第一次觸發後等 30 秒，把同時發生的告警收進同一則通知
+  group_interval: 5m     # 同一組有新告警加入時，最快 5 分鐘再通知一次
+  repeat_interval: 4h    # 持續未解決的告警每 4 小時提醒一次
+  routes:
+    - matchers: ['severity="critical"']
+      receiver: oncall
+      group_wait: 10s
+      repeat_interval: 1h
+
+# 抑制：根因告警觸發時，不再送出它必然引起的下游告警，避免一次事故收到一串通知
+inhibit_rules:
+  # Redis 斷路器開啟時，各元件的 Redis 錯誤計數必然增加
+  - source_matchers: ['alertname="RedisCircuitOpen"']
+    target_matchers: ['alertname="RedisErrors"']
+  # PgBouncer 掛掉時，所有 DB 存取都會失敗或變慢
+  - source_matchers: ['alertname="PgBouncerDown"']
+    target_matchers: ['alertname=~"DbPoolTimeouts|DbPoolNearlyExhausted|High5xxRate|HighLatencyP95|PgBouncerClientsWaiting"']
+  # 某台 app 抓不到 metrics 時，它的延遲 / 錯誤告警沒有意義
+  - source_matchers: ['alertname="AppInstanceDown"']
+    target_matchers: ['alertname=~"DbPoolNearlyExhausted|DbPoolTimeouts"']
+    equal: [instance]
+
+receivers:
+  - name: oncall
+    # BEGIN slack
+    slack_configs:
+      - api_url_file: /run/secrets/alertmanager_slack_webhook
+        send_resolved: true
+        title: '[{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}（{{ .CommonLabels.severity }}）'
+        text: >-
+          {{ range .Alerts }}{{ if eq .Status "firing" }}🔥{{ else }}✅{{ end }} {{ .Annotations.summary }}
+          {{ range .Labels.SortedPairs }}{{ if and (ne .Name "alertname") (ne .Name "severity") }}`{{ .Name }}={{ .Value }}` {{ end }}{{ end }}
+          {{ end }}
+    # END slack

@@ -40,6 +40,7 @@ docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXT
 - Grafana: http://localhost:3000（admin / `docker/secrets/grafana_admin_password`），內建「E-commerce Backend Overview」dashboard
   （密碼只在 Grafana 第一次初始化時套用；既有部署改密碼：`docker-compose exec grafana grafana cli admin reset-admin-password "$(cat secrets/grafana_admin_password)"`）
 - Prometheus: http://localhost:9090（告警規則：`docker/observability/alerts.yml`）
+- Alertmanager: http://localhost:9093（通知、靜音；設定見下方「告警通知」）
 - 只綁定 127.0.0.1；app 的 `/metrics` 不經 nginx 對外
 
 ### 限流與 log 設定
@@ -124,6 +125,35 @@ Redis「卡住」（不回應而不是拒絕連線）時，每條指令都要等
 
 指標：`redis_circuit_state{redis}`（0 關、1 半開、2 開）、`redis_circuit_opened_total`、`redis_circuit_rejected_total`；告警 `RedisCircuitOpen`。
 breaker 開啟期間，各元件「Redis 不可用」的 warning 不再每個請求輸出一筆，只記錄 breaker 的開啟與恢復。
+
+### 告警通知（Alertmanager）
+
+Prometheus 觸發的告警交給 Alertmanager（`docker/observability/alertmanager.yml`）處理：
+- **分組**：同一條規則、同一嚴重度合併成一則通知。
+- **節奏**：critical 等 10 秒、每小時提醒；warning 等 30 秒、每 4 小時提醒。解除時也會通知。
+- **抑制**：根因觸發時不送下游告警，例如 `RedisCircuitOpen` 時不送 `RedisErrors`，`PgBouncerDown` 時不送 DB 連線池 / 5xx / 延遲告警。
+
+啟用 Slack 通知：
+```bash
+cd docker
+printf '%s' 'https://hooks.slack.com/services/XXX/YYY/ZZZ' > secrets/alertmanager_slack_webhook   # 檔案權限維持 0444
+docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d --force-recreate alertmanager
+```
+- 檔案是空的（`generate_secrets.sh` 預設）時不送通知，告警仍可在 http://localhost:9093 查看與靜音，log 會提示。
+- 維修時先靜音，避免吵醒值班：`docker-compose exec alertmanager amtool silence add alertname=PgBouncerDown --duration=1h --comment=維修 --alertmanager.url=http://localhost:9093`
+- 告警管線本身也有監控：`AlertmanagerDown`、`AlertmanagerNotificationsFailing`（webhook 失效）。這兩條可能送不出去，需要從 Prometheus 的 Alerts 頁面確認。
+
+### 登入（bcrypt）
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `BCRYPT_ROUNDS` | `12` | bcrypt cost（10–15）。每 +1 運算時間加倍：10 ≈ 58 ms、11 ≈ 113 ms、12 ≈ 229 ms。調整後，既有帳號在下次登入成功時自動以新 cost 重新雜湊 |
+| `PASSWORD_HASH_THREADS` | `2` | 每個 worker 同時進行的 bcrypt 數 |
+| `PASSWORD_HASH_QUEUE_TIMEOUT` | `2.0` | 等待 bcrypt 名額超過此秒數回 `503` + `Retry-After`（告警 `LoginHashingSaturated`） |
+| `PASSWORD_HASH_NICE` | `5` | bcrypt 執行緒的 nice。CPU 有空時登入吞吐不變；CPU 吃緊時讓給其他 API。越大其他 API 越快、登入越慢 |
+
+- 帳號不存在時也會做一次同成本的 bcrypt，回應時間與「密碼錯誤」相同，無法用回應時間探測帳號是否存在。
+- 需要更高的登入吞吐：`BCRYPT_ROUNDS=10` 實測 16 → 61 login/s，代價是外洩的雜湊被離線破解的成本降為 1/4（OWASP 建議下限為 10）。詳見效能報告 7.21。
 
 ### Redis 帳號（ACL）
 

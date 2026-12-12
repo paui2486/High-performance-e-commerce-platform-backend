@@ -20,10 +20,16 @@ from app.routing import CommitBeforeResponseRoute
 from app.schemas.user import UserCreate, User, Token
 from app.utils.security import (
     verify_password_async,
+    verify_dummy_password_async,
     get_password_hash_async,
+    needs_rehash,
     create_access_token, 
     create_refresh_token,
 )
+from sqlalchemy import update
+from app.database import SessionLocal
+from app.models.user import User as UserModel
+from app.observability.metrics import PASSWORD_REHASHED
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +79,21 @@ async def register(
     return user
 
 
+async def _rehash_password(user_id: int, password: str) -> None:
+    """
+    BCRYPT_ROUNDS 調整後，登入成功時以新的 cost 重新雜湊（只有這時拿得到明文密碼）。
+    失敗只記錄：舊雜湊仍然有效，下次登入再試，不影響這次登入。
+    """
+    try:
+        new_hash = await get_password_hash_async(password)
+        async with SessionLocal() as db:
+            await db.execute(update(UserModel).where(UserModel.id == user_id).values(hashed_password=new_hash))
+            await db.commit()
+        PASSWORD_REHASHED.inc()
+    except Exception:
+        logger.warning("Password rehash failed; keeping the old hash", exc_info=True)
+
+
 @router.post("/login", response_model=Token, dependencies=[ratelimit.limit_per_ip(ratelimit.LOGIN_PER_IP)])
 async def login(
     username: str = Form(...),
@@ -91,6 +112,9 @@ async def login(
         user = await user_repo.get_by_username(db, username=username)
         
         if not user:
+            await db.rollback()
+            # 與「密碼錯誤」花一樣的時間，避免以回應時間探測帳號是否存在
+            await verify_dummy_password_async(password)
             await ratelimit.record_login_failure(username)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -122,6 +146,9 @@ async def login(
             )
         
         await ratelimit.clear_login_failures(username)
+
+        if needs_rehash(hashed_password):
+            await _rehash_password(user_id, password)
 
         # 生成 tokens
         access_token = create_access_token(subject=user_id)

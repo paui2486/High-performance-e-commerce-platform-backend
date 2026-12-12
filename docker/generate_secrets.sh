@@ -81,6 +81,19 @@ else
     echo "  保留   redis_exporter_password_map（已存在）"
 fi
 
+# Alertmanager 的 Slack incoming webhook（外部提供，無法自動產生）。不存在時建立空檔：
+# 空檔 = 不送通知（告警仍可在 Alertmanager 查看）。填入 URL 後重啟 alertmanager 即啟用。
+slack="$DIR/alertmanager_slack_webhook"
+if [ ! -e "$slack" ]; then
+    ( umask 077 && : > "$slack" )
+    chmod 444 "$slack"
+    echo "  建立   alertmanager_slack_webhook（空白：填入 Slack webhook URL 才會送出通知）"
+elif [ -s "$slack" ]; then
+    echo "  保留   alertmanager_slack_webhook（已設定）"
+else
+    echo "  保留   alertmanager_slack_webhook（空白：不送出通知）"
+fi
+
 if [ -f "$ENV_FILE" ] && grep -qE '^(POSTGRES_PASSWORD|SECRET_KEY|JWT_SECRET_KEY|REDIS_PASSWORD|GRAFANA_ADMIN_PASSWORD)=' "$ENV_FILE"; then
     echo
     echo "⚠️  .env 仍有機密設定，請刪除這些行（compose 已改由 docker/secrets/ 提供）："

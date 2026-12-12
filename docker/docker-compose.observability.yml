@@ -17,6 +17,23 @@ services:
       - ecommerce_network
     restart: unless-stopped
 
+  # 告警通知：Prometheus 觸發的告警交給 Alertmanager 分組、抑制、去重後送到 Slack（docker/observability/alertmanager.yml）
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    entrypoint: ["sh", "/etc/alertmanager/start-alertmanager.sh"]
+    command: ["--web.external-url=http://localhost:9093"]
+    volumes:
+      - ./observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./observability/start-alertmanager.sh:/etc/alertmanager/start-alertmanager.sh:ro
+      - alertmanager_data:/alertmanager   # 靜音設定與通知紀錄，重啟後不會重複通知
+    secrets:
+      - alertmanager_slack_webhook
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+
   grafana:
     image: grafana/grafana:11.2.0
     environment:
@@ -107,7 +124,10 @@ secrets:
     file: ./secrets/redis_exporter_password_map
   pgbouncer_exporter_pgpass:
     file: ./secrets/pgbouncer_exporter_pgpass
+  alertmanager_slack_webhook:
+    file: ./secrets/alertmanager_slack_webhook
 
 volumes:
+  alertmanager_data:
   prometheus_data:
   grafana_data:

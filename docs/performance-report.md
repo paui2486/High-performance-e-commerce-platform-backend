@@ -1159,6 +1159,90 @@ COMMIT;
 - PgBouncer 是單一 process 的單點：掛掉時所有 DB 存取失敗（`PgBouncerDown` 告警）。正式環境可跑兩個實例，或改用 `so_reuseport` 多 process。
 - PostgreSQL 的 `pg_stat_activity` / log 看到的 client 位址都是 PgBouncer，要追查來源請用 `application_name`。
 
+### 7.21 登入 bcrypt 吞吐、Alertmanager
+
+#### 登入（bcrypt）
+
+**問題**
+1. **吞吐上限**：bcrypt cost 12 每次約 229 ms 純 CPU（單核實測），4 顆 CPU 理論上限約 17 login/s，實測 16.1 login/s（20 users，p50 1.2 s）。
+2. **登入尖峰拖垮整站**：bcrypt 原本丟進 FastAPI 預設 threadpool（每個 worker 40 條執行緒）。40 個 client 連續登入時，數十個 bcrypt 同時搶 CPU，同時段的**商品詳情從約 1,700–1,900 RPS 掉到 177 RPS、p50 180 ms**，登入本身 p50 也拉長到 2.9 s。B1 修正只把 bcrypt 移出 event loop，沒有限制它能吃多少 CPU。
+3. **帳號探測**：帳號不存在時直接回 401、不做 bcrypt，比密碼錯誤快一個 bcrypt 的時間。量回應時間就能判斷帳號是否存在。
+
+**做法**（`app/utils/security.py`、`app/routers/auth.py`）
+- **專用、低優先權的執行緒池**：
+  - Linux 的 nice 是 per-thread。執行緒初始化時把 nice 設為 `PASSWORD_HASH_NICE`（預設 5），不需要特權。
+  - CPU 有空時 bcrypt 照樣吃滿，純登入吞吐不變；API 請求需要 CPU 時，排程器優先給 nice 0 的 event loop。
+- **名額與卸載**：
+  - 每個 worker 同時最多 `PASSWORD_HASH_THREADS`（2）個 bcrypt。
+  - 等待名額超過 `PASSWORD_HASH_QUEUE_TIMEOUT`（2 s）回 `503` + `Retry-After`，不讓登入在 app 內無限排隊（client 逾時重送只會讓佇列更長）。
+  - 名額在例外時也會釋放（有測試）。
+- **cost 可調、自動遷移**：
+  - `BCRYPT_ROUNDS`（10–15，預設維持 12）。
+  - 登入成功時若雜湊的 cost 與設定不同，以新 cost 重新雜湊並寫回；失敗只記錄，不影響登入。
+  - 實測改成 10 後，200 個壓測帳號登入一輪就全部從 `$2b$12$` 變成 `$2b$10$`，改回 12 再登入一輪又全部變回。
+- **帳號不存在也做一次 bcrypt**：對每個 process 產生一次的 dummy hash 做驗證。實測帳號不存在 232 ms、密碼錯誤 241 ms。
+- 雜湊格式錯誤的舊資料視為驗證失敗，不再 500；移除原本的 `print()`。
+- **指標**：`password_hash_duration_seconds`、`password_hash_queue_wait_seconds`、`password_hash_rejected_total`、`password_rehashed_total`；告警 `LoginHashingSaturated`。
+
+**實測**（壓測設定、30 秒；Login 類別為 0 等待時間的連續登入，屬於極端情境）
+
+| 場景 | 修改前 | nice 0（只限名額） | **nice 5（預設）** | nice 10 |
+|---|---|---|---|---|
+| 純登入 20 users | 16.1 login/s、p50 1.2 s | — | 16.6 login/s、p50 1.1 s | 16.3 login/s |
+| 登入 40 + 商品詳情 40：詳情 | **177 RPS、p50 180 ms** | 724 RPS、p50 39 ms | **978–1,172 RPS、p50 25–29 ms** | 1,260 RPS、p50 20 ms |
+| 同上：成功登入 | 12.9 /s（全部成功，p50 2.9 s、p99 4.6 s） | 8.3 /s（其餘 503） | 5.2–5.7 /s（其餘 503） | 3.5 /s |
+| 登入期間 `/health` | — | — | 4,233 RPS、p99 16 ms | — |
+
+- 修改前，登入尖峰時登入「全部成功但很慢」，其他 API 一起崩。修改後其他 API 維持正常速度的 60%+，登入在名額內正常完成，超出的快速回 503 請 client 稍後重試。
+- `PASSWORD_HASH_NICE` 是「登入 vs 其他 API」的取捨旋鈕，數字越大越偏向其他 API。預設 5 取中間值。
+- 0 等待時間、40 個並發登入相當於每秒數十次的持續登入。真實尖峰中 nginx 與 app 的 per-IP 登入限流會先擋掉大部分（7.7）。
+
+**提高登入吞吐唯一有效的手段是 cost 或 CPU**（bcrypt 本身就是設計成慢）：
+
+| `BCRYPT_ROUNDS` | 單次驗證 | 純登入 20 users | 混合（登入 + 詳情） |
+|---|---|---|---|
+| 12（預設） | 229 ms | 16.6 login/s、p50 1.1 s | 成功登入 5.2–5.7 /s、詳情 978–1,172 RPS |
+| 10 | 58 ms | **61.1 login/s、p50 320 ms** | 成功登入 21 /s、詳情 925 RPS |
+
+- 改成 10 的代價：資料庫外洩時，離線破解每個密碼的成本降為 1/4。OWASP 建議 bcrypt cost 下限為 10。
+- 預設維持 12，要不要調整交由安全政策決定；只要改環境變數，既有帳號會在登入時逐步遷移。另一個選項是水平擴充 app 容器（bcrypt 吞吐與 CPU 數成正比）。
+
+#### Alertmanager
+
+**問題**：22 條告警規則只會出現在 Prometheus 的 Alerts 頁面，沒有任何人會收到通知。
+
+**做法**（`docker/observability/alertmanager.yml`、`start-alertmanager.sh`）
+- 新增 `alertmanager` 服務（`prom/alertmanager:v0.28.1`，只綁 127.0.0.1:9093）。Prometheus 透過 `alerting` 設定把告警送過去，並抓取它的 metrics。
+- **分組**：`group_by: [alertname, severity]`，兩台 app 同時異常只發一則。critical 等 10 秒、每小時提醒；warning 等 30 秒、每 4 小時提醒；`send_resolved` 開啟。
+- **抑制**：
+  - `RedisCircuitOpen` → `RedisErrors`
+  - `PgBouncerDown` → DB 連線池 / 5xx / 延遲 / PgBouncer 排隊告警
+  - `AppInstanceDown` → 同一台的 DB 連線池告警
+- **Slack webhook 放在 Docker secret**（`api_url_file`），不寫進設定檔。
+  - `generate_secrets.sh` 預設建立空檔，這時啟動腳本會拿掉 Slack 區塊：告警仍會進 Alertmanager，可查看、靜音，只是不送出，log 會提示。
+  - 啟動前以 `amtool check-config` 驗證設定，錯誤時容器起不來，不會帶著壞設定默默運作。
+- **監控告警管線本身**：`AlertmanagerDown`、`AlertmanagerNotificationsFailing`。
+
+**端對端驗證**：以模擬的 Slack webhook 接收端（區網內的 HTTP server）實際接收通知。過程中暫停狀態 Redis 60 秒、持續送 1,000 個已登入請求。
+
+| 時間 | 事件 |
+|---|---|
+| 11:14:09 | 暫停 Redis |
+| 11:14:49 | 收到 `[FIRING:1] RedisCircuitOpen（critical）`，內容含 summary 與 `redis=state` |
+| 同時 | `RedisErrors`（token_blacklist）在 Prometheus 為 firing；Alertmanager 中為 **suppressed**（被 `RedisCircuitOpen` 抑制），沒有送出 |
+| 11:15:09 | 恢復 Redis |
+| 11:19:49 | 收到 `[FIRING:1] High5xxRate（critical）`：事故期間 1,000 個請求回 503，5 分鐘比例超過 1%，屬於正確觸發 |
+| 11:24:49 | 收到兩則 `[RESOLVED]`（`High5xxRate`、`RedisCircuitOpen`） |
+
+- 空 webhook 模式：啟動 log 顯示「alerts are visible in Alertmanager but no notifications are sent」，設定驗證 SUCCESS。
+- `promtool check rules`：22 條規則 SUCCESS（新增 `LoginHashingSaturated`、`AlertmanagerDown`、`AlertmanagerNotificationsFailing`）。
+- 單元測試 245 passed（新增 10 項：cost 解析與重新雜湊、低優先權執行緒、名額上限與 503、例外時釋放名額、帳號不存在時的時間一致性、登入路由的 dummy bcrypt / 重新雜湊 / 重新雜湊失敗不影響登入）。
+
+**已知限制**
+- 通知管道目前只有 Slack。Email、PagerDuty 可在 `receivers` 增加，密碼同樣放 Docker secret（`smtp_auth_password_file` 等）。
+- 沒有 dead man's switch。Prometheus 或 Alertmanager 整個掛掉時，`AlertmanagerDown` 也送不出去，需要外部服務接收一條永遠 firing 的 Watchdog 告警。
+- 執行緒的 nice 只在 Linux 有效（其他平台照常運作，只是不降低優先權，並記錄 warning）。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：

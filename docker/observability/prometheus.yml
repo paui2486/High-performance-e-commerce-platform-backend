@@ -5,6 +5,11 @@ global:
 rule_files:
   - /etc/prometheus/alerts.yml
 
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
   - job_name: app
     metrics_path: /metrics
@@ -18,6 +23,10 @@ scrape_configs:
   - job_name: postgres
     static_configs:
       - targets: ["postgres_exporter:9187"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]
 
   - job_name: pgbouncer
     static_configs:

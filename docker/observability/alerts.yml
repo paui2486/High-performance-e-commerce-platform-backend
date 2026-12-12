@@ -1,5 +1,5 @@
 # 告警規則。門檻依目前壓測結果訂定（見 docs/performance-report.md），調整部署規模後請一併檢視。
-# 要送出通知需另外部署 Alertmanager；未部署時仍可在 Prometheus 的 Alerts 頁面看到觸發狀態。
+# 通知由 Alertmanager 送出（docker/observability/alertmanager.yml：分組、抑制、Slack）。
 groups:
   - name: ecommerce-app
     rules:
@@ -65,6 +65,13 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "Redis（{{ $labels.redis }}）circuit breaker 開啟；state 開啟時已登入請求回 503、登入的限流與帳號鎖定暫停"
+
+      # bcrypt 名額等待超過 PASSWORD_HASH_QUEUE_TIMEOUT：登入 / 註冊回 503（app/utils/security.py）
+      - alert: LoginHashingSaturated
+        expr: sum(increase(password_hash_rejected_total[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "登入 / 註冊因密碼雜湊忙碌被拒（5 分鐘內 {{ $value | humanize }} 次）；考慮擴充 app 或調整 BCRYPT_ROUNDS"
 
       - alert: LoginBruteForceSuspected
         expr: sum(increase(rate_limit_rejections_total{limit="login_account"}[10m])) > 50
@@ -150,3 +157,19 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "持續有超過付款期限仍為 PENDING 的訂單（{{ $value }} 筆）"
+
+  - name: alerting-pipeline
+    rules:
+      - alert: AlertmanagerDown
+        expr: up{job="alertmanager"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Alertmanager 無法連線：所有告警都不會送出通知"
+
+      # 通知送不出去（webhook 失效、Slack 拒絕）。這條本身也可能送不出去，需要在 Prometheus / Alertmanager UI 查看
+      - alert: AlertmanagerNotificationsFailing
+        expr: sum by (integration) (increase(alertmanager_notifications_failed_total[10m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Alertmanager 送 {{ $labels.integration }} 通知失敗；檢查 webhook secret 與 Alertmanager log"

@@ -79,6 +79,21 @@ PRODUCT_CACHE = Counter(
     "product_cache_requests_total", "Product cache lookups and invalidations", ["kind", "result"]
 )
 
+# ---- 密碼雜湊（bcrypt）------------------------------------------------------
+_HASH_BUCKETS = (0.025, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 5.0)
+PASSWORD_HASH_SECONDS = Histogram(
+    "password_hash_duration_seconds", "bcrypt verify / hash execution time", ["op"], buckets=_HASH_BUCKETS
+)
+PASSWORD_HASH_WAIT = Histogram(
+    "password_hash_queue_wait_seconds", "Time waiting for a password hashing slot", ["op"], buckets=_HASH_BUCKETS
+)
+PASSWORD_HASH_REJECTED = Counter(
+    "password_hash_rejected_total", "Logins / registrations rejected with 503: hashing queue full", ["op"]
+)
+PASSWORD_REHASHED = Counter(
+    "password_rehashed_total", "Password hashes upgraded to the current BCRYPT_ROUNDS on login"
+)
+
 # ---- Business --------------------------------------------------------------
 ORDER_TRANSITIONS = Counter(
     "order_status_transitions_total", "Order status transitions", ["from_status", "to_status"]
