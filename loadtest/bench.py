@@ -67,6 +67,13 @@ class CartView(FastHttpUser):
     @task
     def t(self): self.client.get("/api/v1/cart/", headers=self.h, name="/cart/")
 
+class AuthMe(FastHttpUser):
+    """只有認證（JWT + 黑名單 + 使用者快取）的端點，量測認證本身的成本。"""
+    wait_time = constant(0)
+    def on_start(self): self.h = {"Authorization": f"Bearer {random.choice(TOKENS)}"}
+    @task
+    def t(self): self.client.get("/api/v1/auth/me", headers=self.h, name="/auth/me")
+
 class CartAdd(FastHttpUser):
     """加入購物車（寫入路徑：查商品 + upsert）。避開前 1,000 號商品（部分已被其他測試扣光庫存）。"""
     wait_time = constant(0)

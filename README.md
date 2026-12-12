@@ -24,7 +24,7 @@ docker-compose up -d
 docker-compose exec app1 alembic upgrade head
 ```
 app 經 PgBouncer 連資料庫，migration 則以 `DATABASE_MIGRATION_HOST` 直連 PostgreSQL。
-**從舊版升級**：先跑 `alembic upgrade head`（0006 把 `plan_cache_mode` 改設在資料庫層），再 `docker-compose restart pgbouncer`。
+**從舊版升級**：先跑 `alembic upgrade head`（0006 把 `plan_cache_mode`、0007 把 `jit = off` 改設在資料庫層），再 `docker-compose restart pgbouncer`，讓既有的 server 連線重建後套用。
 `ALTER DATABASE` 只對之後新建的連線生效；PgBouncer 若在 migration 之前就連上，它的連線仍是舊設定。
 啟動時 app 會抽查一條連線，設定不對就在 log 留 warning。
 
@@ -32,7 +32,7 @@ app 經 PgBouncer 連資料庫，migration 則以 `DATABASE_MIGRATION_HOST` 直�
 - API 文件: http://localhost/docs
 - 健康檢查: http://localhost/health（liveness）、http://localhost/health/ready（readiness，檢查 DB 與 Redis）
 
-5.（選用）啟動監控堆疊：Prometheus + Grafana + exporters
+5.（選用）啟動監控堆疊：Prometheus + Grafana + exporters + 集中式 log（Loki + Alloy）
 ```bash
 docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
@@ -41,6 +41,7 @@ docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXT
   （密碼只在 Grafana 第一次初始化時套用；既有部署改密碼：`docker-compose exec grafana grafana cli admin reset-admin-password "$(cat secrets/grafana_admin_password)"`）
 - Prometheus: http://localhost:9090（告警規則：`docker/observability/alerts.yml`）
 - Alertmanager: http://localhost:9093（通知、靜音；設定見下方「告警通知」）
+- Loki: http://localhost:3100（log 查詢 API；平常從 Grafana 的 Explore 或「E-commerce Logs」dashboard 查）、Alloy UI: http://localhost:12345
 - 只綁定 127.0.0.1；app 的 `/metrics` 不經 nginx 對外
 
 ### 限流與 log 設定
@@ -56,6 +57,8 @@ docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXT
 | `REDIS_SOCKET_TIMEOUT` | `0.5` | Redis 指令逾時（秒） |
 | `REDIS_HOST` | `localhost` | **狀態 Redis**（token 黑名單、限流）。必須設 `maxmemory-policy noeviction` |
 | `REDIS_CACHE_HOST` | 同 `REDIS_HOST` | **快取 Redis**（使用者快取）。可設 `allkeys-lru`；docker compose 預設為 `redis_cache` |
+| `USER_LOCAL_CACHE_TTL` | `5` | 已登入請求的使用者資料在每個 worker 記憶體快取的秒數（0 = 停用）。命中時每個請求只剩一條 Redis 指令（黑名單）。停用帳號 / 改角色後，其他 worker 最多再接受這麼久；token 黑名單（登出）不受影響、立即生效 |
+| `USER_LOCAL_CACHE_MAX` | `10000` | 每個 worker 最多快取幾個使用者，滿了先淘汰最舊的 |
 
 ### 未付款訂單逾時取消
 
@@ -142,6 +145,25 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 - 檔案是空的（`generate_secrets.sh` 預設）時不送通知，告警仍可在 http://localhost:9093 查看與靜音，log 會提示。
 - 維修時先靜音，避免吵醒值班：`docker-compose exec alertmanager amtool silence add alertname=PgBouncerDown --duration=1h --comment=維修 --alertmanager.url=http://localhost:9093`
 - 告警管線本身也有監控：`AlertmanagerDown`、`AlertmanagerNotificationsFailing`（webhook 失效）。這兩條可能送不出去，需要從 Prometheus 的 Alerts 頁面確認。
+
+### 集中式 log（Loki）
+
+所有容器的 stdout / stderr 由 Alloy 收集、送到 Loki（保留 7 天），app 不需要改程式：
+
+```
+各容器 → Docker json-file（每個容器最多 5 × 10 MB，自動輪替）→ Alloy（讀檔、解析）→ Loki → Grafana
+```
+
+- **查詢**：Grafana →「E-commerce Logs」dashboard，或 Explore 選 Loki。常用 LogQL：
+  - 某個請求從 nginx 到 app 的所有 log：`{service=~".+"} |= "<X-Request-ID>"`
+  - app 錯誤：`{service=~"app.*", level="ERROR"}`；PostgreSQL 錯誤（ERROR 與 DETAIL / STATEMENT 合併成一筆）：`{service="postgres_master", level="ERROR"}`
+  - 各服務錯誤量：`sum by (service) (count_over_time({service=~".+"} | detected_level="error" [5m]))`
+- **Label**：`service`（compose 服務名）、`container`、`stream`、`level`（app / PostgreSQL）。`request_id` 這類每個請求都不同的值放在 structured metadata 或用 `|=` 搜尋，不能當 label（每個值會變成一條 stream，Loki 索引會爆掉）。
+- **log 告警**（Loki ruler，`docker/observability/loki/rules/`，送到同一個 Alertmanager）：`AppErrorLogs`（app ERROR log 增加，但 5xx 告警未觸發時）、`PostgresErrorLogs`、`PostgresSlowQueries`。
+- **log 管線監控**（Prometheus）：`LogPipelineDown`、`LogsDropped`、`LogIngestionStalled`、`LokiRuleEvaluationFailing`。
+- **安全**：Alloy 只透過 `docker-socket-proxy` 讀取容器清單（拒絕所有寫入、exec），不直接掛 Docker socket；log 檔目錄以唯讀掛載。
+- **效能**：4 核心單機、每秒約 3,000 行 nginx log 時，收集端約 0.07 顆 CPU，吞吐與不收集時無差異（報告 §7.22）。nginx 的 log 等級由 nginx 自己寫入（`level` 欄位），收集端不逐行解析。
+- 限制：單機 Loki、檔案系統儲存；多台主機或長期保存請改用物件儲存（S3 / GCS）。Loki 停機時 Alloy 在記憶體重試約 10 分鐘，更久的部分會遺失（各容器的 json-file 仍有最近 50 MB）。
 
 ### 登入（bcrypt）
 

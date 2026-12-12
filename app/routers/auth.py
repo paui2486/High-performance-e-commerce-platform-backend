@@ -8,11 +8,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_write_db, get_read_db
 from app.dependencies.auth import (
     bearer,
+    consume_token,
     decode_and_check_type,
     get_current_user,
-    is_token_revoked,
     load_user,
-    revoke_token,
+    revoke_tokens,
 )
 from app import ratelimit
 from app.repositories.user import user_repo
@@ -177,7 +177,8 @@ async def refresh_token(
 ):
     """
     刷新 access token（refresh token 輪替）。
-    舊的 refresh token 使用後立即列入黑名單，被竊取的 refresh token 只能用一次。
+    舊的 refresh token 以 SET NX 原子地列入黑名單：被竊取的 refresh token 只能用一次，
+    同一個 token 並發送出兩次也只有一個請求換得到新 token。
     """
     token = credentials.credentials
     try:
@@ -185,14 +186,12 @@ async def refresh_token(
     except HTTPException:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 
-    if await is_token_revoked(payload, token):
+    if not await consume_token(payload, token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 
     user = await load_user(payload["sub"])
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
-
-    await revoke_token(payload, token)
 
     return Token(
         access_token=create_access_token(subject=user.id),
@@ -212,7 +211,7 @@ async def logout(
     """
     access_token = credentials.credentials
     access_payload = decode_and_check_type(access_token, "access")
-    await revoke_token(access_payload, access_token)
+    tokens = [(access_payload, access_token)]
 
     if body and body.refresh_token:
         try:
@@ -220,7 +219,9 @@ async def logout(
         except HTTPException:
             refresh_payload = None  # 無效或過期的 refresh token 本來就不能用，忽略即可
         if refresh_payload and refresh_payload["sub"] == access_payload["sub"]:
-            await revoke_token(refresh_payload, body.refresh_token)
+            tokens.append((refresh_payload, body.refresh_token))
+
+    await revoke_tokens(tokens)   # access + refresh token 一次 Redis 來回寫入黑名單
 
     return {"message": "Successfully logged out"}
 

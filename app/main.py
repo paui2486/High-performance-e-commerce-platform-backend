@@ -25,29 +25,37 @@ logger = logging.getLogger("app")
 instrument_engine(engine)
 
 
-async def _check_plan_cache_mode() -> None:
+# 在資料庫層設定（ALTER DATABASE … SET）的參數與其 migration
+_EXPECTED_DB_SETTINGS = {
+    "plan_cache_mode": ("force_custom_plan", "0006"),  # 否則搜尋退化成 generic plan（0.8 ms → 50 ms+）
+    "jit": ("off", "0007"),                            # 否則每條新連線的型別查詢多 0.6–1.1 s 的 JIT 編譯
+}
+
+
+async def _check_database_settings() -> None:
     """
-    plan_cache_mode 在資料庫層設定（migration 0006）。漏跑 migration，或 PgBouncer 的 server 連線在 migration
-    之前就建立（ALTER DATABASE 只影響之後的新連線），搜尋會悄悄退化成 generic plan（0.8 ms → 50 ms+）。
-    啟動時抽查一條連線；不影響啟動（DB 暫時連不上也照常啟動）。
+    漏跑 migration，或 PgBouncer 的 server 連線在 migration 之前就建立（ALTER DATABASE 只影響之後的新連線），
+    效能會悄悄退化。啟動時抽查一條連線；不影響啟動（DB 暫時連不上也照常啟動）。
     """
     try:
         async with ReadSessionLocal() as db:
-            mode = (await db.execute(text("SHOW plan_cache_mode"))).scalar()
+            actual = {name: (await db.execute(text(f"SHOW {name}"))).scalar() for name in _EXPECTED_DB_SETTINGS}
     except Exception as exc:
-        logger.warning("Could not check plan_cache_mode: %s", exc)
+        logger.warning("Could not check database settings: %s", exc)
         return
-    if mode != "force_custom_plan":
-        logger.warning(
-            "plan_cache_mode is %r, expected 'force_custom_plan': run `alembic upgrade head`, "
-            "then restart pgbouncer so its server connections pick up the database setting", mode)
+    for name, (expected, migration) in _EXPECTED_DB_SETTINGS.items():
+        if actual[name] != expected:
+            logger.warning(
+                "%s is %r, expected %r (migration %s): run `alembic upgrade head`, "
+                "then restart pgbouncer so its server connections pick up the database setting",
+                name, actual[name], expected, migration)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """應用程式生命週期管理"""
     logger.info("Starting %s %s", settings.APP_NAME, settings.APP_VERSION)
-    await _check_plan_cache_mode()
+    await _check_database_settings()
     yield
     logger.info("Shutting down")
     await engine.dispose()

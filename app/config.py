@@ -111,6 +111,12 @@ class Settings(BaseSettings):
     PRODUCT_NEGATIVE_TTL: int = 10         # 不存在 / 已下架商品的 404 快取
     PRODUCT_LIST_CACHE_TTL: int = 10       # 列表不主動失效，價格 / 庫存最多舊這麼久
 
+    # 已登入請求的使用者資料：每個 worker 的記憶體 L1 快取（app/dependencies/auth.py）。
+    # 命中時省下一條快取 Redis 指令與 JSON 驗證（實測約 80 µs CPU / 請求）。
+    # 代價：停用帳號 / 改角色後，其他 worker 最多再接受這麼多秒；0 = 停用。token 黑名單不受影響（每次都查）。
+    USER_LOCAL_CACHE_TTL: float = Field(default=5.0, ge=0, le=60)
+    USER_LOCAL_CACHE_MAX: int = Field(default=10000, ge=100)
+
     # 觀測性
     LOG_LEVEL: str = "INFO"
     LOG_FORMAT: str = "json"          # json | text

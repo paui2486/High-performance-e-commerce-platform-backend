@@ -42,3 +42,12 @@ scrape_configs:
   - job_name: nginx
     static_configs:
       - targets: ["nginx_exporter:9113"]
+
+  # 集中式 log 管線本身（Loki 的寫入 / 丟棄、Alloy 的讀取 / 送出）
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+
+  - job_name: alloy
+    static_configs:
+      - targets: ["alloy:12345"]

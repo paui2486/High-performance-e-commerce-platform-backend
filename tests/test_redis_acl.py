@@ -103,7 +103,9 @@ def rec():
 async def _exercise_every_redis_path():
     payload = {"jti": "abc", "exp": time.time() + 600, "sub": "1"}
     await auth.is_token_revoked(payload, "tok")                 # 黑名單查詢
-    await auth.revoke_token(payload, "tok")                     # 登出 / refresh 輪替
+    await auth.revoke_token(payload, "tok")                     # 登出
+    await auth.revoke_tokens([(payload, "tok"), ({**payload, "jti": "def"}, "tok2")])  # 登出（access + refresh，pipeline）
+    await auth.consume_token(payload, "tok")                    # refresh 輪替（SET NX）
     user = SimpleNamespace(id=1, email="a@example.com", username="a", full_name=None, phone=None,
                            address=None, role="buyer", is_active=True, is_verified=False)
     session = MagicMock()

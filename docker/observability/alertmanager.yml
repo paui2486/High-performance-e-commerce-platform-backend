@@ -31,6 +31,12 @@ inhibit_rules:
   - source_matchers: ['alertname="AppInstanceDown"']
     target_matchers: ['alertname=~"DbPoolNearlyExhausted|DbPoolTimeouts"']
     equal: [instance]
+  # 5xx / 依賴服務故障時，app 的 ERROR log 必然增加（Loki ruler 的 AppErrorLogs 只在「沒有其他告警解釋」時才送）
+  - source_matchers: ['alertname=~"High5xxRate|PgBouncerDown|RedisCircuitOpen|AppInstanceDown"']
+    target_matchers: ['alertname="AppErrorLogs"']
+  # Loki 或 Alloy 掛掉時，log 遺失 / 停止送出是同一件事
+  - source_matchers: ['alertname="LogPipelineDown"']
+    target_matchers: ['alertname=~"LogsDropped|LogIngestionStalled|LokiRuleEvaluationFailing"']
 
 receivers:
   - name: oncall

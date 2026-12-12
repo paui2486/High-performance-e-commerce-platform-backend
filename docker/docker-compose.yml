@@ -1,4 +1,12 @@
 
+# 容器 log 輪替：Docker 預設 json-file 不限大小，長期執行會塞滿磁碟。每個容器最多 5 × 10 MB；
+# 完整歷史在 Loki（docker-compose.observability.yml），Alloy 透過 Docker API 讀取，輪替不影響收集。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   nginx:
     # 固定版本：upstream 的 resolve 參數需要 nginx ≥ 1.27.3
@@ -14,6 +22,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   app1:
     build:
@@ -52,6 +61,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   app2:
     build:
@@ -90,6 +100,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   # 未付款訂單逾時取消（app/jobs/expire_orders.py）。與 API 同一個 image，獨立程序執行，
   # 每 ORDER_EXPIRY_INTERVAL_SECONDS 掃描一次；多開也安全（SKIP LOCKED），但一個就夠。
@@ -132,6 +143,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   # 連線池：app（每個 worker 一個 SQLAlchemy pool）→ PgBouncer → PostgreSQL 固定約 20 條連線。
   # 擴充 app 容器 / worker 不再受 PostgreSQL max_connections 限制（docker/pgbouncer/pgbouncer.ini）。
@@ -149,6 +161,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   postgres_master:
     image: postgres:15
@@ -178,6 +191,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   # 狀態 Redis：token 黑名單、限流計數。noeviction —— 記憶體滿時拒絕寫入（app 回 503 / 限流 fail-open），
   # 而不是默默淘汰黑名單讓已登出的 token 重新生效。AOF 持久化，重啟後黑名單仍在。
@@ -201,6 +215,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
   # 快取 Redis：使用者快取等可重建的資料。allkeys-lru，滿了淘汰最久未用的 key；不持久化。
   redis_cache:
@@ -213,6 +228,7 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+    logging: *default-logging
 
 # Docker secrets：檔案由 docker/generate_secrets.sh 產生（docker/secrets/，已加入 .gitignore）。
 # 容器內掛在 /run/secrets/<名稱>（唯讀），不會出現在 docker inspect 的環境變數中。

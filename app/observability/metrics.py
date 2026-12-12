@@ -79,6 +79,9 @@ PRODUCT_CACHE = Counter(
     "product_cache_requests_total", "Product cache lookups and invalidations", ["kind", "result"]
 )
 
+# 已登入請求取得使用者資料的來源：local（worker 記憶體）/ redis（快取 Redis）/ db（都未命中）
+AUTH_USER_LOOKUP = Counter("auth_user_lookup_total", "Where get_current_user found the user record", ["source"])
+
 # ---- 密碼雜湊（bcrypt）------------------------------------------------------
 _HASH_BUCKETS = (0.025, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 5.0)
 PASSWORD_HASH_SECONDS = Histogram(

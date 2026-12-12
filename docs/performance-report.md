@@ -1243,6 +1243,124 @@ COMMIT;
 - 沒有 dead man's switch。Prometheus 或 Alertmanager 整個掛掉時，`AlertmanagerDown` 也送不出去，需要外部服務接收一條永遠 firing 的 Watchdog 告警。
 - 執行緒的 nice 只在 Linux 有效（其他平台照常運作，只是不降低優先權，並記錄 warning）。
 
+### 7.22 集中式 log、認證的 Redis 成本
+
+#### 集中式 log（Loki + Alloy）
+
+**問題**：log 只存在各容器的 `docker logs`。容器重建後就消失（7.x 的 A/B 測試遇過），也無法跨服務查詢；Docker 預設的 json-file 不限大小，長期執行會塞滿磁碟。
+
+**架構**
+```
+各容器 stdout → Docker json-file（每容器 5 × 10 MB 輪替）→ Alloy（讀檔、解析）→ Loki（保留 7 天）→ Grafana
+                                     ↑ 容器清單：docker-socket-proxy（只放行 GET）
+```
+- **Label 設計**：`service`、`container`、`stream`、`level`（app / PostgreSQL）。`request_id` 放 structured metadata（app）或用 `|=` 搜尋，不當 label，否則每個請求一條 stream。
+- **各服務的處理**：app 的 JSON 取出 level / logger / request_id 等欄位；PostgreSQL 把 ERROR + DETAIL + STATEMENT 合併成一筆；nginx 的等級改由 nginx 自己寫入（`map $status $log_level`），Loki 自動辨識為 `detected_level`。
+- **log 告警**（Loki ruler → 同一個 Alertmanager）：`AppErrorLogs`、`PostgresErrorLogs`、`PostgresSlowQueries`。Alertmanager 抑制：5xx / PgBouncer / Redis 斷路器 / app 掉線時不送 `AppErrorLogs`。
+- **管線監控**（Prometheus，規則總數 26）：`LogPipelineDown`、`LogsDropped`、`LogIngestionStalled`、`LokiRuleEvaluationFailing`。
+- Grafana 新增 Loki 資料源與「E-commerce Logs」dashboard：等級分布、各服務 ERROR 量、request_id 追蹤、ERROR / WARNING、PostgreSQL 慢查詢。
+
+**收集成本：第一版讓滿載吞吐掉了 18–22%**
+
+壓測 `ProductDetailHot` 50 users（每個請求一行 nginx access log，約 2,300–3,200 行/秒），同一時段交替量測：
+
+| 收集方式 | RPS | Alloy CPU | 其他 |
+|---|---|---|---|
+| 不收集（Alloy 停止） | 2,799 / 3,034 / 3,152 / 3,173 | — | |
+| A. Docker API 串流 + 每行解析（第一版） | 2,301 / 2,381 / 2,414 | 24–33% | socket-proxy 6–7%、dockerd（主機程序，未計入） |
+| B. Docker API 串流、不解析 | 2,644 | 14% | socket-proxy 7% |
+| C. 直接讀 json-file、不解析 | 2,841 | 7% | — |
+| D. 讀 json-file + 每行解析 | 2,646 | 18% | — |
+| **E. 讀 json-file，只解析 app / PostgreSQL（最終版）** | **3,012 / 3,201 / 3,149** | **7%** | — |
+
+- 第一版與不收集同時段比較：2,301 vs 2,799（-18%）、2,381 vs 3,034（-22%）。最終版：3,201 vs 3,152、3,149 vs 3,173，差距在量測誤差內。
+- 成本拆解：讀取（Docker API 經 dockerd 與 proxy 串流，約為直接讀檔的 3 倍 CPU）與解析（nginx 每行 JSON 解析加樣板推算等級，約 0.11 顆 CPU）各佔一半。
+- 解法：讀檔掛載 `/var/lib/docker/containers`（唯讀），socket proxy 只用來取得容器清單；nginx 的等級改由 nginx 寫入，量大的 nginx log 完全不經 Alloy 解析。量少的 app（平常只有 WARNING 以上）與 PostgreSQL 照常解析。
+- 這台壓測機與服務在同一台 4 核心主機上，任何額外的 CPU 都直接反映在吞吐上；正式環境的收集成本也和 log 行數成正比，所以同樣適用。
+
+**功能驗證**
+- request_id 追蹤：停掉 PgBouncer 製造 500，以回應 header 的 `X-Request-ID` 查 `{service=~".+"} |= "<id>"`，得到 nginx access log（ERROR）、app 的 `Unhandled exception` 堆疊與 app access log 三筆。
+- PostgreSQL：`select 1/0`、違反 NOT NULL 的 INSERT 各成為一筆 `level=ERROR` 的 log，內含 DETAIL 與 STATEMENT。
+- log 告警：上述 30 筆 500 讓 `AppErrorLogs`（app1、app2）觸發並送進 Alertmanager。同一事件 `High5xxRate` 沒有觸發，因為 5 分鐘內 5xx 比例與持續時間都沒到門檻。log 告警正好補上這類「短暫但明確」的錯誤。
+- Loki 停機約 80 秒，期間產生 50 筆帶標記的請求。恢復後 50/50 筆都在 Loki，Alloy 重試 7 次，`loki_write_dropped_entries_total` 為 0。
+- Alloy 重啟不重送（以某筆 nginx log 計數，重啟前後都是 1 筆）。
+
+**集中式 log 上線後馬上抓到的問題：JIT 讓新連線的第一次查詢多花 0.2–1.1 秒**
+
+- Loki 顯示 3 小時內所有超過 200 ms 的 SQL（56 筆，201–548 ms）都是同一條：asyncpg 在每條新連線第一次遇到 enum 型別（`userrole`、`orderstatus`）時送出的型別查詢（`WITH RECURSIVE typeinfo_tree`）。時間點都在 app 重啟時。
+- EXPLAIN ANALYZE：planner 對這條系統目錄查詢的成本估計是 910,099，遠超過 `jit_above_cost`（100,000），於是觸發 JIT，把 162 個函式編譯成機器碼：
+
+| | 執行時間 |
+|---|---|
+| `jit = on` | 631–1,115 ms（Inlining + Optimization + Emission） |
+| `jit = off` | **0.24 ms** |
+
+- 修正：migration 0007 `ALTER DATABASE … SET jit = off`（與 0006 相同方式，經 PgBouncer 的連線也套用）。本專案是 OLTP，查詢都是毫秒級，JIT 只對長時間的分析查詢有幫助；需要時可在該連線 `SET jit = on`。
+- app 啟動檢查（`_check_database_settings`）一併檢查 `jit`：migration 前啟動時正確發出 warning，migration 並重啟 pgbouncer 後不再出現。
+- 效果：之後兩次 app 重啟，PostgreSQL 再也沒有超過 200 ms 的 SQL（之前每次重啟 5–16 筆）。重啟後 40 個並發首批已登入請求，最大延遲 972 / 1,188 ms → 797 / 818 ms（其餘是建立連線等冷啟動成本）。
+- 另外發現：Docker json-file 會把超過 16 KB 的單行 log 切成多筆，因此 Loki 中這條長 SQL 不完整。需要完整 SQL 時請查 `pg_stat_statements`。
+
+#### 認證的 Redis 成本（backlog：「Auth Redis pipeline」）
+
+**原計畫**：每個已登入請求查兩次 Redis（狀態 Redis 的黑名單 EXISTS、快取 Redis 的使用者 GET），計畫合併成一次來回。兩者在不同的 Redis 上（7.18 拆分），不能用同一個 pipeline，所以第一版改成兩台並行查詢。
+
+**A/B 結果：並行版反而變慢**
+
+| 版本（50 users，30 秒 × 2 輪） | `/auth/me` RPS | `/cart/` RPS |
+|---|---|---|
+| 原版（依序 EXISTS → GET） | 2,602 / 2,627 | 736 / 688 |
+| 並行版（兩台同時送出） | 2,419 / 2,311（**-9%**） | 620 / 614（**-13%**） |
+
+**原因：Redis 的成本不在網路，在 client 端 CPU**
+
+在 app 容器內直接量測（每次操作的 CPU，`inflight` = event loop 上同時進行的操作數）：
+
+| 操作 | inflight=1 | inflight=32（接近負載） |
+|---|---|---|
+| 1 條指令 | 91 µs | 46–49 µs |
+| 2 條依序（原版） | 197–217 µs | 101–105 µs |
+| 2 條並行（task / gather） | 159–168 µs | **132–139 µs** |
+| 2 條 pipeline（同一台） | 100–102 µs | **56–64 µs** |
+| 2 條依序 + hiredis 2.4 / 3.1 | 176–187 µs | 97–101 µs |
+
+- 各項的 wall time 與 CPU time 幾乎相同：容器內的 Redis 來回只要數十 µs，每條指令的成本幾乎全是 redis-py 在 client 端處理指令的 CPU。
+- 並行只在閒置時省延遲（inflight=1：207 → 162 µs）。負載下 event loop 本來就忙，多建 task 只是多花 CPU（+30 µs）。
+- hiredis（C 語言 parser）只快 3–8%：回應很小，成本不在解析。不值得多一個依賴。
+- 結論：要省就要「少送指令」，而不是「同時送」。
+
+**最終做法**
+1. **每個 worker 的記憶體 L1 使用者快取**（`USER_LOCAL_CACHE_TTL`，預設 5 秒）：命中時不問快取 Redis，也不必解析 JSON。黑名單仍然每次都查，登出立即生效。代價是停用帳號 / 改角色後，其他 worker 最多再接受 5 秒（快取 Redis 本來就有 60 秒 TTL；`invalidate_user_cache` 會清掉快取 Redis 與本 worker 的 L1）。
+2. 黑名單與快取在同一台 Redis（未設 `REDIS_CACHE_HOST`）且 L1 未命中時：EXISTS + GET 放進一個 pipeline（101 → 56 µs）。
+3. 兩台時維持依序呼叫，不並行。
+
+`get_current_user` 每次的 CPU：**257 µs → 117 µs**（其餘主要是 JWT 解碼 31 µs）。
+
+| 版本（50 users，30 秒 × 2 輪） | `/auth/me` RPS | p99 | `/cart/` RPS |
+|---|---|---|---|
+| 原版 | 2,342 / 2,646 | 67 / 53 ms | 614 / 726 |
+| **L1 版** | **2,979 / 3,225（+24%）** | **51 / 46 ms** | 684 / 734（+6%，`/cart/` 主要受 DB 限制） |
+
+- L1 命中率：壓測 3 分鐘內 local 121,952、Redis 1,917、DB 94 次，**98.4%**（指標 `auth_user_lookup_total{source}`）。
+
+**同時修正：refresh token 並發重用**
+- 原本 refresh 先 `EXISTS` 檢查黑名單、再 `SET` 加入黑名單：兩次來回，且同一個 refresh token 並發送出時，兩個請求會同時通過檢查，各自換到一組新 token。被竊取的 refresh token 因此可以和合法使用者並存。
+- 改成一條 `SET … NX`：Redis 保證只有一個請求成功，其餘回 401；也少一次來回。單元測試以 5 個並發 refresh 驗證只有 1 個成功。
+- 登出時 access + refresh token 兩條 `SET` 改用一個 pipeline 送出。
+
+**測試**：單元測試 259 passed（新增 14 項）：
+- L1 命中只剩黑名單查詢；L1 命中時已登出的 token 仍被拒、黑名單故障仍回 503。
+- L1 過期與失效；容量上限與停用設定。
+- 同一台 Redis 時走一個 pipeline，以及 pipeline 中 GET 失敗、EXISTS 失敗、連線失敗三種故障。
+- 登出 pipeline；`SET NX` 只成功一次；5 個並發 refresh 只成功 1 個；refresh 在 Redis 故障時回 503。
+- 啟動時的資料庫設定檢查。
+- Redis ACL 測試涵蓋新的指令路徑（`SET NX`、pipeline）。
+
+**已知限制**
+- 單機 Loki、檔案系統儲存；多台主機或長期保存需改用物件儲存，並把 Alloy 改為每台主機一個。
+- Alloy 的磁碟 WAL 在 v1.22 仍屬 experimental，未啟用：Loki 停機超過約 10 分鐘（重試用盡）的 log 會遺失，`LogsDropped` 告警會觸發。
+- Alloy 掛載的 `/var/lib/docker/containers` 也有各容器的設定檔（含環境變數）。本專案的機密都走 Docker secrets，環境變數裡只有檔案路徑。
+- L1 快取的 User 物件會被同一個 worker 的多個請求共用，呼叫端不可修改它。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
@@ -1278,7 +1396,7 @@ python ../loadtest/create_users.py http://localhost 200
 # 混合流量容量曲線
 for u in 100 300 500 800 1000; do ../loadtest/run.sh mix_$u Browse $u http://localhost 60; done
 
-# 觀測性堆疊（Grafana http://localhost:3000、Prometheus http://localhost:9090）
+# 觀測性堆疊（Grafana http://localhost:3000、Prometheus http://localhost:9090、Loki http://localhost:3100）
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 docker compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
 

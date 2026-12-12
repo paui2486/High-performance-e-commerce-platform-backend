@@ -1,0 +1,61 @@
+# Loki 單機模式（single binary）：所有容器的 log 由 Alloy 收集後送到這裡，Grafana 查詢。
+# 儲存：本機檔案系統（loki_data volume），保留 7 天；要多台或長期保存時改用 S3 / GCS 物件儲存。
+auth_enabled: false   # 單一租戶（tenant 固定為 "fake"）；Loki 只在內網，3100 只綁 127.0.0.1
+
+server:
+  http_listen_port: 3100
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+
+schema_config:
+  configs:
+    - from: "2026-01-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13          # v13 + tsdb 才支援 structured metadata（request_id 等高基數欄位放這裡，不當 label）
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  retention_period: 168h              # 7 天
+  # 預設每秒 4 MB；壓測時 nginx 每秒上萬行 access log，放寬避免被 Loki 丟棄（丟棄會計入 loki_discarded_samples_total）
+  ingestion_rate_mb: 16
+  ingestion_burst_size_mb: 32
+  per_stream_rate_limit: 8MB
+  per_stream_rate_limit_burst: 16MB
+  allow_structured_metadata: true
+  # Loki 自動從 log 內容判斷等級（detected_level），沒有 level label 的服務（redis、pgbouncer）也能依等級篩選
+  discover_log_levels: true
+  max_query_lookback: 168h
+
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true             # 由 compactor 刪除超過 retention_period 的資料
+  delete_request_store: filesystem
+
+# 以 log 內容觸發的告警（docker/observability/loki/rules/），送到同一個 Alertmanager
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /etc/loki/rules
+  rule_path: /tmp/loki/rules-temp
+  alertmanager_url: http://alertmanager:9093
+  enable_alertmanager_v2: true
+  enable_api: true
+  evaluation_interval: 1m
+
+analytics:
+  reporting_enabled: false            # 不回傳使用統計給 Grafana Labs
