@@ -480,8 +480,8 @@ COMMIT;
 - 正式環境應把容器 log 送到集中式系統（Loki / ELK）；容器重建後 `docker logs` 會消失。這次 A/B 測試時就遇到過。
 - ~~`PUT /cart/items/{product_id}` 更新數量時不檢查庫存~~ → 已修正，見 7.15。
 - ~~PostgreSQL / Redis 對外發布 port、Redis 無密碼~~ → 已修正，見 7.11。
-- Redis 目前只有單一密碼（`default` 使用者擁有全部權限）。可再以 ACL 拆出 app 專用帳號，禁用 `CONFIG`、`FLUSHALL`、`KEYS` 等指令。
-- 密碼以環境變數傳入容器，`docker inspect` 看得到 environment；需要更嚴格時改用 Docker secrets 或外部 secret manager。
+- ~~Redis 目前只有單一密碼（`default` 使用者擁有全部權限）~~ → 已改為 ACL，見 7.18。
+- ~~密碼以環境變數傳入容器，`docker inspect` 看得到~~ → 已改為 Docker secrets，見 7.18。
 
 ### 7.10 第二階段收尾：Redis 拆分、購物車寫入、價格約束
 
@@ -599,7 +599,7 @@ COMMIT;
 **修正**
 - 移除 PostgreSQL 與 Redis 的 `ports`，只留在 docker 內部網路。本機開發需要直連時疊加 `docker-compose.dev.yml`，只綁 `127.0.0.1`。
 - 兩台 Redis 都設 `requirepass`。
-  - `REDIS_PASSWORD` 是必填：未設定時 `docker compose` 拒絕啟動，錯誤訊息會指出缺少這個變數。
+  - `REDIS_PASSWORD` 是必填：未設定時 `docker compose` 拒絕啟動，錯誤訊息會指出缺少這個變數。（之後改為 ACL + Docker secrets，見 7.18）
   - 密碼寫進容器內權限 0600 的設定檔，不放在指令參數裡，`ps` 和 `docker inspect` 的 command 都看不到。
   - redis-server 以 `exec` 成為 PID 1，`docker stop` 時能正常寫完 AOF。
 - app 和兩個 redis_exporter 都帶入密碼。
@@ -918,6 +918,77 @@ COMMIT;
 - 購物車平均 2 項，每個請求約多 1.3 µs，不到請求 CPU 時間的 0.5%，所以上表的差距屬於雜訊。
 - 扣庫存的 WHERE 多了 `is_active = true`，仍是 PK 查詢，SQL 數不變。
 
+### 7.18 Redis ACL、Docker secrets
+
+**問題**
+1. **Redis 只有一組密碼，而且擁有全部權限**：任何拿到 app 密碼的人（或 app 本身的漏洞，例如 SSRF、Redis 指令注入）都能執行 `FLUSHALL` 清空黑名單（已登出的 token 全部復活）、`CONFIG SET dir` 寫檔，或用 `KEYS *` 拖垮 Redis。exporter 也用同一組密碼。
+2. **密碼以環境變數傳入**：`docker inspect`、`/proc/<pid>/environ`、錯誤回報附帶的環境資訊都看得到。實測 13 個容器的 `docker inspect` 中都能直接讀到 PostgreSQL、Redis 密碼與 JWT 金鑰。
+3. **Grafana 實際的管理員密碼是 `admin`**：`.env` 沒有設定 `GRAFANA_ADMIN_PASSWORD`，用的是 compose 的預設值。
+
+**Redis ACL**（`docker/redis/start-redis.sh`，啟動時依 secrets 產生 ACL 檔）
+
+| 使用者 | 權限 |
+|---|---|
+| `default` | 管理員：全部權限，以 `redis_admin_password` 保護（維運用；app 不再使用） |
+| `app`（狀態 Redis） | `~bl:* ~rl:*`；`GET SET EXISTS DEL INCRBY EXPIRE TTL TIME EVALSHA SCRIPT\|LOAD` + 連線指令 |
+| `app`（快取 Redis） | `~user:*`；`GET SET DEL` + 連線指令 |
+| `exporter` | 不能存取任何 key；`INFO CONFIG\|GET CLIENT\|LIST SLOWLOG LATENCY MEMORY\|STATS` |
+
+- 白名單逐一列出指令，不用 category：category 會連帶開放日後新增的指令。
+- ACL 檔只存密碼的 SHA-256，權限 0600，放在容器的 `/tmp`，每次啟動重新產生。
+- **漏開權限的風險與防護**：
+  - 部署後實測發現，redis-py 的 `incr()` 實際送出的是 `INCRBY`，而白名單只開了 `INCR`。結果登入失敗計數寫入失敗，**帳號鎖定悄悄失效**：限流是 fail-open，請求照樣成功，只在 log 留下 NOPERM。
+  - 新增 `tests/test_redis_acl.py`：攔截 redis-py 實際送出的每條指令與 key，對照 `start-redis.sh` 的白名單與 key 前綴，Lua script 內的 `redis.call` 也一併檢查。把白名單改回 `INCR` 時，測試會指出缺少 `('state', 'incrby')`。
+  - exporter 也漏了 `LATENCY HISTOGRAM`，看 exporter log 時發現並補上。
+  - 新增告警 `RedisAclDenied`（Redis 伺服器端的 `NOPERM` 計數 > 0）。測試沒涵蓋到的漏網之魚，在正式環境也能即時發現。
+- **為什麼不停用 `default`**：
+  - 最初的設計是停用 `default`，另開 `admin` 使用者。部署後 Redis 的 errorstats 出現 6 萬筆 NOPERM，`ACL LOG` 顯示來源是 `fd=-1`、`user=default`、context 為 `multi` 的 client，也就是 Redis 啟動時**重播 AOF 的內部 client**。
+  - 實測結果：
+    - 單一寫入（一般指令、MULTI、Lua）在 AOF 中不會包成 `MULTI`，重播正常。
+    - **寫兩個 key 的 Lua script** 會以 `MULTI/EXEC` 寫進 AOF。Redis 7.4 以 `default` 的權限檢查這段 `EXEC`，`default` 停用時重啟後兩個 key 都消失，資料無聲遺失。
+  - 目前 app 的 GCRA script 只寫一個 key，所以不受影響；但日後任何多寫入的 script 都會中招。
+  - 改為讓 `default` 當管理員帳號：沒有密碼的連線仍是 `NOAUTH`，app 與 exporter 的最小權限不變。修正後同一個測試，重啟後資料都在，NOPERM 為 0。
+- **告警撞名**：`RedisErrors`（app 的 `redis_errors_total{component}`）和 redis_exporter 輸出的同名指標 `redis_errors_total{err}` 被加總在一起，上述 AOF 錯誤讓它一直誤報。已加上 `component!=""` 條件。
+
+**Docker secrets**
+- 7 個機密都改為 `docker/secrets/<名稱>` 檔案，由 `docker/generate_secrets.sh` 產生，並加入 `.gitignore`。容器內掛在 `/run/secrets/`；目錄權限 0700，檔案 0444，讓以非 root 執行的 app、Grafana、exporter 都能讀取。
+- **app**：`app/config.py` 支援 `<名稱>_FILE`。
+  - 只去掉檔尾換行。
+  - 檔案不存在或是空檔時，啟動就失敗並指出是哪個設定。
+  - 同時設定值與 `_FILE` 視為錯誤。
+- **PostgreSQL**：`POSTGRES_PASSWORD_FILE`。
+- **postgres_exporter**：`DATA_SOURCE_PASS_FILE`。
+- **redis_exporter**：沒有 shell 的 scratch image，只接受 JSON 格式的密碼檔，因此由腳本另外產生 `redis_exporter_password_map`。
+- **Grafana**：`GF_SECURITY_ADMIN_PASSWORD__FILE`。
+- **從舊版升級**：`generate_secrets.sh` 會沿用 `.env` 中的 PostgreSQL 密碼與 JWT / SECRET 金鑰。資料庫不必改密碼，未過期的 token 也不會失效。Redis 的 ACL 密碼則一律重新產生。
+
+**驗證**
+
+| 項目 | 結果 |
+|---|---|
+| 13 個容器的 `docker inspect`（7 種機密逐一比對） | 都找不到任何機密；app PID 1 的環境變數裡只有 `*_FILE` 路徑 |
+| 從舊 `.env` 升級 | PostgreSQL 密碼、JWT 金鑰、SECRET_KEY 與原值相同；部署前簽發的 token 用 secrets 讀到的金鑰驗證簽章通過；資料庫連線正常 |
+| 未認證、`default` + 舊 requirepass 密碼、app + 錯誤密碼 | `NOAUTH` / `WRONGPASS` |
+| AOF 重播（一般 SET、單寫入 / 多寫入 Lua、MULTI，寫入後重啟 Redis） | 全部保留；重播時 NOPERM 0 |
+| app 執行危險指令（FLUSHALL、FLUSHDB、CONFIG GET/SET、KEYS、SCAN、DEBUG、SCRIPT FLUSH、EVAL、SHUTDOWN、MONITOR、CLIENT KILL、ACL LIST、INFO） | 全部 `NOPERM`（KEYS、DEBUG 以 `ACL DRYRUN` 確認） |
+| app 存取前綴以外的 key（狀態 Redis 寫 `other:*`、`user:*`；快取 Redis 寫 `bl:*`） | `NOPERM` |
+| exporter 讀寫 key、CONFIG SET | `NOPERM`；`INFO`、`CONFIG GET` 正常 |
+| app 功能：使用者快取、登出黑名單、refresh 輪替、帳號鎖定（第 6 次 429）、成功登入清除計數、per-IP GCRA 限流 | 全部正常；`redis_errors_total` 未增加；log 中 0 筆 NOPERM / WRONGPASS |
+| 監控 | 7 個 target 都是 up；`redis_up`、`pg_up` = 1；`maxmemory_policy` label（StateRedisEvictionPolicyWrong 告警依賴它）正常；16 條規則都健康（新增 `RedisAclDenied`）；app 送出 1 次無權限指令時 `RedisAclDenied` 觸發，`RedisErrors` 不再誤報 |
+| Grafana | 重設為 secret 的密碼後 200，`admin` 401 |
+| 負載（壓測設定） | `GET /cart/` 1,133 RPS；混合 800 users 790 RPS、p95 21 ms，與先前相同；ACL 下 0 筆權限錯誤 |
+| 單元測試 | 187 passed（新增 10 項：ACL 白名單 4、`_FILE` 讀取 6） |
+
+**維運注意**
+- **新增 Redis 操作**：新指令或新的 key 前綴（例如商品快取）要同步更新 `start-redis.sh`，`tests/test_redis_acl.py` 會把關。
+- **換密碼**：刪除對應的 secret 檔，重跑 `generate_secrets.sh`，再重啟用到它的服務。
+  - PostgreSQL 要先在資料庫內 `ALTER USER`。
+  - Grafana 用 `grafana cli admin reset-admin-password`。
+  - 這兩者的密碼都只在第一次初始化時套用。
+- **重啟 Redis 的瞬間**：限流的 pipeline 會有零星「Connection closed by server」（實測 2 次，fail-open，請求不受影響），`RedisErrors` 告警會短暫觸發後自行解除。
+- **`RedisAclDenied` 觸發時**：用管理員帳號執行 `ACL LOG` 查看被拒絕的使用者、指令與 key，再決定要補白名單還是追查來源（白名單外的指令也可能是入侵跡象）。
+- **`docker/.env.backup.20251103_172124`** 是早期提交進 git 的檔案，內容是範例值，不是真實密碼，建議之後刪除。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
@@ -934,7 +1005,7 @@ COMMIT;
 
 ```bash
 pip install locust httpx
-cd docker && cp .env.example .env   # 填入密鑰；REDIS_PASSWORD 必填（openssl rand -hex 32）
+cd docker && cp .env.example .env && ./generate_secrets.sh   # 一般設定 + Docker secrets（見 7.18）
 docker compose up -d
 # 建表
 docker compose exec app1 alembic upgrade head

@@ -55,7 +55,6 @@ ReadSessionLocal = async_sessionmaker(bind=read_only_engine, **_session_kwargs)
 WriteSessionLocal = SessionLocal
 
 _redis_common = dict(
-    password=settings.REDIS_PASSWORD if settings.REDIS_PASSWORD else None,
     decode_responses=True,
     socket_timeout=settings.REDIS_SOCKET_TIMEOUT,
     socket_connect_timeout=settings.REDIS_CONNECT_TIMEOUT,
@@ -68,8 +67,12 @@ _redis_common = dict(
 )
 
 # 狀態 Redis：token 黑名單、限流計數。資料不可遺失，部署時須設 maxmemory-policy noeviction。
+# 認證：設定 REDIS_USERNAME 時以 ACL 使用者登入（AUTH <user> <pass>），權限只限 app 用到的指令與 key 前綴；
+# 未設定時為 default 使用者 + requirepass（本機開發）。
 redis_client = redis.Redis(
-    host=settings.REDIS_HOST, port=settings.REDIS_PORT, db=settings.REDIS_DB, **_redis_common
+    host=settings.REDIS_HOST, port=settings.REDIS_PORT, db=settings.REDIS_DB,
+    username=settings.REDIS_USERNAME or None, password=settings.REDIS_PASSWORD or None,
+    **_redis_common,
 )
 
 # 快取 Redis：可被淘汰的資料（使用者快取）。未另外設定時與狀態 Redis 相同。
@@ -78,6 +81,8 @@ if settings.REDIS_CACHE_HOST:
         host=settings.REDIS_CACHE_HOST,
         port=settings.REDIS_CACHE_PORT or settings.REDIS_PORT,
         db=settings.REDIS_CACHE_DB,
+        username=(settings.REDIS_CACHE_USERNAME or settings.REDIS_USERNAME) or None,
+        password=(settings.REDIS_CACHE_PASSWORD or settings.REDIS_PASSWORD) or None,
         **_redis_common,
     )
 else:

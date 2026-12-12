@@ -43,11 +43,21 @@ groups:
         annotations:
           summary: "有請求因取不到 DB 連線而回 503"
 
+      # component!=""：redis_exporter 也輸出同名的 redis_errors_total{err=...}（Redis 伺服器端的錯誤統計），
+      # 不加條件會把兩者加總，例如 AOF 重播的錯誤就會讓這條告警一直觸發
       - alert: RedisErrors
-        expr: sum by (component) (increase(redis_errors_total[5m])) > 0
+        expr: sum by (component) (increase(redis_errors_total{component!=""}[5m])) > 0
         labels: {severity: warning}
         annotations:
           summary: "Redis 錯誤（{{ $labels.component }}）；token_blacklist 錯誤會讓已登入請求回 503"
+
+      # ACL 拒絕（docker/redis/start-redis.sh 的白名單漏開指令或 key 前綴）。
+      # 限流、快取是 fail-open：請求照樣成功、功能卻悄悄失效（例：漏開 INCRBY → 帳號鎖定失效），只能靠這條發現
+      - alert: RedisAclDenied
+        expr: sum by (purpose) (increase(redis_errors_total{err="NOPERM"}[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis（{{ $labels.purpose }}）拒絕了沒有權限的指令；檢查 ACL LOG 與 start-redis.sh 白名單"
 
       - alert: LoginBruteForceSuspected
         expr: sum(increase(rate_limit_rejections_total{limit="login_account"}[10m])) > 50

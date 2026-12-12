@@ -20,19 +20,27 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     environment:
-      - SECRET_KEY=${SECRET_KEY}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
       - DATABASE_WRITE_HOST=postgres_master
-      - DATABASE_WRITE_PASSWORD=${POSTGRES_PASSWORD}
+      - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
       - DATABASE_READ_HOST=postgres_master
-      - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
+      - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+      # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
+      - REDIS_USERNAME=app
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
+    secrets:
+      - secret_key
+      - jwt_secret_key
+      - postgres_password
+      - redis_app_password
     depends_on:
       - postgres_master
       - redis
@@ -46,19 +54,27 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     environment:
-      - SECRET_KEY=${SECRET_KEY}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
       - DATABASE_WRITE_HOST=postgres_master
-      - DATABASE_WRITE_PASSWORD=${POSTGRES_PASSWORD}
+      - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
       - DATABASE_READ_HOST=postgres_master
-      - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
+      - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+      # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
+      - REDIS_USERNAME=app
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
+    secrets:
+      - secret_key
+      - jwt_secret_key
+      - postgres_password
+      - redis_app_password
     depends_on:
       - postgres_master
       - redis
@@ -76,21 +92,29 @@ services:
       dockerfile: docker/Dockerfile
     command: ["python", "-m", "app.jobs.expire_orders"]
     environment:
-      - SECRET_KEY=${SECRET_KEY}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
       - DATABASE_WRITE_HOST=postgres_master
-      - DATABASE_WRITE_PASSWORD=${POSTGRES_PASSWORD}
+      - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
       - DATABASE_READ_HOST=postgres_master
-      - DATABASE_READ_PASSWORD=${POSTGRES_PASSWORD}
+      - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+      # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
+      - REDIS_USERNAME=app
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
       - DEBUG=false
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
       - ORDER_EXPIRY_INTERVAL_SECONDS=${ORDER_EXPIRY_INTERVAL_SECONDS:-30}
       # 單一程序：不用 multiprocess 模式，直接由 prometheus_client 的 http server 提供 metrics
       - PROMETHEUS_MULTIPROC_DIR=
+    secrets:
+      - secret_key
+      - jwt_secret_key
+      - postgres_password
+      - redis_app_password
     depends_on:
       - postgres_master
     networks:
@@ -114,7 +138,10 @@ services:
     environment:
       - POSTGRES_DB=ecommerce
       - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      # 只在資料目錄第一次初始化時使用；之後改密碼要在 DB 內 ALTER USER，再更新 secrets/postgres_password
+      - POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
     # 不發布 port：只有 ecommerce_network 內的服務（app、exporter）連得到。
@@ -126,21 +153,22 @@ services:
   # 狀態 Redis：token 黑名單、限流計數。noeviction —— 記憶體滿時拒絕寫入（app 回 503 / 限流 fail-open），
   # 而不是默默淘汰黑名單讓已登出的 token 重新生效。AOF 持久化，重啟後黑名單仍在。
   #
-  # 密碼寫進容器內權限 0600 的設定檔再啟動（不放在 command 參數，ps / docker inspect 的 command 看不到），
-  # 並以 exec 讓 redis-server 成為 PID 1，docker stop 時能收到 SIGTERM 正常寫完 AOF。
+  # ACL（docker/redis/start-redis.sh）：app / exporter 各自的密碼與最小權限，default 為管理員（admin 密碼）；
+  # app 不能執行 CONFIG、FLUSHALL、KEYS、DEBUG 等指令，也碰不到自己前綴以外的 key。
+  # start-redis.sh 以 exec 讓 redis-server 成為 PID 1，docker stop 時能收到 SIGTERM 正常寫完 AOF。
   # 不發布 port（原本 0.0.0.0:6379 對外且無密碼：可清空黑名單、改設定，或以 CONFIG SET dir 寫檔取得執行權限）。
+  # 維運：docker compose exec redis sh -c 'REDISCLI_AUTH="$$(cat /run/secrets/redis_admin_password)" redis-cli'
   redis:
     image: redis:7-alpine
-    environment:
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
-    command:
-      - sh
-      - -c
-      - >-
-        umask 077 && printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis-auth.conf &&
-        exec redis-server /tmp/redis-auth.conf --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    command: ["sh", "/usr/local/bin/start-redis.sh", "state",
+              "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
     volumes:
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
       - redis_data:/data
+    secrets: &redis_secrets
+      - redis_app_password
+      - redis_exporter_password
+      - redis_admin_password
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -148,17 +176,30 @@ services:
   # 快取 Redis：使用者快取等可重建的資料。allkeys-lru，滿了淘汰最久未用的 key；不持久化。
   redis_cache:
     image: redis:7-alpine
-    environment:
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
-    command:
-      - sh
-      - -c
-      - >-
-        umask 077 && printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis-auth.conf &&
-        exec redis-server /tmp/redis-auth.conf --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: ["sh", "/usr/local/bin/start-redis.sh", "cache",
+              "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
+    secrets: *redis_secrets
     networks:
       - ecommerce_network
     restart: unless-stopped
+
+# Docker secrets：檔案由 docker/generate_secrets.sh 產生（docker/secrets/，已加入 .gitignore）。
+# 容器內掛在 /run/secrets/<名稱>（唯讀），不會出現在 docker inspect 的環境變數中。
+secrets:
+  secret_key:
+    file: ./secrets/secret_key
+  jwt_secret_key:
+    file: ./secrets/jwt_secret_key
+  postgres_password:
+    file: ./secrets/postgres_password
+  redis_app_password:
+    file: ./secrets/redis_app_password
+  redis_exporter_password:
+    file: ./secrets/redis_exporter_password
+  redis_admin_password:
+    file: ./secrets/redis_admin_password
 
 volumes:
   postgres_data:

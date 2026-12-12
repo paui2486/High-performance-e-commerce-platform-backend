@@ -4,12 +4,15 @@
 
 ### 方式一：Docker Compose 部署（推薦）
 
-1. 進入 docker 目錄並複製環境變數：
+1. 進入 docker 目錄，建立一般設定與機密：
 ```bash
 cd docker
-cp .env.example .env
-# 編輯 .env 填入你的密鑰（REDIS_PASSWORD 必填，可用 openssl rand -hex 32 產生）
+cp .env.example .env        # 一般設定（限流豁免、log 等級…），不放密碼
+./generate_secrets.sh       # 產生 docker/secrets/*（Docker secrets；已存在的不覆寫）
 ```
+機密以 Docker secrets 掛在容器的 `/run/secrets/`，app 以 `<名稱>_FILE` 讀取，不會出現在環境變數與 `docker inspect`。
+從舊版（密碼寫在 `.env`）升級：直接執行 `./generate_secrets.sh`，會沿用 `.env` 中的 PostgreSQL 密碼與 JWT / SECRET 金鑰
+（資料庫不必改密碼、使用者不會被登出），完成後依提示刪除 `.env` 中的機密。
 
 2. 啟動所有服務：
 ```bash
@@ -30,7 +33,8 @@ docker-compose exec app1 alembic upgrade head
 docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
 ```
-- Grafana: http://localhost:3000（admin / `.env` 的 `GRAFANA_ADMIN_PASSWORD`），內建「E-commerce Backend Overview」dashboard
+- Grafana: http://localhost:3000（admin / `docker/secrets/grafana_admin_password`），內建「E-commerce Backend Overview」dashboard
+  （密碼只在 Grafana 第一次初始化時套用；既有部署改密碼：`docker-compose exec grafana grafana cli admin reset-admin-password "$(cat secrets/grafana_admin_password)"`）
 - Prometheus: http://localhost:9090（告警規則：`docker/observability/alerts.yml`）
 - 只綁定 127.0.0.1；app 的 `/metrics` 不經 nginx 對外
 
@@ -74,8 +78,24 @@ docker-compose -f docker-compose.yml up -d app1 app2 nginx order_expirer     # �
 > PostgreSQL 與 Redis 不對外發布 port。需要從主機連線（psql、redis-cli、本機 uvicorn）時：
 > ```bash
 > docker-compose -f docker-compose.yml -f docker-compose.dev.yml up -d   # 只綁 127.0.0.1
-> redis-cli -a "$REDIS_PASSWORD" ping
+> REDISCLI_AUTH="$(cat secrets/redis_admin_password)" redis-cli ping
 > ```
+
+### Redis 帳號（ACL）
+
+沒有密碼的連線一律 `NOAUTH`。帳號由 `docker/redis/start-redis.sh` 在啟動時依 secrets 產生：
+
+| 使用者 | 給誰用 | 權限 |
+|---|---|---|
+| `app` | API、order_expirer | 只開放程式用到的指令；狀態 Redis 只能存取 `bl:*`、`rl:*`，快取 Redis 只能存取 `user:*`。不能執行 `CONFIG`、`FLUSHALL`、`KEYS`、`DEBUG`… |
+| `exporter` | redis_exporter | 只能讀取狀態資訊（`INFO`、`CONFIG GET`…），不能讀寫任何 key |
+| `default` | 維運人員 | 全部權限，以 `redis_admin_password` 保護：`docker-compose exec redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_admin_password)" redis-cli'`。不停用它是因為 Redis 重播 AOF 時以 `default` 的權限執行 `MULTI/EXEC` 區塊，停用會讓多寫入的 Lua script 資料在重啟後遺失 |
+
+新增 Redis 操作（新指令或新的 key 前綴）時，要同步更新 `start-redis.sh` 的白名單；`tests/test_redis_acl.py` 會比對 app 實際送出的指令與白名單，漏開時測試失敗。
+正式環境若仍有漏網之魚，Redis 會記錄 NOPERM，`RedisAclDenied` 告警觸發（`ACL LOG` 可看到被拒絕的指令與使用者）。
+
+換密碼：刪除 `docker/secrets/` 中對應的檔案 → 重跑 `./generate_secrets.sh` → 重啟用到它的服務
+（Redis 密碼：`redis`、`redis_cache` 與 app / exporter；PostgreSQL 密碼要先在 DB 內 `ALTER USER`）。
 
 ### 方式二：本地開發
 

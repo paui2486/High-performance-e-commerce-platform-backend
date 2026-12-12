@@ -1,8 +1,33 @@
 import os
 from functools import lru_cache
+from pathlib import Path
 from pydantic_settings import BaseSettings
-from pydantic import PostgresDsn, field_validator
+from pydantic import PostgresDsn, field_validator, model_validator
 from typing import Any, Dict, Optional
+
+# 可以改由檔案提供的機密設定：設定 <名稱>_FILE=/run/secrets/... 時，從檔案讀取。
+# 正式部署用 Docker secrets 掛載（docker/docker-compose.yml），密碼不出現在環境變數，
+# docker inspect、/proc/<pid>/environ、錯誤回報附帶的環境資訊都看不到。
+SECRET_FIELDS = (
+    "SECRET_KEY",
+    "JWT_SECRET_KEY",
+    "DATABASE_WRITE_PASSWORD",
+    "DATABASE_READ_PASSWORD",
+    "REDIS_PASSWORD",
+    "REDIS_CACHE_PASSWORD",
+)
+
+
+def _read_secret_file(name: str, path: str) -> str:
+    try:
+        value = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        # 啟動即失敗並指出是哪個設定：比帶著空密碼啟動、之後連線一直被拒絕好查
+        raise ValueError(f"{name}_FILE={path} 無法讀取：{exc.strerror}") from None
+    value = value.rstrip("\r\n")  # 只去掉檔尾換行（echo / 編輯器會加），密碼本身的空白保留
+    if not value:
+        raise ValueError(f"{name}_FILE={path} 是空檔案")
+    return value
 
 
 class Settings(BaseSettings):
@@ -27,6 +52,8 @@ class Settings(BaseSettings):
     
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379
+    # ACL 使用者（docker/redis/）。未設定時以 default 使用者 + requirepass 認證（本機開發）
+    REDIS_USERNAME: Optional[str] = None
     REDIS_PASSWORD: Optional[str] = None
     REDIS_DB: int = 0
     # 快取用 Redis（使用者快取，未來的商品快取）。與上面的「狀態 Redis」分開：
@@ -37,6 +64,9 @@ class Settings(BaseSettings):
     REDIS_CACHE_HOST: Optional[str] = None
     REDIS_CACHE_PORT: Optional[int] = None
     REDIS_CACHE_DB: int = 0
+    # 快取 Redis 的帳號密碼；未設定時沿用 REDIS_USERNAME / REDIS_PASSWORD
+    REDIS_CACHE_USERNAME: Optional[str] = None
+    REDIS_CACHE_PASSWORD: Optional[str] = None
     # Redis 指令正常在 1 ms 內完成。沒有 timeout 時，Redis 卡住（網路分割、慢指令阻塞）會讓請求無限期等待，
     # fail-open / fail-closed 都來不及發生，請求在 app 內堆積直到整個服務不可用。
     REDIS_SOCKET_TIMEOUT: float = 0.5
@@ -81,6 +111,21 @@ class Settings(BaseSettings):
     # 網路環境會悄悄切斷閒置連線（例如雲端 NAT / 防火牆 idle timeout）時，請改設 True 或調低 DB_POOL_RECYCLE。
     DB_POOL_PRE_PING: bool = False
     
+    @model_validator(mode="before")
+    @classmethod
+    def load_secret_files(cls, data: Any) -> Any:
+        """<名稱>_FILE 指向的檔案內容填入 <名稱>。同時設定兩者視為設定錯誤，避免不知道實際用了哪一個。"""
+        if not isinstance(data, dict):
+            return data
+        for name in SECRET_FIELDS:
+            path = os.environ.get(f"{name}_FILE")
+            if not path:
+                continue
+            if data.get(name) not in (None, ""):
+                raise ValueError(f"{name} 與 {name}_FILE 只能擇一設定")
+            data[name] = _read_secret_file(name, path)
+        return data
+
     @field_validator("DATABASE_WRITE_URI", mode="before")
     @classmethod
     def assemble_write_db_connection(cls, v: Optional[str], info) -> Any:

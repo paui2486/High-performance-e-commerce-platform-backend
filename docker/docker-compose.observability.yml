@@ -1,6 +1,6 @@
 # 觀測性堆疊：Prometheus + Grafana + exporters。與主 compose 一起啟動：
 #   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
-# Grafana: http://localhost:3000（admin / $GRAFANA_ADMIN_PASSWORD）  Prometheus: http://localhost:9090
+# Grafana: http://localhost:3000（admin / docker/secrets/grafana_admin_password）  Prometheus: http://localhost:9090
 services:
   prometheus:
     image: prom/prometheus:v2.54.1
@@ -20,8 +20,11 @@ services:
   grafana:
     image: grafana/grafana:11.2.0
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      # 只在 Grafana 資料庫第一次初始化時套用；之後改密碼用 grafana cli admin reset-admin-password
+      - GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana_admin_password
       - GF_USERS_ALLOW_SIGN_UP=false
+    secrets:
+      - grafana_admin_password
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
@@ -37,7 +40,11 @@ services:
   postgres_exporter:
     image: prometheuscommunity/postgres-exporter:v0.15.0
     environment:
-      - DATA_SOURCE_NAME=postgresql://postgres:${POSTGRES_PASSWORD}@postgres_master:5432/ecommerce?sslmode=disable
+      - DATA_SOURCE_URI=postgres_master:5432/ecommerce?sslmode=disable
+      - DATA_SOURCE_USER=postgres
+      - DATA_SOURCE_PASS_FILE=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -46,7 +53,11 @@ services:
     image: oliver006/redis_exporter:v1.62.0
     environment:
       - REDIS_ADDR=redis://redis:6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+      # ACL 使用者 exporter：只能讀狀態資訊，不能讀寫 key
+      - REDIS_USER=exporter
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_exporter_password_map
+    secrets:
+      - redis_exporter_password_map
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -55,7 +66,11 @@ services:
     image: oliver006/redis_exporter:v1.62.0
     environment:
       - REDIS_ADDR=redis://redis_cache:6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+      # ACL 使用者 exporter：只能讀狀態資訊，不能讀寫 key
+      - REDIS_USER=exporter
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_exporter_password_map
+    secrets:
+      - redis_exporter_password_map
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -67,6 +82,14 @@ services:
     networks:
       - ecommerce_network
     restart: unless-stopped
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password
+  redis_exporter_password_map:
+    file: ./secrets/redis_exporter_password_map
 
 volumes:
   prometheus_data:
