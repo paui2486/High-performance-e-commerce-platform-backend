@@ -84,6 +84,20 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
+  # 唯讀副本（pg_up、連線數、pg_stat_statements…）。複寫 slot 與 WAL 保留量由主庫的 postgres_exporter 提供
+  postgres_replica_exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      - DATA_SOURCE_URI=postgres_replica:5432/ecommerce?sslmode=disable
+      - DATA_SOURCE_USER=postgres
+      - DATA_SOURCE_PASS_FILE=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
   # PgBouncer 連線池狀態（client 排隊數 cl_waiting、最長等待時間、server 連線使用數）。
   # 以唯讀統計帳號 pgbouncer_stats 連 PgBouncer 的管理資料庫；密碼放在 pgpass 檔，連線字串不含密碼。
   pgbouncer_exporter:

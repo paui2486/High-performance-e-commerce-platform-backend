@@ -67,6 +67,9 @@ class OrderInDB(OrderBase):
     status: OrderStatus
     payment_status: PaymentStatus
     buyer_id: int
+    checkout_id: int
+    # 這筆訂單的賣家；拆單功能上線前的跨賣家舊訂單為 null
+    seller_id: Optional[int] = None
     created_at: datetime
     updated_at: datetime
     # 待付款訂單的付款期限（created_at + ORDER_PAYMENT_TIMEOUT_MINUTES）；逾時未付款會自動取消
@@ -78,3 +81,21 @@ class OrderInDB(OrderBase):
 
 class Order(OrderInDB):
     order_items: List[OrderItem] = []
+
+
+class Checkout(BaseModel):
+    """
+    一次結帳。購物車含多個賣家的商品時拆成多筆訂單（orders，每筆只屬於一個賣家）；
+    付款以 checkout 為單位一次完成，出貨、取消、退款以訂單為單位由各賣家處理。
+    """
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    checkout_number: str
+    buyer_id: int
+    total_amount: Decimal
+    shipping_address: str
+    notes: Optional[str] = None
+    created_at: datetime
+    payment_deadline: Optional[datetime] = None
+    orders: List[Order] = []

@@ -7,7 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 
-from app.models.order import Order as OrderModel, OrderStatus, PaymentStatus
+from app.models.order import Checkout as CheckoutModel, OrderStatus, PaymentStatus
 from app.repositories.product import product_repo
 from app.services.order import OrderService
 
@@ -24,7 +24,7 @@ def _order(id=1, buyer_id=1, status=OrderStatus.PENDING, payment=PaymentStatus.P
 
 
 def _lookup(*results):
-    return patch("app.repositories.order.order_repo.get_by_idempotency_key",
+    return patch("app.repositories.order.order_repo.get_checkout_by_idempotency_key",
                  new_callable=AsyncMock, side_effect=list(results))
 
 
@@ -115,7 +115,7 @@ async def test_real_failure_with_key_is_raised_unchanged(db, error):
 
 
 @pytest.mark.asyncio
-async def test_create_order_from_cart_writes_key_into_order_row(db):
+async def test_create_order_from_cart_writes_key_into_checkout_row(db):
     from tests.services.test_order import _patch_create, _product
     products = {10: _product(10, "A", 100, 5)}
     t, l, d, c = _patch_create([(10, 1)], products)
@@ -125,7 +125,7 @@ async def test_create_order_from_cart_writes_key_into_order_row(db):
 
 
 def test_unique_partial_index_declared():
-    idx = {i.name: i for i in OrderModel.__table__.indexes}["uq_orders_buyer_idempotency_key"]
+    idx = {i.name: i for i in CheckoutModel.__table__.indexes}["uq_checkouts_buyer_idempotency_key"]
     assert idx.unique
     assert [c.name for c in idx.columns] == ["buyer_id", "idempotency_key"]
     assert str(idx.dialect_options["postgresql"]["where"]) == "idempotency_key IS NOT NULL"
@@ -134,9 +134,11 @@ def test_unique_partial_index_declared():
 def _order_payload():
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc)
-    return {"id": 42, "order_number": "ORD-X", "total_amount": "10.00", "status": "pending",
-            "payment_status": "pending", "buyer_id": 1, "shipping_address": "Taipei",
-            "created_at": now, "updated_at": now, "order_items": []}
+    order = {"id": 43, "order_number": "ORD-X", "total_amount": "10.00", "status": "pending",
+             "payment_status": "pending", "buyer_id": 1, "checkout_id": 42, "seller_id": 9,
+             "shipping_address": "Taipei", "created_at": now, "updated_at": now, "order_items": []}
+    return {"id": 42, "checkout_number": "CHK-X", "buyer_id": 1, "total_amount": "10.00",
+            "shipping_address": "Taipei", "created_at": now, "orders": [order]}
 
 
 def test_router_header_validation():
@@ -161,6 +163,7 @@ def test_router_header_validation():
                             headers={"Idempotency-Key": "550e8400-e29b-41d4-a716-446655440000"})
         assert place.await_args.args[3] == "550e8400-e29b-41d4-a716-446655440000"
         assert r.status_code == 200 and r.json()["id"] == 42
+        assert r.json()["orders"][0]["seller_id"] == 9
         assert r.headers.get("Idempotent-Replayed") == "true"
     finally:
         app.dependency_overrides.clear()

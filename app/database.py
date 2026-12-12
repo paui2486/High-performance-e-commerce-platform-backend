@@ -1,6 +1,7 @@
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy import URL
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
 from fastapi import Request
 import redis.asyncio as redis
 from redis.asyncio.retry import Retry
@@ -11,8 +12,8 @@ from app.redis_breaker import BreakerRedis, CircuitBreaker
 
 settings = get_settings()
 
-# 簡化：只使用一個引擎（開發環境）
-# 生產環境再啟用讀寫分離
+# 主庫：所有寫入，以及需要讀到自己剛寫入資料的讀取（購物車、訂單、登入）。
+# 能容忍落後的讀取另走唯讀副本（replica_engine，見 app/db_replica.py）。
 engine = create_async_engine(
     settings.DATABASE_WRITE_URI,
     pool_size=settings.DB_POOL_SIZE,
@@ -47,6 +48,50 @@ ReadSessionLocal = async_sessionmaker(bind=read_only_engine, **_session_kwargs)
 
 # 向後兼容
 WriteSessionLocal = SessionLocal
+
+
+def _replica_url() -> Optional[URL]:
+    if not settings.DATABASE_REPLICA_HOST:
+        return None
+    return URL.create(
+        "postgresql+asyncpg",
+        username=settings.DATABASE_REPLICA_USER or settings.DATABASE_READ_USER,
+        password=settings.DATABASE_REPLICA_PASSWORD or settings.DATABASE_READ_PASSWORD,
+        host=settings.DATABASE_REPLICA_HOST,
+        port=settings.DATABASE_REPLICA_PORT,
+        database=settings.DATABASE_REPLICA_NAME,
+    )
+
+
+def _make_replica_engine() -> Optional[AsyncEngine]:
+    url = _replica_url()
+    if url is None:
+        return None
+    return create_async_engine(
+        url,
+        # 副本只讀：AUTOCOMMIT 不送 BEGIN / COMMIT
+        isolation_level="AUTOCOMMIT",
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT,
+        pool_recycle=settings.DB_POOL_RECYCLE,
+        pool_pre_ping=settings.DB_POOL_PRE_PING,
+        echo=settings.DEBUG,
+        # 副本有問題時要快速失敗、改查主庫，而不是讓請求卡住：
+        # timeout = 建立連線上限（asyncpg 預設 60 秒）；command_timeout = 單一查詢上限
+        connect_args={
+            "timeout": settings.REPLICA_QUERY_TIMEOUT_SECONDS,
+            "command_timeout": settings.REPLICA_QUERY_TIMEOUT_SECONDS,
+        },
+    )
+
+
+# 唯讀副本（未設定 DATABASE_REPLICA_HOST 時為 None）。不要直接使用：經 app.db_replica.replica_read，
+# 副本落後或故障時會自動改查主庫。
+replica_engine: Optional[AsyncEngine] = _make_replica_engine()
+ReplicaSessionLocal = (
+    async_sessionmaker(bind=replica_engine, **_session_kwargs) if replica_engine is not None else None
+)
 
 _redis_common = dict(
     decode_responses=True,

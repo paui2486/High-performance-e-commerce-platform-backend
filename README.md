@@ -27,10 +27,13 @@ app 經 PgBouncer 連資料庫，migration 則以 `DATABASE_MIGRATION_HOST` 直�
 **從舊版升級**：先跑 `alembic upgrade head`（0006 把 `plan_cache_mode`、0007 把 `jit = off` 改設在資料庫層），再 `docker-compose restart pgbouncer`，讓既有的 server 連線重建後套用。
 `ALTER DATABASE` 只對之後新建的連線生效；PgBouncer 若在 migration 之前就連上，它的連線仍是舊設定。
 啟動時 app 會抽查一條連線，設定不對就在 log 留 warning。
+**升級到拆單版（migration 0008）**：`POST /orders/` 的回應改為「結帳 + 依賣家拆出的訂單陣列」（不相容變更，見 `api_documentation.md`「結帳與拆單」），
+client 需同步更新。0008 為每筆既有訂單建立一筆對應的結帳並回填 `seller_id`（實測 10 萬筆訂單 6.3 秒，索引以 `CONCURRENTLY` 建立）；
+請在離峰執行，期間不要下單。
 
 4. 訪問：
 - API 文件: http://localhost/docs
-- 健康檢查: http://localhost/health（liveness）、http://localhost/health/ready（readiness，檢查 DB 與 Redis）
+- 健康檢查: http://localhost/health（liveness）、http://localhost/health/ready（readiness，檢查 DB 與 Redis；另回報唯讀副本狀態）
 
 5.（選用）啟動監控堆疊：Prometheus + Grafana + exporters + 集中式 log（Loki + Alloy）
 ```bash
@@ -145,6 +148,38 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 - 檔案是空的（`generate_secrets.sh` 預設）時不送通知，告警仍可在 http://localhost:9093 查看與靜音，log 會提示。
 - 維修時先靜音，避免吵醒值班：`docker-compose exec alertmanager amtool silence add alertname=PgBouncerDown --duration=1h --comment=維修 --alertmanager.url=http://localhost:9093`
 - 告警管線本身也有監控：`AlertmanagerDown`、`AlertmanagerNotificationsFailing`（webhook 失效）。這兩條可能送不出去，需要從 Prometheus 的 Alerts 頁面確認。
+
+### 唯讀副本（read replica）
+
+`postgres_replica` 是主庫的串流複寫副本（hot standby），分擔「能容忍落後」的讀取：
+
+```
+商品列表 / 搜尋 → PgBouncer（ecommerce_replica）→ postgres_replica ←串流複寫（slot replica1）← postgres_master
+其他所有讀寫   → PgBouncer（ecommerce）        → postgres_master
+```
+
+- **第一次啟動**由 `docker/postgres/start-replica.sh` 自動完成：在主庫建立複寫帳號 `replicator`（密碼 `docker/secrets/replication_password`，`./generate_secrets.sh` 產生）
+  與複寫 slot，再以 `pg_basebackup` 複製資料（實測約 3 秒）。主庫改用版本控制中的 `docker/postgres/pg_hba.conf`。
+  **從舊版升級**：`./generate_secrets.sh` → `docker-compose up -d`（主庫會重建以套用 `hba_file`）→ `docker-compose restart pgbouncer`（載入新的 `ecommerce_replica`）。
+- **哪些讀取走副本**：只有商品列表 / 搜尋（`app/db_replica.py` 的 `replica_read`）。購物車、訂單、登入、商品詳情一律走主庫：
+  剛寫入就讀的資料（read-your-writes）在副本上可能還沒有；商品詳情的快取在寫入後主動失效，若從落後的副本回填，舊資料會留在快取中。
+- **自動降級**：每個 worker 每秒探測副本。副本不在串流、落後超過 `REPLICA_MAX_LAG_SECONDS`、探測失敗，或查詢在副本上失敗時，
+  改查主庫（失敗的那次查詢當場改到主庫重跑），恢復後自動切回。實測 kill 副本：17,654 個請求 0 失敗，52 ms 內切到主庫。
+- **監控**：`/health/ready` 的 `replica` 欄位（不影響 readiness）；指標 `db_replica_healthy`、`db_replica_lag_seconds`、`db_replica_reads_total{target}`；
+  告警 `PostgresReplicaDown`、`PostgresReplicaNotServing`、`ReplicationSlotInactive`、`ReplicationSlotWalRetainedHigh`。
+- **副本長時間停機**：主庫會為 slot 保留 WAL，上限 `max_slot_wal_keep_size=2GB`，超過後放棄 slot、副本需重建：
+  `docker-compose rm -sf postgres_replica && docker volume rm <project>_postgres_replica_data && docker-compose up -d postgres_replica`。
+- 未設定 `DATABASE_REPLICA_HOST`（例如本機開發）時不使用副本，所有讀取走主庫。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `DATABASE_REPLICA_HOST` / `_PORT` / `_NAME` | 未設定 / `5432` / `ecommerce` | 副本連線；compose 為 `pgbouncer` / `6432` / `ecommerce_replica`。帳號密碼未設定時沿用 `DATABASE_READ_*` |
+| `REPLICA_MAX_LAG_SECONDS` | `5` | 落後超過此秒數改查主庫。列表另有 10 秒快取，使用者看到的列表最多舊兩者相加 |
+| `REPLICA_CHECK_INTERVAL_SECONDS` | `1` | 探測間隔 |
+| `REPLICA_QUERY_TIMEOUT_SECONDS` | `2` | 副本上建立連線 / 單一查詢的上限，超過即改查主庫 |
+
+限制：單一副本、無自動 failover（主庫故障時副本不會自動升級為主庫，寫入中斷；需手動 `pg_ctl promote` 並改 PgBouncer 設定）。
+與主庫在同一台主機時只分攤 CPU / I/O，正式環境應放在另一台主機。
 
 ### 集中式 log（Loki）
 

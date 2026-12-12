@@ -10,7 +10,7 @@ from app.observability.metrics import DB_POOL_IN_USE
 _START_KEY = "_obs_query_start"
 
 
-def instrument_engine(engine: AsyncEngine) -> None:
+def instrument_engine(engine: AsyncEngine, pool: str = "primary") -> None:
     sync_engine = engine.sync_engine
 
     @event.listens_for(sync_engine, "before_cursor_execute")
@@ -25,11 +25,14 @@ def instrument_engine(engine: AsyncEngine) -> None:
             ctx.db_queries += 1
             ctx.db_seconds += time.perf_counter() - started
 
-    # 唯讀 engine 只是同一個 engine 的 execution_options 版本，共用同一個 pool，只需掛一次
+    # 主庫的唯讀 engine 只是同一個 engine 的 execution_options 版本，共用同一個 pool，只需掛一次；
+    # 副本是另一個 engine / pool，另外掛（pool="replica"）
+    in_use = DB_POOL_IN_USE.labels(pool)
+
     @event.listens_for(sync_engine.pool, "checkout")
     def _checkout(dbapi_conn, record, proxy):
-        DB_POOL_IN_USE.inc()
+        in_use.inc()
 
     @event.listens_for(sync_engine.pool, "checkin")
     def _checkin(dbapi_conn, record):
-        DB_POOL_IN_USE.dec()
+        in_use.dec()

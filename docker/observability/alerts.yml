@@ -30,13 +30,13 @@ groups:
         annotations:
           summary: "{{ $labels.route }} p95 超過 500 ms（目前 {{ $value | humanizeDuration }}）"
 
-      # 每個容器 2 workers × (DB_POOL_SIZE 10 + DB_MAX_OVERFLOW 10) = 40 條連線
+      # 每個容器 2 workers × (DB_POOL_SIZE 10 + DB_MAX_OVERFLOW 10) = 40 條連線（主庫、副本各自一個 pool）
       - alert: DbPoolNearlyExhausted
-        expr: sum by (instance) (db_pool_connections_in_use) / 40 > 0.8
+        expr: sum by (instance, pool) (db_pool_connections_in_use) / 40 > 0.8
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "{{ $labels.instance }} DB 連線池使用率超過 80%"
+          summary: "{{ $labels.instance }} DB 連線池（{{ $labels.pool }}）使用率超過 80%"
 
       - alert: DbPoolTimeouts
         expr: sum(increase(db_pool_timeouts_total[5m])) > 0
@@ -92,11 +92,44 @@ groups:
   - name: ecommerce-infra
     rules:
       - alert: PostgresConnectionsHigh
-        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.85
+        expr: sum by (role) (pg_stat_activity_count) / max by (role) (pg_settings_max_connections) > 0.85
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "PostgreSQL 連線數超過 max_connections 的 85%"
+          summary: "PostgreSQL（{{ $labels.role }}）連線數超過 max_connections 的 85%"
+
+      # ---- 唯讀副本（docker/postgres/start-replica.sh、app/db_replica.py）----
+      # 副本掛掉不影響正確性（app 改查主庫），但主庫要多扛列表 / 搜尋的負載，而且複寫 slot 會開始累積 WAL
+      - alert: PostgresReplicaDown
+        expr: up{job="postgres", role="replica"} == 0 or pg_up{role="replica"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "PostgreSQL 唯讀副本無法連線：列表 / 搜尋改由主庫處理，複寫 slot 開始累積 WAL"
+
+      # app 判定副本不可用（未在串流、落後超過 REPLICA_MAX_LAG_SECONDS、探測失敗）；原因見 app 的 WARNING log。
+      # job="app"：order_expirer 也載入 metrics 模組（單程序模式下未設值的 Gauge 輸出 0），只看 API 的判定
+      - alert: PostgresReplicaNotServing
+        expr: min(db_replica_healthy{job="app"}) == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "唯讀副本不可用或落後過多，列表 / 搜尋改由主庫處理（app log: Replica unavailable）"
+
+      # slot 沒有連線中的副本：主庫會一直保留 WAL，直到 max_slot_wal_keep_size（2 GB）後放棄 slot、副本需重建
+      - alert: ReplicationSlotInactive
+        expr: pg_replication_slots_active{role="primary"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "複寫 slot {{ $labels.slot_name }} 沒有副本連線，主庫持續累積 WAL"
+
+      - alert: ReplicationSlotWalRetainedHigh
+        expr: pg_replication_slots_pg_wal_lsn_diff{role="primary"} > 1e9
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "複寫 slot {{ $labels.slot_name }} 保留的 WAL 超過 1 GB（上限 2 GB，超過後副本需重建）"
 
       - alert: PgBouncerDown
         expr: up{job="pgbouncer"} == 0 or pgbouncer_up == 0

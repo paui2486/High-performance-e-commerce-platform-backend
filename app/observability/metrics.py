@@ -47,8 +47,21 @@ DB_QUERIES = Counter(
 DB_QUERY_SECONDS = Counter(
     "db_query_seconds_total", "Time spent executing SQL statements, by HTTP route", ["route"]
 )
+# pool=primary|replica
 DB_POOL_IN_USE = Gauge(
-    "db_pool_connections_in_use", "DB connections checked out of the pool", multiprocess_mode="livesum"
+    "db_pool_connections_in_use", "DB connections checked out of the pool", ["pool"], multiprocess_mode="livesum"
+)
+# 唯讀副本（app/db_replica.py）。每個 worker 各自探測：healthy 取 livemin（任一 worker 判定不可用即為 0），
+# lag 取 livemax。lag 為最近一次成功探測的值。
+DB_REPLICA_HEALTHY = Gauge(
+    "db_replica_healthy", "1 if lag-tolerant reads are routed to the replica", multiprocess_mode="livemin"
+)
+DB_REPLICA_LAG = Gauge(
+    "db_replica_lag_seconds", "Replica replay lag seen by the last successful probe", multiprocess_mode="livemax"
+)
+# target：replica = 由副本回應；primary_unhealthy = 副本不可用，直接查主庫；primary_error = 副本查詢失敗後改查主庫
+DB_REPLICA_READS = Counter(
+    "db_replica_reads_total", "Lag-tolerant reads, by where they were served", ["target"]
 )
 DB_POOL_TIMEOUTS = Counter(
     "db_pool_timeouts_total", "Requests that could not get a DB connection within DB_POOL_TIMEOUT"
@@ -106,6 +119,8 @@ ORDER_TRANSITIONS = Counter(
 IDEMPOTENT_REPLAYS = Counter(
     "order_idempotent_replays_total", "Order creations answered with an existing order", ["kind"]
 )
+# 購物車含多個賣家、結帳時拆成多筆訂單的次數
+CHECKOUT_SPLIT = Counter("checkout_split_total", "Checkouts split into one order per seller")
 
 
 def render() -> tuple[bytes, str]:

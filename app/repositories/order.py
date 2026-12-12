@@ -1,10 +1,10 @@
 from datetime import timedelta
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func, select, desc, update
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import set_committed_value
-from app.models.order import Order, OrderItem, OrderStatus, PaymentStatus
+from app.models.order import Checkout, Order, OrderItem, OrderStatus, PaymentStatus
 from app.models.product import Product
 from app.repositories.base import BaseRepository
 from app.services.product_cache import mark_products_changed
@@ -15,31 +15,86 @@ class OrderRepository(BaseRepository[Order]):
     def __init__(self):
         super().__init__(Order)
     
-    async def create_order_with_items(
+    async def create_checkout_with_orders(
         self,
         db: AsyncSession,
-        order_data: dict,
-        order_items_data: List[dict],
+        checkout_data: dict,
+        orders_data: List[Tuple[dict, List[dict]]],
         products: Dict[int, Product],
-    ) -> Order:
+    ) -> Checkout:
         """
-        建立訂單與明細：2 條 SQL（INSERT orders RETURNING、INSERT order_items RETURNING）。
+        建立 checkout、各賣家的訂單與明細：3 條 SQL，與賣家數、商品數無關
+        （INSERT checkouts RETURNING、INSERT orders … VALUES (…), (…) RETURNING、INSERT order_items 同上）。
 
-        - SQLAlchemy 2.0 在 PostgreSQL 上以 RETURNING 取回 id 與 server default（created_at 等），
-          不需要 refresh；明細以 insertmanyvalues 合併為一條 INSERT。
+        - SQLAlchemy 2.0 在 PostgreSQL 上以 RETURNING 取回 id 與 server default，多筆以 insertmanyvalues
+          合併成一條 INSERT，不需要 refresh。
         - products：呼叫端已鎖定並載入的商品。直接掛到明細上（set_committed_value 不觸發 SQL 或 backref），
-          回應所需的資料都在記憶體中，不必再 SELECT 整張訂單。
-        原本：INSERT → refresh → INSERT 明細 → refresh → 重新 SELECT 訂單 + 明細 + 商品（7 條）。
+          回應所需的資料都在記憶體中，不必再 SELECT。
         """
-        order = Order(order_number=f"ORD-{uuid.uuid4().hex[:12].upper()}", **order_data)
-        items = [OrderItem(**data) for data in order_items_data]
-        order.order_items = items
-        db.add(order)
+        checkout = Checkout(checkout_number=f"CHK-{uuid.uuid4().hex[:12].upper()}", **checkout_data)
+        orders, all_items = [], []
+        for order_data, items_data in orders_data:
+            order = Order(order_number=f"ORD-{uuid.uuid4().hex[:12].upper()}", **order_data)
+            items = [OrderItem(**data) for data in items_data]
+            order.order_items = items
+            orders.append(order)
+            all_items.extend(items)
+        checkout.orders = orders
+        db.add(checkout)
         await db.flush()
-        for item in items:
+        for item in all_items:
             set_committed_value(item, "product", products[item.product_id])
-        return order
-    
+        return checkout
+
+    def _checkout_query(self):
+        return select(Checkout).options(
+            selectinload(Checkout.orders).selectinload(Order.order_items).selectinload(OrderItem.product)
+        ).execution_options(populate_existing=True)
+
+    async def get_checkout_with_orders(self, db: AsyncSession, checkout_id: int) -> Optional[Checkout]:
+        result = await db.execute(self._checkout_query().where(Checkout.id == checkout_id))
+        return result.scalar_one_or_none()
+
+    async def get_checkout_by_idempotency_key(
+        self, db: AsyncSession, buyer_id: int, key: str
+    ) -> Optional[Checkout]:
+        """以 (buyer_id, idempotency_key) 找出先前的結帳（走 uq_checkouts_buyer_idempotency_key）。"""
+        result = await db.execute(
+            self._checkout_query().where(Checkout.buyer_id == buyer_id, Checkout.idempotency_key == key))
+        return result.scalar_one_or_none()
+
+    async def pay_checkout(
+        self, db: AsyncSession, checkout_id: int, buyer_id: int, created_within: timedelta
+    ) -> List[int]:
+        """
+        付款：同一筆 checkout 中仍待付款、未超過付款期限的訂單一起改為 PAID（一條 UPDATE），回傳被更新的訂單 id。
+
+        每一列仍是 compare-and-set（WHERE status = PENDING）：買家剛好取消其中一個賣家的訂單、
+        或逾時 job 剛好取消時，只有先取得列鎖的一方成功；已取消的訂單不會被付款，付款後才取消的會標記退款。
+        """
+        stmt = (
+            update(Order)
+            .where(
+                Order.checkout_id == checkout_id,
+                Order.buyer_id == buyer_id,
+                Order.status == OrderStatus.PENDING,
+                Order.created_at > func.now() - created_within,
+            )
+            .values(status=OrderStatus.PAID, payment_status=PaymentStatus.COMPLETED)
+            .returning(Order.id)
+            .execution_options(synchronize_session=False)
+        )
+        return list((await db.execute(stmt)).scalars().all())
+
+    async def get_seller_orders(
+        self, db: AsyncSession, seller_id: int, skip: int = 0, limit: int = 20
+    ) -> List[Order]:
+        """賣家的訂單（走 ix_orders_seller_id_created_at）。"""
+        query = select(Order).options(
+            selectinload(Order.order_items).selectinload(OrderItem.product)
+        ).where(Order.seller_id == seller_id).order_by(desc(Order.created_at)).offset(skip).limit(limit)
+        return list((await db.execute(query)).scalars().all())
+
     async def get_user_orders(
         self, 
         db: AsyncSession, 
@@ -55,17 +110,6 @@ class OrderRepository(BaseRepository[Order]):
         result = await db.execute(query)
         return list(result.scalars().all())
     
-    async def get_by_idempotency_key(
-        self, db: AsyncSession, buyer_id: int, key: str
-    ) -> Optional[Order]:
-        """以 (buyer_id, idempotency_key) 找出先前建立的訂單（走 uq_orders_buyer_idempotency_key）。"""
-        query = select(Order).options(
-            selectinload(Order.order_items).selectinload(OrderItem.product)
-        ).where(Order.buyer_id == buyer_id, Order.idempotency_key == key
-        ).execution_options(populate_existing=True)
-        result = await db.execute(query)
-        return result.scalar_one_or_none()
-
     async def get_order_with_items(
         self, 
         db: AsyncSession, 

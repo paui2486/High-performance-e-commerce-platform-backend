@@ -24,5 +24,5 @@ class User(BaseModel):
     is_verified = Column(Boolean, default=False)
     
     products = relationship("Product", back_populates="seller")
-    orders = relationship("Order", back_populates="buyer")
+    orders = relationship("Order", back_populates="buyer", foreign_keys="Order.buyer_id")
     cart_items = relationship("CartItem", back_populates="user")

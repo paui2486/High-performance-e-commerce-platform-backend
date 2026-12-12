@@ -160,6 +160,7 @@
 
 *   **Endpoint:** `GET /products/`
 *   **說明:** 取得所有上架的商品，依 `id` 遞增排序，支援分頁、分類過濾和關鍵字搜尋。
+    資料可能落後數秒（快取最多 10 秒，加上唯讀副本最多 5 秒）；剛修改的商品請以 `GET /products/{id}` 或購物車為準。
 *   **查詢參數 (Query Parameters):**
     *   `cursor` (string, optional): **keyset 分頁（建議）**。第一頁不帶；之後帶入上一頁回應的 `X-Next-Cursor`。
         cursor 是不透明字串，請原樣帶回、不要自行解析或組合。不論翻到第幾頁，成本都相同。
@@ -433,10 +434,17 @@
 
 `Tag: 訂單`
 
-### 1. 建立訂單
+> **結帳與拆單（2026-12 起，不相容變更）**
+> 一次結帳（checkout）會**依賣家拆成多筆訂單**：購物車中有 3 個賣家的商品，就產生 3 筆訂單，每筆只屬於一個賣家
+> （`seller_id`），各自出貨、取消、退款。`POST /orders/` 的回應因此從「一筆訂單」改為「一筆結帳 + 其下的訂單陣列」。
+> 舊 client 取訂單 id 請改讀 `orders[*].id`；付款可對整筆結帳付款（`POST /orders/checkouts/{checkout_id}/pay`），
+> 或沿用 `POST /orders/{order_id}/pay`（同樣一次付清整筆結帳）。
+> 拆單上線前建立的訂單各自對應一筆結帳（`checkout_id` = 訂單 id）；其中少數跨賣家的舊訂單 `seller_id` 為 `null`。
+
+### 1. 建立訂單（結帳）
 
 *   **Endpoint:** `POST /orders/`
-*   **說明:** 從當前購物車的內容建立一張新訂單。下單時即扣除庫存。
+*   **說明:** 從當前購物車的內容結帳，**依賣家拆成多筆訂單**（同一個交易：任一賣家的商品庫存不足，整筆結帳失敗、不會只成立一部分）。下單時即扣除庫存。
     已下架的商品不會進入訂單，會留在購物車（與 `GET /cart/` 的 `available: false` 一致）。
 *   **付款期限:** 訂單須在建立後 `ORDER_PAYMENT_TIMEOUT_MINUTES`（預設 30 分鐘）內付款，期限見回應的 `payment_deadline`。
     逾時未付款的訂單會被背景 job 自動取消（`status: cancelled`、`payment_status: failed`）並歸還庫存。
@@ -444,10 +452,10 @@
 *   **Header（建議）:** `Idempotency-Key: <每次結帳產生的唯一值，例如 UUID>`
     *   1–64 字元，只能包含英數字與 `. _ : -`；格式不符回 `422`。
     *   同一使用者以同一個 key 重送（使用者連點、網路逾時後 client 自動重試）**只會建立一筆訂單**：
-        重送會回 `200` 與第一次建立的訂單（目前狀態，例如已付款就是 `paid`），並帶 response header `Idempotent-Replayed: true`。
-    *   同時送達的重送也安全：後到的請求會等先到者完成後回傳同一筆訂單，不會扣兩次庫存。
+        重送會回 `200` 與第一次建立的結帳（各訂單的目前狀態，例如已付款就是 `paid`），並帶 response header `Idempotent-Replayed: true`。
+    *   同時送達的重送也安全：後到的請求會等先到者完成後回傳同一筆結帳，不會扣兩次庫存。
     *   同一個 key 搭配不同的 `shipping_address` / `notes` → `422` `"Idempotency-Key was already used with a different request"`。
-    *   key 永久對應該訂單，不會過期；不同使用者的 key 互不影響。
+    *   key 永久對應該筆結帳，不會過期；不同使用者的 key 互不影響。
     *   不帶 header 時行為與先前相同（每次請求都是新的下單）。
     *   client 建議：進入結帳頁時產生 key，**重試沿用同一個 key**；下單成功、或使用者修改購物車後再產生新的 key。
 *   **請求主體 (Request Body):** `application/json`
@@ -457,29 +465,44 @@
       "notes": "請在下午送達"
     }
     ```
-*   **成功回應 (Success Response):** `200 OK` (回傳建立的訂單詳情)
+*   **成功回應 (Success Response):** `200 OK`（回傳結帳與拆出的訂單；`total_amount` = 各訂單金額總和）
     ```json
     {
-      "id": 1,
-      "order_number": "ORD123456789",
-      "total_amount": 1000.00,
-      "status": "pending",
-      "payment_status": "pending",
+      "id": 42,
+      "checkout_number": "CHK-1A2B3C4D5E6F",
       "buyer_id": 1,
-      "created_at": "2025-11-14T12:00:00Z",
-      "updated_at": "2025-11-14T12:00:00Z",
-      "payment_deadline": "2025-11-14T12:30:00Z",
+      "total_amount": 1300.00,
       "shipping_address": "123 Example St, City",
       "notes": "請在下午送達",
-      "order_items": [
+      "created_at": "2025-11-14T12:00:00Z",
+      "payment_deadline": "2025-11-14T12:30:00Z",
+      "orders": [
         {
-          "id": 1,
-          "order_id": 1,
-          "product_id": 1,
-          "quantity": 2,
-          "unit_price": 500.00,
-          "total_price": 1000.00,
-          "product": { ... }
+          "id": 101,
+          "order_number": "ORD-9F8E7D6C5B4A",
+          "checkout_id": 42,
+          "seller_id": 7,
+          "total_amount": 1000.00,
+          "status": "pending",
+          "payment_status": "pending",
+          "buyer_id": 1,
+          "created_at": "2025-11-14T12:00:00Z",
+          "updated_at": "2025-11-14T12:00:00Z",
+          "payment_deadline": "2025-11-14T12:30:00Z",
+          "shipping_address": "123 Example St, City",
+          "notes": "請在下午送達",
+          "order_items": [
+            {"id": 1, "order_id": 101, "product_id": 1, "quantity": 2, "unit_price": 500.00, "total_price": 1000.00, "product": { ... }}
+          ]
+        },
+        {
+          "id": 102,
+          "order_number": "ORD-0A1B2C3D4E5F",
+          "checkout_id": 42,
+          "seller_id": 9,
+          "total_amount": 300.00,
+          "status": "pending",
+          "...": "..."
         }
       ]
     }
@@ -502,6 +525,24 @@
     -d '{"shipping_address": "123 Example St, City"}'
     ```
 
+### 1a. 取得結帳
+
+*   **Endpoint:** `GET /orders/checkouts/{checkout_id}`
+*   **說明:** 買家查看一次結帳拆出的所有訂單（與建立時的回應格式相同，訂單為目前狀態）。
+*   **認證:** `Bearer <access_token>`
+*   **錯誤回應:** `404 Not Found`：結帳不存在或不是本人的
+
+### 1b. 結帳付款（模擬）
+
+*   **Endpoint:** `POST /orders/checkouts/{checkout_id}/pay`
+*   **說明:** 一次付清整筆結帳的所有待付款訂單（單一 SQL，全部成功或全部不變）。結帳中已被買家取消的訂單不收款。
+*   **認證:** `Bearer <access_token>`
+*   **成功回應:** `200 OK`（回傳結帳，各訂單 `status: paid`、`payment_status: completed`）
+*   **錯誤回應:**
+    *   `400 Bad Request` `"Payment deadline has passed"`：已超過付款期限，訂單即將被自動取消
+    *   `400 Bad Request` `"Order cannot be paid"`：沒有待付款的訂單（已付款或全部取消）
+    *   `404 Not Found`：結帳不存在或不是本人的
+
 ### 2. 取得我的訂單列表
 
 *   **Endpoint:** `GET /orders/`
@@ -517,6 +558,13 @@
     -H "Authorization: Bearer your_access_token"
     ```
 
+### 2a. 賣家的訂單列表
+
+*   **Endpoint:** `GET /orders/sold`
+*   **說明:** 賣家查看賣給自己的訂單（`seller_id` 為自己），新到舊。
+*   **認證:** `Bearer <access_token>`（角色需為 `SELLER`）
+*   **查詢參數:** `skip`（0–10,000）、`limit`（預設 20，最大 100）
+
 ### 3. 取得訂單詳情
 
 *   **Endpoint:** `GET /orders/{order_id}`
@@ -524,7 +572,7 @@
 *   **認證:** `Bearer <access_token>`
 *   **權限:**
     *   `BUYER`：只能查看自己的訂單
-    *   `SELLER`：只能查看包含自己商品的訂單
+    *   `SELLER`：只能查看自己的訂單（`seller_id` 為自己）；拆單前的跨賣家舊訂單，包含自己商品的賣家都能查看
     *   `ADMIN`：可查看所有訂單
 *   **成功回應 (Success Response):** `200 OK` (同建立訂單成功後的回應)
 *   **錯誤回應:** `404 Not Found`：訂單不存在**或**無權限查看（刻意不回 403，避免以訂單 id 探測訂單是否存在）
@@ -537,7 +585,9 @@
 ### 4. 模擬訂單付款
 
 *   **Endpoint:** `POST /orders/{order_id}/pay`
-*   **說明:** 模擬對一張訂單進行付款。只有訂單本人、狀態為 `pending` 且未超過 `payment_deadline` 時可付款。
+*   **說明:** 模擬付款。只有訂單本人、狀態為 `pending` 且未超過 `payment_deadline` 時可付款。
+    **會一次付清這筆訂單所屬結帳的所有待付款訂單**（同一次結帳只收一次款），回傳這筆訂單；
+    其他訂單的狀態請查 `GET /orders/checkouts/{checkout_id}`。這筆訂單已取消時回 `400`，不會替其他訂單付款。
 *   **認證:** `Bearer <access_token>`
 *   **成功回應 (Success Response):** `200 OK`（回傳更新後的訂單詳情：`status: paid`、`payment_status: completed`、`payment_deadline: null`）
 *   **錯誤回應:**
@@ -553,7 +603,7 @@
 ### 5. 取消訂單（買家）
 
 *   **Endpoint:** `POST /orders/{order_id}/cancel`
-*   **說明:** 買家取消自己的訂單，庫存立即歸還。
+*   **說明:** 買家取消自己的訂單，庫存立即歸還。只影響這一筆（這個賣家的）訂單，同一次結帳的其他訂單不受影響。
     *   `pending`（待付款）→ `cancelled`，`payment_status` 維持 `pending`
     *   `paid`（已付款、賣家尚未開始處理）→ `cancelled`，`payment_status` 變為 `refunded`（模擬退款）
     *   `processing` 之後賣家已開始處理，需聯絡賣家或管理員（`PUT /orders/{order_id}`）
@@ -578,7 +628,7 @@
 *   **說明:** 賣家或管理員推進訂單的出貨流程，或取消訂單。
 *   **認證:** `Bearer <access_token>` (使用者角色需為 `SELLER` 或 `ADMIN`)
 *   **權限:**
-    *   `SELLER`：只能更新「所有商品都屬於自己」的訂單；含其他賣家商品的訂單回 `403`，需由管理員處理
+    *   `SELLER`：只能更新自己的訂單（`seller_id` 為自己）；拆單前的跨賣家舊訂單回 `403`，需由管理員處理
     *   `ADMIN`：可更新所有訂單
 *   **允許的狀態轉換:**
 
@@ -601,7 +651,7 @@
 *   **成功回應 (Success Response):** `200 OK` (回傳更新後的訂單詳情)
 *   **錯誤回應:**
     *   `404 Not Found`：訂單不存在或無權限
-    *   `403 Forbidden`：訂單含有其他賣家的商品
+    *   `403 Forbidden`：拆單前的跨賣家舊訂單（`seller_id` 為 `null`）
     *   `409 Conflict`：不允許的狀態轉換，或訂單剛好被同時修改（請重新讀取後再試）
     *   `422 Unprocessable Entity`：帶了 `status` 以外的欄位（例如 `payment_status`、`notes`）
 *   **範例 cURL:**

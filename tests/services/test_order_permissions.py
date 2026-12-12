@@ -24,7 +24,9 @@ def user(uid, role):
 def order(status=OrderStatus.PAID, payment=PaymentStatus.COMPLETED, sellers=(SELLER,)):
     items = [SimpleNamespace(product_id=100 + i, quantity=2, product=SimpleNamespace(seller_id=s))
              for i, s in enumerate(sellers)]
-    return SimpleNamespace(id=1, buyer_id=BUYER, status=status, payment_status=payment,
+    # 拆單後每筆訂單只屬於一個賣家（seller_id）；跨賣家只會出現在拆單上線前的舊訂單（seller_id = None）
+    seller_id = sellers[0] if len(set(sellers)) == 1 else None
+    return SimpleNamespace(id=1, buyer_id=BUYER, status=status, payment_status=payment, seller_id=seller_id,
                            total_amount=Decimal("10"), order_items=items)
 
 
@@ -68,8 +70,23 @@ async def test_unrelated_seller_cannot_update(db):
     cas.assert_not_called()
 
 
+def test_seller_visibility_uses_order_seller_id():
+    """拆單後以 orders.seller_id 判斷：同一筆 checkout 的其他賣家看不到這筆訂單。"""
+    o = order(sellers=(SELLER,))
+    o.order_items[0].product.seller_id = OTHER_SELLER   # 即使明細資料不一致，也以訂單的 seller_id 為準
+    assert can_view_order(o, user(SELLER, UserRole.SELLER)) is True
+    assert can_view_order(o, user(OTHER_SELLER, UserRole.SELLER)) is False
+
+
+def test_legacy_mixed_order_visible_to_each_involved_seller():
+    o = order(sellers=(SELLER, OTHER_SELLER))
+    assert can_view_order(o, user(SELLER, UserRole.SELLER)) is True
+    assert can_view_order(o, user(OTHER_SELLER, UserRole.SELLER)) is True
+    assert can_view_order(o, user(12, UserRole.SELLER)) is False
+
+
 @pytest.mark.asyncio
-async def test_seller_cannot_update_mixed_seller_order(db):
+async def test_seller_cannot_update_legacy_mixed_seller_order(db):
     with patch("app.repositories.order.order_repo.get_order_with_items",
                return_value=order(sellers=(SELLER, OTHER_SELLER))), \
          patch("app.repositories.order.order_repo.compare_and_set_status", new_callable=AsyncMock) as cas:
@@ -80,7 +97,7 @@ async def test_seller_cannot_update_mixed_seller_order(db):
 
 
 @pytest.mark.asyncio
-async def test_admin_can_update_mixed_seller_order(db):
+async def test_admin_can_update_legacy_mixed_seller_order(db):
     o = order(sellers=(SELLER, OTHER_SELLER))
     with patch("app.repositories.order.order_repo.get_order_with_items", return_value=o), \
          patch("app.repositories.order.order_repo.compare_and_set_status", new_callable=AsyncMock, return_value=True):

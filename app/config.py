@@ -13,6 +13,7 @@ SECRET_FIELDS = (
     "JWT_SECRET_KEY",
     "DATABASE_WRITE_PASSWORD",
     "DATABASE_READ_PASSWORD",
+    "DATABASE_REPLICA_PASSWORD",
     "REDIS_PASSWORD",
     "REDIS_CACHE_PASSWORD",
 )
@@ -53,6 +54,22 @@ class Settings(BaseSettings):
     DATABASE_READ_PASSWORD: str
     DATABASE_READ_NAME: str = "ecommerce"
     DATABASE_READ_URI: Optional[str] = None
+
+    # 串流複寫的唯讀副本（docker/postgres/start-replica.sh）。未設定 DATABASE_REPLICA_HOST = 不使用副本，
+    # 所有讀取走主庫。只有能容忍落後的讀取（商品列表 / 搜尋）走副本，見 app/db_replica.py；
+    # 帳號密碼未設定時沿用 DATABASE_READ_*（副本是主庫的實體複本，帳號密碼相同）。
+    DATABASE_REPLICA_HOST: Optional[str] = None
+    DATABASE_REPLICA_PORT: int = 5432
+    DATABASE_REPLICA_USER: Optional[str] = None
+    DATABASE_REPLICA_PASSWORD: Optional[str] = None
+    DATABASE_REPLICA_NAME: str = "ecommerce"
+    # 每個 worker 每隔 REPLICA_CHECK_INTERVAL_SECONDS 探測一次副本；落後超過 REPLICA_MAX_LAG_SECONDS、
+    # 未在串流、探測失敗或逾時，就改走主庫，直到下一次探測正常。
+    # 列表快取另有 PRODUCT_LIST_CACHE_TTL，使用者看到的列表最多舊兩者相加。
+    REPLICA_MAX_LAG_SECONDS: float = 5.0
+    REPLICA_CHECK_INTERVAL_SECONDS: float = 1.0
+    # 副本上單一查詢的上限：副本卡住（或 PgBouncer 連不上副本而排隊）時快速失敗並改查主庫
+    REPLICA_QUERY_TIMEOUT_SECONDS: float = 2.0
     
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379

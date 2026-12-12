@@ -40,6 +40,10 @@ services:
       - DATABASE_READ_HOST=pgbouncer
       - DATABASE_READ_PORT=6432
       - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
+      # 唯讀副本（經 PgBouncer 的 ecommerce_replica）：只有商品列表 / 搜尋走它，落後或故障時自動改查主庫
+      - DATABASE_REPLICA_HOST=pgbouncer
+      - DATABASE_REPLICA_PORT=6432
+      - DATABASE_REPLICA_NAME=ecommerce_replica
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
       # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
@@ -79,6 +83,10 @@ services:
       - DATABASE_READ_HOST=pgbouncer
       - DATABASE_READ_PORT=6432
       - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
+      # 唯讀副本（經 PgBouncer 的 ecommerce_replica）：只有商品列表 / 搜尋走它，落後或故障時自動改查主庫
+      - DATABASE_REPLICA_HOST=pgbouncer
+      - DATABASE_REPLICA_PORT=6432
+      - DATABASE_REPLICA_NAME=ecommerce_replica
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
       # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
@@ -145,7 +153,7 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
-  # 連線池：app（每個 worker 一個 SQLAlchemy pool）→ PgBouncer → PostgreSQL 固定約 20 條連線。
+  # 連線池：app（每個 worker 一個 SQLAlchemy pool）→ PgBouncer → PostgreSQL 固定約 20 條連線（主庫與副本各自一組）。
   # 擴充 app 容器 / worker 不再受 PostgreSQL max_connections 限制（docker/pgbouncer/pgbouncer.ini）。
   pgbouncer:
     image: edoburu/pgbouncer:v1.26.1-p0
@@ -158,6 +166,7 @@ services:
       - pgbouncer_stats_password
     depends_on:
       - postgres_master
+      - postgres_replica
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -177,6 +186,13 @@ services:
       - log_min_duration_statement=200
       - -c
       - track_io_timing=on
+      # 連線認證改用版本控制中的檔案（含 replicator 的串流複寫規則），見 postgres/pg_hba.conf
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      # 複寫 slot 讓主庫保留副本還沒收到的 WAL；副本長時間停機時最多保留 2 GB，
+      # 超過就放棄該 slot（副本需重建），而不是塞滿主庫的磁碟
+      - -c
+      - max_slot_wal_keep_size=2GB
     environment:
       - POSTGRES_DB=ecommerce
       - POSTGRES_USER=postgres
@@ -186,8 +202,51 @@ services:
       - postgres_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     # 不發布 port：只有 ecommerce_network 內的服務（app、exporter）連得到。
     # 本機開發需要直連時疊加 docker-compose.dev.yml（只綁 127.0.0.1）。
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 串流複寫的唯讀副本（hot standby）。第一次啟動時從主庫 pg_basebackup，之後以實體複寫 slot 持續串流
+  # （postgres/start-replica.sh）。app 只把能容忍落後的讀取（商品列表 / 搜尋）經 PgBouncer 的
+  # ecommerce_replica 送來這裡；副本停機或落後超過 REPLICA_MAX_LAG_SECONDS 時自動改查主庫（app/db_replica.py）。
+  postgres_replica:
+    image: postgres:15
+    entrypoint: ["sh", "/usr/local/bin/start-replica.sh"]
+    # 與主庫相同的 extension 與記錄設定；standby 的 max_connections 等不得小於主庫
+    command:
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      - -c
+      - log_min_duration_statement=200
+      - -c
+      - track_io_timing=on
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
+      - -c
+      - hot_standby=on
+      # 副本把「正在讀的列」回報給主庫，主庫的 VACUUM 不會清掉它們：
+      # 避免副本上的查詢因 recovery 衝突被取消（代價是長查詢會延後主庫清理；列表查詢都是毫秒級）
+      - -c
+      - hot_standby_feedback=on
+    environment:
+      - PRIMARY_HOST=postgres_master
+      - REPLICATION_SLOT=replica1
+    secrets:
+      # postgres_password：啟動時以超級使用者確保主庫上的 replicator 帳號與 slot
+      - postgres_password
+      - replication_password
+    volumes:
+      - postgres_replica_data:/var/lib/postgresql/data
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./postgres/start-replica.sh:/usr/local/bin/start-replica.sh:ro
+    depends_on:
+      - postgres_master
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -247,9 +306,12 @@ secrets:
     file: ./secrets/pgbouncer_stats_password
   redis_admin_password:
     file: ./secrets/redis_admin_password
+  replication_password:
+    file: ./secrets/replication_password
 
 volumes:
   postgres_data:
+  postgres_replica_data:
   redis_data:
 
 networks:

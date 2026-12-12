@@ -1361,6 +1361,121 @@ COMMIT;
 - Alloy 掛載的 `/var/lib/docker/containers` 也有各容器的設定檔（含環境變數）。本專案的機密都走 Docker secrets，環境變數裡只有檔案路徑。
 - L1 快取的 User 物件會被同一個 worker 的多個請求共用，呼叫端不可修改它。
 
+### 7.23 混合賣家訂單拆單、唯讀副本
+
+#### 拆單（checkout → 每個賣家一筆訂單）
+
+**問題**：一次結帳只產生一筆訂單，購物車含多個賣家的商品時，這筆訂單由多個賣家共有：
+- 賣家無法各自出貨 / 取消。先前只能限制「只有所有商品都屬於自己的賣家能改狀態」，跨賣家訂單只能由管理員處理。
+- 一個賣家缺貨取消，整筆（含其他賣家的商品）一起取消、一起退款。
+- 賣家查看訂單要先 join `order_items → products` 才知道是不是自己的。
+
+**做法**
+- 新表 `checkouts`（一次結帳：買家、總金額、地址、Idempotency-Key），`orders` 加上 `checkout_id`（NOT NULL）與 `seller_id`。
+- 下單時依 `product.seller_id` 分組，每個賣家一筆訂單，同一個交易內建立。任一賣家庫存不足，整筆結帳失敗。
+- SQL 數：一次 flush 寫入結帳、所有訂單（multi-row INSERT）、所有明細，固定 **6 條**（7.13 為 5 條，多一條 INSERT checkouts），與賣家數、品項數無關。
+  實測 4 個賣家、5 個品項：BEGIN、DELETE 購物車、SELECT … FOR UPDATE、UPDATE 庫存、INSERT checkouts、INSERT orders、INSERT order_items、COMMIT，
+  加上帶 Idempotency-Key 時的 1 條查詢。
+- 付款以結帳為單位：一條 `UPDATE orders … WHERE checkout_id = ? AND status = 'pending' AND created_at > now() - 期限 RETURNING id`。
+  已被買家取消的賣家訂單不會被收款。
+- 權限：賣家只看 / 只改 `seller_id` 為自己的訂單（直接比對欄位，不再 join）；新增 `GET /orders/sold`。
+- 冪等：Idempotency-Key 改存在結帳上，重送回傳同一筆結帳與其下所有訂單。
+
+**Migration 0008**（線上資料 101,319 筆訂單，6.3 秒）
+- 每筆既有訂單建立一筆 1:1 的結帳（id 相同、`CHK-` + 原編號），並回填 `seller_id`：只有單一賣家的訂單填該賣家，跨賣家舊訂單為 NULL（實測 1 筆）。
+- 外鍵以 `NOT VALID` 加入再 `VALIDATE`，索引以 `CREATE INDEX CONCURRENTLY` 建立，避免長時間鎖表。
+- 驗證：101,319 筆訂單都有結帳、`checkout_id = id`；外鍵驗證通過、索引皆有效。
+
+**端到端驗證**（19 項全部通過）
+- 3 個賣家的結帳 → 3 筆訂單，金額 130 / 100 / 21，結帳總額 251。
+- 同一個 Idempotency-Key 重送回傳同一筆結帳；其他買家查詢回 404。
+- 賣家看得到自己的訂單，看不到同一次結帳中其他賣家的訂單（404）；`/orders/sold` 只列出自己的。
+- 一次付款付清 3 筆；再付一次回 400。賣家可以處理自己的訂單，碰不到別人的（404）。
+- 買家取消賣家 2 已付款的訂單 → 退款；其他兩筆不受影響，只有賣家 2 的庫存歸還。
+
+**並發一致性**：100 組「付整筆結帳」與「取消其中一筆」同時送出：
+- 56 組先取消（該筆不收款）、37 組先付款後取消（標記退款）、7 組取消回 409（請重試）。
+- 庫存精確對帳，沒有任何「已取消卻收款」的訂單。
+
+#### 唯讀副本（read replica）
+
+**架構**
+- `postgres_replica`：串流複寫的 hot standby。第一次啟動自動 `pg_basebackup`（10 萬商品 + 10 萬訂單約 3 秒），以實體複寫 slot 持續串流。
+- PgBouncer 新增 `ecommerce_replica` 資料庫，app 另一個 engine / pool 連它。
+- 只有商品列表 / 搜尋走副本（`replica_read`）。購物車、訂單、登入、商品詳情維持主庫，避免 read-your-writes 問題與快取回填舊資料。
+
+**落後判斷**：第一版以 `now() - pg_last_xact_replay_timestamp()` 計算落後，實測會嚴重高估：
+主庫閒置 70 秒後的第一筆 UPDATE，副本其實只慢幾毫秒，卻被算成 **70.7 秒**，立即判定不可用。
+改為取兩個上界中較小者：
+1. 距最後重播交易的時間；
+2. 連續觀察到「沒追上」的時間 + 1 個探測間隔。
+
+| 情境 | 1 | 2 | 結果 |
+|---|---|---|---|
+| 主庫閒置後的第一筆寫入 | 70 秒（高估） | 1 秒 | 1 秒，不誤判 |
+| 持續大量寫入（每一瞬間都差一點） | 毫秒級 | 持續累積（高估） | 毫秒級，不誤判 |
+| 重播真的卡住 | 增加 | 增加 | 正確判定 |
+
+實測暫停副本重播（`pg_wal_replay_pause()`）並持續寫入：落後依序 2 → 3 → 5 秒，第 5 秒切到主庫；恢復重播後 1 秒內切回副本。
+
+**故障切換**（20 並發持續搜尋，第 10 秒 `docker kill` 副本，第 28 秒重新啟動）
+- 17,654 個請求，**0 失敗**。kill 後 52 ms 偵測到（在副本上失敗的查詢當場改到主庫重跑），副本啟動 14 秒後自動切回。
+- 第一次測試有 2 個 500，查明是 fallback 到主庫時，用到了先前重啟 PgBouncer 留下的失效連線（`pool_pre_ping` 關閉時的已知行為，見 7.20），與副本無關；重測 0 失敗。
+
+**A/B**（4 核心單機，主庫與副本在同一台；60 users，30 秒 × 2 輪，交錯執行；off = 停掉副本，app 自動改查主庫）
+
+純搜尋（50 users）：
+
+| | 搜尋 RPS | 主庫 CPU | 副本 CPU |
+|---|---|---|---|
+| 副本 on | 1,176 / 1,254 | 0% | 65–66% |
+| 副本 off | 1,159 / 1,153 | 62–63% | — |
+
+- 吞吐只多 1–9%：瓶頸是 app CPU（2 個容器各約 115%），不是資料庫。
+
+搜尋 + 下單同時進行（各 30 users）：
+
+| | 下單 RPS | 下單 p95 / p99 | 搜尋 RPS | 搜尋 p95 | 主庫 CPU |
+|---|---|---|---|---|---|
+| 副本 on | 68.7 / 71.2 | 270–280 / 350–390 ms | 669 / 678 | 79–82 ms | 31% |
+| 副本 off | 58.9 / 56.7 | 420–500 / 660–720 ms | 518 / 578 | 120 ms | 79–84% |
+
+- 副本真正的價值是**隔離**：搜尋不再和下單交易搶主庫 CPU。下單 RPS 增加 20%、p99 下降約 47%，搜尋 RPS 增加 21%。
+- 同一台機器上兩個 PostgreSQL 共用 4 核心；副本放在另一台主機時效果會更大。
+
+**監控與告警**
+- 指標：`db_replica_healthy`（livemin）、`db_replica_lag_seconds`（livemax）、`db_replica_reads_total{target=replica|primary_unhealthy|primary_error}`；
+  `db_pool_connections_in_use` 加上 `pool` label。
+- 副本 exporter：`role` label 區分主庫 / 副本。
+- 告警：`PostgresReplicaDown`、`PostgresReplicaNotServing`、`ReplicationSlotInactive`、`ReplicationSlotWalRetainedHigh`；
+  Alertmanager 以 `PostgresReplicaDown` 抑制另外兩條。
+- 實測停掉副本 150 秒：
+  - `PostgresReplicaDown` firing。
+  - `PostgresReplicaNotServing` 被抑制（suppressed）。
+  - `ReplicationSlotInactive` 為 pending（for 5m）。
+  - 恢復後全部 inactive。
+- 驗證時發現並修正：order_expirer 也載入 metrics 模組，單程序模式下未設值的 `db_replica_healthy` 輸出 0，
+  讓 `PostgresReplicaNotServing` 在副本正常時誤觸發；告警與 dashboard 改為只看 `job="app"`。
+
+**安全**
+- `replicator` 只有 REPLICATION 權限。pg_hba 只允許它從網路建立 replication 連線。
+- 副本的 `primary_conninfo` 不含密碼（由 `~/.pgpass` 提供，0600）。
+- bootstrap 時 `ALTER ROLE … PASSWORD` 的 session 關閉 `pg_stat_statements.track_utility` 與語句 log，明文密碼不會留在統計或 log 中。
+- 驗證方式：在主庫的 `pg_stat_statements` 與 log 中搜尋密碼，皆無結果。
+
+**測試**：單元測試 277 passed（7.22 為 259）。新增項目：
+- 拆單 / 付款 / 權限相關 6 項（另更新既有的下單、冪等、權限測試以符合新格式）。
+- 副本相關 12 項：
+  - 健康規則：未串流、promote、探測失敗、逾時。
+  - 落後估計的兩種高估情境，以及真的卡住的情境。
+  - 副本失敗後改查主庫並標記不可用。
+  - 程式錯誤不重試；SQL 錯誤在主庫照樣拋出。
+
+**已知限制**
+- 單一副本、無自動 failover：主庫故障時寫入中斷，需手動 promote 副本並修改 PgBouncer 設定。
+- 副本長時間停機超過 `max_slot_wal_keep_size`（2 GB）時 slot 失效，需重建副本。
+- `POST /orders/` 回應格式改變，屬於不相容變更，client 需同步更新。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：

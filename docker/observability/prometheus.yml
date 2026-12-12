@@ -23,6 +23,9 @@ scrape_configs:
   - job_name: postgres
     static_configs:
       - targets: ["postgres_exporter:9187"]
+        labels: {role: primary}
+      - targets: ["postgres_replica_exporter:9187"]
+        labels: {role: replica}
 
   - job_name: alertmanager
     static_configs:

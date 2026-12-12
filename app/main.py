@@ -11,7 +11,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.config import get_settings
-from app.database import ReadSessionLocal, engine, redis_cache_client, redis_client
+from app.database import ReadSessionLocal, engine, redis_cache_client, redis_client, replica_engine
+from app.db_replica import replica_monitor
 from app.observability.db import instrument_engine
 from app.observability.log import setup_logging
 from app.observability.metrics import DB_POOL_TIMEOUTS, render as render_metrics
@@ -23,6 +24,8 @@ setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
 logger = logging.getLogger("app")
 
 instrument_engine(engine)
+if replica_engine is not None:
+    instrument_engine(replica_engine, pool="replica")
 
 
 # 在資料庫層設定（ALTER DATABASE … SET）的參數與其 migration
@@ -56,8 +59,10 @@ async def lifespan(app: FastAPI):
     """應用程式生命週期管理"""
     logger.info("Starting %s %s", settings.APP_NAME, settings.APP_VERSION)
     await _check_database_settings()
+    replica_monitor.start()
     yield
     logger.info("Shutting down")
+    await replica_monitor.stop()
     await engine.dispose()
     await redis_client.aclose()
     if redis_cache_client is not redis_client:
@@ -155,6 +160,9 @@ async def readiness_check():
         except Exception as exc:  # 探測失敗（含逾時）一律視為不可用
             checks[name] = f"error: {type(exc).__name__}"
     ready = all(v == "ok" for v in checks.values())
+    # 副本不影響 readiness：不可用時讀取自動改走主庫，服務仍正常
+    if replica_monitor.enabled:
+        checks["replica"] = "ok" if replica_monitor.usable() else f"degraded: {replica_monitor.reason}"
     if not ready:
         logger.warning("Readiness check failed", extra={"fields": {"checks": checks}})
     return JSONResponse(status_code=200 if ready else 503,

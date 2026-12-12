@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.dependencies.auth import get_current_user, require_seller
 from app.routing import CommitBeforeResponseRoute
 from app.database import get_write_db, get_read_db
+from app.db_replica import replica_read
 from app.repositories.product import product_repo
 from app.schemas.product import Product, ProductCreate, ProductUpdate
 from app.schemas.user import User
@@ -49,10 +50,12 @@ async def get_products(
     limit: int = Query(default=20, ge=1, le=100),
     category: Optional[str] = Query(default=None, max_length=100),
     search: Optional[str] = Query(default=None, max_length=100),
-    db: AsyncSession = Depends(get_read_db)
 ):
     """
     取得商品列表（分頁、分類過濾、搜尋），依 id 遞增排序。
+
+    資料可能落後最多 PRODUCT_LIST_CACHE_TTL + REPLICA_MAX_LAG_SECONDS 秒（快取 + 唯讀副本）；
+    購物車與結帳一律以主庫為準。
 
     分頁：第一頁不帶 cursor；回應若有 X-Next-Cursor（與 Link rel="next"），帶入它取下一頁，
     沒有該 header 表示已到最後一頁。cursor 與 skip 不可同時使用。
@@ -66,12 +69,16 @@ async def get_products(
         except ValueError:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid cursor")
 
-    async def load():
+    async def query(db: AsyncSession):
         products = await product_repo.get_active_products(
             db, skip=skip, limit=limit, category=category, search=search, after_id=after_id
         )
         nxt = encode_cursor(products[-1].id) if len(products) == limit else None
         return _product_list_adapter.dump_json(products), nxt
+
+    async def load():
+        # 列表可容忍落後（本來就有不主動失效的快取）：走唯讀副本，副本不可用時自動改查主庫
+        return await replica_read(query)
 
     if search:
         # 搜尋字串組合無限，命中率低，不快取
@@ -93,7 +100,11 @@ async def get_product(
     product_id: int = Path(ge=1, le=2**63 - 1),
     db: AsyncSession = Depends(get_read_db)
 ):
-    """取得單一商品詳情（快取，見 app/services/product_cache.py）"""
+    """
+    取得單一商品詳情（快取，見 app/services/product_cache.py）。
+
+    刻意查主庫而不是副本：寫入後會主動刪快取，刪除後的回填若讀到落後的副本，舊資料會被寫回快取留到 TTL。
+    """
     async def load():
         product = await product_repo.get(db, id=product_id)
         if not product or not product.is_active:
