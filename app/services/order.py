@@ -1,5 +1,8 @@
+import logging
 from datetime import timedelta
 from decimal import Decimal
+from typing import Optional, Tuple
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 from fastapi import HTTPException, status
@@ -9,7 +12,7 @@ from app.repositories.product import product_repo
 from app.models.order import OrderStatus, PaymentStatus
 from app.models.user import UserRole
 from app.config import get_settings
-from app.observability.metrics import ORDER_TRANSITIONS
+from app.observability.metrics import IDEMPOTENT_REPLAYS, ORDER_TRANSITIONS
 from app.schemas.order import Order, OrderCreate
 from app.schemas.user import User
 
@@ -23,6 +26,11 @@ STAFF_TRANSITIONS = {
     OrderStatus.PENDING: {OrderStatus.CANCELLED},
     # DELIVERED、CANCELLED 為終止狀態
 }
+
+# 買家可自行取消的狀態：賣家開始處理（processing）之後，需聯絡賣家或管理員
+BUYER_CANCELLABLE = {OrderStatus.PENDING, OrderStatus.PAID}
+
+logger = logging.getLogger(__name__)
 
 
 def _not_found() -> HTTPException:
@@ -43,12 +51,65 @@ def can_view_order(order, user: User) -> bool:
     return order.buyer_id == user.id
 
 
+def _check_same_request(order, order_in: OrderCreate) -> None:
+    # 同一個 key 只能代表同一個請求；內容不同代表 client 重用了 key，不能回傳別張訂單
+    if order.shipping_address != order_in.shipping_address or order.notes != order_in.notes:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Idempotency-Key was already used with a different request"
+        )
+
+
 class OrderService:
+    @staticmethod
+    async def place_order(
+        db: AsyncSession,
+        user_id: int,
+        order_in: OrderCreate,
+        idempotency_key: Optional[str] = None,
+    ) -> Tuple[Order, bool]:
+        """
+        下單入口，回傳 (訂單, 是否為重送)。
+
+        帶 Idempotency-Key 時，同一買家同一個 key 只會建立一筆訂單；重送回傳第一次建立的訂單（目前狀態）。
+        key 與訂單在同一筆交易寫入（orders.idempotency_key + 唯一索引），沒有「訂單已 commit、key 卻沒記錄」的空窗。
+
+        - 依序重送：先以 key 查詢，找到就直接回傳（+1 條 SQL，只在帶 key 時）。
+        - 並發重送：兩個請求都查不到，後到者會卡在購物車列鎖上；先到者 commit 後，
+          後到者取不到購物車項目（400 Cart is empty）或寫入時撞到唯一索引。
+          這兩種失敗都先 rollback，再以 key 查一次：找到就回傳那筆訂單，否則照原錯誤回應。
+        """
+        if idempotency_key is None:
+            return await OrderService.create_order_from_cart(db, user_id, order_in), False
+
+        existing = await order_repo.get_by_idempotency_key(db, user_id, idempotency_key)
+        if existing is not None:
+            _check_same_request(existing, order_in)
+            IDEMPOTENT_REPLAYS.labels("sequential").inc()
+            return existing, True
+
+        try:
+            order = await OrderService.create_order_from_cart(
+                db, user_id, order_in, idempotency_key=idempotency_key)
+        except (HTTPException, IntegrityError) as exc:
+            # 失敗的交易可能已扣庫存或刪購物車：必須先 rollback，才能在新交易中查詢並安全地回傳 200
+            await db.rollback()
+            existing = await order_repo.get_by_idempotency_key(db, user_id, idempotency_key)
+            if existing is None:
+                raise
+            _check_same_request(existing, order_in)
+            IDEMPOTENT_REPLAYS.labels("concurrent").inc()
+            logger.info("Idempotent replay after concurrent request: order_id=%s (%s)",
+                        existing.id, type(exc).__name__)
+            return existing, True
+        return order, False
+
     @staticmethod
     async def create_order_from_cart(
         db: AsyncSession,
         user_id: int,
-        order_in: OrderCreate
+        order_in: OrderCreate,
+        idempotency_key: Optional[str] = None,
     ) -> Order:
         """
         從購物車建立訂單。固定 5 條 SQL，與商品種類數無關（原本 10 + N 條）：
@@ -115,7 +176,8 @@ class OrderService:
             "status": OrderStatus.PENDING,
             "payment_status": PaymentStatus.PENDING,
             "shipping_address": order_in.shipping_address,
-            "notes": order_in.notes
+            "notes": order_in.notes,
+            "idempotency_key": idempotency_key,
         }
         return await order_repo.create_order_with_items(db, order_data, order_items_data, products)
 
@@ -150,6 +212,53 @@ class OrderService:
             )
         ORDER_TRANSITIONS.labels(OrderStatus.PENDING.value, OrderStatus.PAID.value).inc()
         
+        return await order_repo.get_order_with_items(db, order_id)
+
+    @staticmethod
+    async def cancel_by_buyer(db: AsyncSession, order_id: int, user_id: int) -> Order:
+        """
+        買家取消自己的訂單。
+
+        - 待付款（pending）→ cancelled；已付款（paid）→ cancelled，付款狀態改為 refunded（模擬退款）。
+        - 賣家已開始處理（processing 之後）或已取消 → 409。
+        - 以 compare-and-set 更新狀態：與付款、逾時取消、賣家操作同時發生時，只有一方成功，
+          庫存只會歸還一次；狀態剛好被別人改掉時回 409，client 重新整理後再決定。
+        """
+        order = await order_repo.get_order_with_items(db, order_id)
+        if not order or order.buyer_id != user_id:
+            raise _not_found()
+
+        current = order.status
+        if current == OrderStatus.CANCELLED:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Order is already cancelled")
+        if current not in BUYER_CANCELLABLE:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Order cannot be cancelled in status '{current.value}'; please contact the seller"
+            )
+
+        new_payment_status = None
+        if current == OrderStatus.PAID and order.payment_status == PaymentStatus.COMPLETED:
+            new_payment_status = PaymentStatus.REFUNDED
+
+        changed = await order_repo.compare_and_set_status(
+            db, order_id,
+            expected_status=current,
+            new_status=OrderStatus.CANCELLED,
+            new_payment_status=new_payment_status,
+        )
+        if not changed:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Order was modified concurrently, please retry"
+            )
+        ORDER_TRANSITIONS.labels(current.value, OrderStatus.CANCELLED.value).inc()
+
+        quantities = {}
+        for item in order.order_items:
+            quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
+        await product_repo.increase_stock_bulk(db, quantities)
+
         return await order_repo.get_order_with_items(db, order_id)
 
     @staticmethod

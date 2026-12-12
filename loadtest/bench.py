@@ -1,5 +1,5 @@
 """Per-endpoint saturation benchmark. Select class(es) on CLI."""
-import itertools, random, json, os
+import itertools, random, json, os, uuid
 from locust import FastHttpUser, task, constant, between
 
 TOKENS = json.load(open(os.environ.get("BENCH_TOKENS", os.path.join(os.path.dirname(__file__), "tokens.json"))))
@@ -50,6 +50,7 @@ class OrderCreate(FastHttpUser):
     逾時取消 job 會在 30 分鐘後歸還這些未付款訂單佔用的庫存。"""
     wait_time = constant(0)
     ITEMS = int(os.environ.get("BENCH_ORDER_ITEMS", "3"))
+    IDEMPOTENCY = os.environ.get("BENCH_IDEMPOTENCY", "0") == "1"  # 每次下單帶新的 Idempotency-Key
     def on_start(self):
         self.h = {"Authorization": f"Bearer {TOKENS[next(_order_tokens) % len(TOKENS)]}"}
         self.client.delete("/api/v1/cart/", headers=self.h, name="/cart/ clear")
@@ -57,7 +58,8 @@ class OrderCreate(FastHttpUser):
     def t(self):
         for pid in random.sample(range(1000, 100001), self.ITEMS):
             self.client.post("/api/v1/cart/items", json={"product_id": pid, "quantity": 1}, headers=self.h, name="/cart/items")
-        self.client.post("/api/v1/orders/", json={"shipping_address": "Taipei"}, headers=self.h, name="/orders/ create")
+        h = {**self.h, "Idempotency-Key": uuid.uuid4().hex} if self.IDEMPOTENCY else self.h
+        self.client.post("/api/v1/orders/", json={"shipping_address": "Taipei"}, headers=h, name="/orders/ create")
 
 class Login(FastHttpUser):
     wait_time = constant(0)

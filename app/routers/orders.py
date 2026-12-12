@@ -1,5 +1,5 @@
-from typing import List
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from typing import List, Optional
+from fastapi import APIRouter, Depends, Header, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from app import ratelimit
 from app.dependencies.auth import get_current_user, require_seller_or_admin
@@ -16,11 +16,20 @@ router = APIRouter(prefix="/orders", tags=["訂單"], route_class=CommitBeforeRe
 @router.post("/", response_model=Order, dependencies=[ratelimit.limit_per_user(ratelimit.ORDER_CREATE_PER_USER)])
 async def create_order(
     order_in: OrderCreate,
+    response: Response,
+    idempotency_key: Optional[str] = Header(
+        default=None, alias="Idempotency-Key", min_length=1, max_length=64,
+        pattern=r"^[A-Za-z0-9._:-]+$",
+        description="建議每次結帳產生一個 UUID；重送同一個 key 會回傳同一筆訂單，不會重複下單",
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_write_db)
 ):
     """從購物車建立訂單"""
-    return await order_service.create_order_from_cart(db, current_user.id, order_in)
+    order, replayed = await order_service.place_order(db, current_user.id, order_in, idempotency_key)
+    if replayed:
+        response.headers["Idempotent-Replayed"] = "true"
+    return order
 
 
 @router.get("/", response_model=List[Order])
@@ -52,6 +61,18 @@ async def pay_order(
 ):
     """模擬訂單付款"""
     return await order_service.simulate_payment(db, order_id, current_user.id)
+
+
+@router.post("/{order_id}/cancel", response_model=Order)
+async def cancel_order(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_write_db)
+):
+    """
+    買家取消自己的訂單：待付款或已付款（尚未開始處理）可取消，已付款者標記退款；庫存立即歸還。
+    """
+    return await order_service.cancel_by_buyer(db, order_id, current_user.id)
 
 
 @router.put("/{order_id}", response_model=Order)

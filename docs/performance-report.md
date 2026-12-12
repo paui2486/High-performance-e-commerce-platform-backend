@@ -215,7 +215,7 @@ if not await run_in_threadpool(verify_password, password, user.hashed_password):
 ### Phase 3：高流量場景（秒殺 / 大促）
 
 - **庫存預扣放 Redis**：Lua script 原子 `DECR`，成功者進入 queue（Redis Stream / Kafka），由 worker 非同步落庫建單；DB 只承受平穩寫入。
-- 下單 API 加 **Idempotency-Key**，避免使用者重送造成重複訂單。
+- ~~下單 API 加 **Idempotency-Key**，避免使用者重送造成重複訂單~~ → 已完成，見 7.16。
 - 觀測性：Prometheus + Grafana（`prometheus-fastapi-instrumentator`）、`pg_stat_statements`、OpenTelemetry tracing，取代 `print` 日誌；設定 p99 latency 與 error rate SLO。
 
 ## 6. Phase 1 修正後結果（2026-12-11 重測）
@@ -793,6 +793,56 @@ COMMIT;
 | 混合 800 users | 787 / 789 RPS，p95 27 / 25 ms | 788 / 788 RPS，p95 30 / 23 ms |
 
   差異都在雜訊範圍內。Docker daemon 剛重啟後的第一次測量比平常低約 10%，新舊版都一樣，屬於冷啟動造成。
+
+### 7.16 下單 Idempotency-Key、買家取消訂單
+
+**問題**
+1. **重複下單**：使用者連點兩次，或 client 逾時後自動重試，伺服器無法判斷是不是同一次結帳。目前第二次通常剛好因為購物車已空而回 400，但第一次成功的回應已遺失，使用者會以為下單失敗；若購物車在兩次之間有其他商品，就會變成兩張訂單。
+2. **買家無法取消**：`PUT /orders/{id}` 只開放賣家與管理員。買家下錯單只能等 30 分鐘逾時，期間庫存一直被佔住。
+
+**Idempotency-Key 設計**
+- key 存在 `orders.idempotency_key`，並建立 `(buyer_id, idempotency_key)` 部分唯一索引（`WHERE idempotency_key IS NOT NULL`）。
+- **為什麼不放 Redis**：key 和訂單在同一筆交易寫入，沒有「訂單已 commit、key 還沒記錄」的空窗（app 剛好在 commit 後當機也不會重複下單）。也不會再增加狀態 Redis（noeviction）的記憶體。
+- 流程：
+  1. 先以 key 查詢，找到就回傳既有訂單（依序重送）。
+  2. 查不到才走原本的 5 條 SQL 下單。
+  3. **並發重送**：後到者會卡在購物車列鎖上，先到者 commit 後，後到者取不到購物車項目（400），或寫入時撞到唯一索引。這兩種失敗都先 **rollback**（已扣的庫存、已刪的購物車全部恢復），再以 key 查一次：找到就回傳該訂單，否則照原本的錯誤回應。
+- 同一個 key 搭配不同的地址或備註 → 422（依 IETF Idempotency-Key 草案）。
+- 重送回應帶 `Idempotent-Replayed: true`；新增 metric `order_idempotent_replays_total{kind="sequential|concurrent"}`。
+- migration 0004：新增 nullable 欄位只改 catalog；唯一索引以 `CONCURRENTLY` 建立，不阻擋下單。
+
+**買家取消設計**
+- 新增 `POST /orders/{id}/cancel`：`pending` → `cancelled`；`paid` → `cancelled` + `refunded`。`processing` 之後回 409，請買家聯絡賣家。
+- 以 compare-and-set 更新狀態：與付款、逾時取消 job、賣家操作同時發生時只有一方成功，庫存只歸還一次。
+- 新增 `increase_stock_bulk`：依 id 排序鎖定商品後，以一條 `UPDATE … FROM (VALUES …)` 歸還。上鎖順序與下單、逾時取消一致，避免 deadlock。
+
+**驗證**
+
+| 情境 | 結果 |
+|---|---|
+| 依序重送 3 次 | 同一筆訂單，DB 1 筆；後 2 次帶 `Idempotent-Replayed: true`；庫存只扣一次 |
+| 同一個 key 同時送 20 次 × 10 輪 | 10/10 輪：200 次全部回 200、同一張訂單、DB 1 筆、庫存只扣一次；其中 93 次走「並發」路徑 |
+| 撞唯一索引（另一筆交易持有同 key 未 commit 2 秒） | 等待 1.6 秒後回傳先到者的訂單；本次購物車的商品 31 庫存未被扣，購物車完整保留 |
+| key 重用、內容不同 | 422 |
+| key 格式錯誤（65 字元、含空白、空字串、中文） | 422 |
+| 不帶 key | 行為不變（第二次 400 Cart is empty） |
+| 取消待付款 / 已付款 | 200；`pending` / `refunded`；庫存精確歸還 |
+| 再取消一次、processing / shipped / delivered | 409；庫存不變 |
+| 取消別人的訂單、不存在的訂單 | 都是 404（無法探測）；別人訂單狀態不變 |
+| 取消 vs 付款同時送出（3 輪 × 200 筆，順序隨機） | 只出現 3 種合法結果：先付款再取消（cancelled / refunded）、付款贏（paid，取消 409）、取消贏（cancelled，付款 400）；不合法組合 0；庫存差異 0 |
+| 取消 vs 3 個 expirer 同時掃（3 輪 × 200 筆已逾期訂單） | 每筆恰好被取消一次（例：買家 118 + expirer 82）；庫存完整歸還；deadlock 0 |
+| 下單吞吐（50 users × 30 秒，新舊版交錯 2 輪） | 舊版 136 / 130 orders/s；新版不帶 key 130 / 135；新版帶 key 136 / 138（雜訊範圍）。SQL：不帶 key 5 條、帶 key 6 條 |
+| 搶購（150 帳號搶庫存 500） | 恰好售出 500，0 超賣 |
+| 單元測試 | 147 passed（新增 23 項） |
+
+**成本**
+- 帶 key 的下單多 1 條走唯一索引的查詢 SQL。
+- 索引大小：8,286 筆帶 key 的訂單約 584 kB；不帶 key 的訂單不進索引。
+- 取消一筆訂單共 9 條 SQL：讀取訂單 3 + CAS 1 + 鎖商品 1 + 歸還 1 + 重新讀取回應 3。取消不是熱路徑，沒有再壓縮。
+
+**部署注意**
+- 先執行 `alembic upgrade head`，再更新 app。舊版 app 不讀寫新欄位，可以和新 schema 並存。
+- key 永久保留在訂單上，不會過期；client 每次結帳都應產生新的 key。
 
 ## 8. 驗收指標（建議）
 

@@ -408,6 +408,15 @@
 *   **付款期限:** 訂單須在建立後 `ORDER_PAYMENT_TIMEOUT_MINUTES`（預設 30 分鐘）內付款，期限見回應的 `payment_deadline`。
     逾時未付款的訂單會被背景 job 自動取消（`status: cancelled`、`payment_status: failed`）並歸還庫存。
 *   **認證:** `Bearer <access_token>`
+*   **Header（建議）:** `Idempotency-Key: <每次結帳產生的唯一值，例如 UUID>`
+    *   1–64 字元，只能包含英數字與 `. _ : -`；格式不符回 `422`。
+    *   同一使用者以同一個 key 重送（使用者連點、網路逾時後 client 自動重試）**只會建立一筆訂單**：
+        重送會回 `200` 與第一次建立的訂單（目前狀態，例如已付款就是 `paid`），並帶 response header `Idempotent-Replayed: true`。
+    *   同時送達的重送也安全：後到的請求會等先到者完成後回傳同一筆訂單，不會扣兩次庫存。
+    *   同一個 key 搭配不同的 `shipping_address` / `notes` → `422` `"Idempotency-Key was already used with a different request"`。
+    *   key 永久對應該訂單，不會過期；不同使用者的 key 互不影響。
+    *   不帶 header 時行為與先前相同（每次請求都是新的下單）。
+    *   client 建議：進入結帳頁時產生 key，**重試沿用同一個 key**；下單成功、或使用者修改購物車後再產生新的 key。
 *   **請求主體 (Request Body):** `application/json`
     ```json
     {
@@ -448,12 +457,14 @@
     *   `400 Bad Request` `"Product '<name>' is no longer available"`：商品在結帳處理過程中剛好被下架（罕見），重試即可
     *   `400 Bad Request` `"Insufficient stock for product '<name>'"`：庫存不足（在商品列鎖定後判斷，結果即為最終結果）
     *   `409 Conflict` `"Stock changed while placing the order, please retry"`：防禦性檢查，正常不會發生
+    *   `422 Unprocessable Entity`：`Idempotency-Key` 格式不符，或同一個 key 搭配了不同的請求內容
     *   任何錯誤都不會修改購物車與庫存（整筆交易 rollback）。下單成功時，購物車中進入訂單的商品會被移除；
         已下架的商品、下單期間並發加入的其他商品會留在購物車。
 *   **範例 cURL:**
     ```bash
     curl -X POST "http://your-domain.com/orders/" \
     -H "Authorization: Bearer your_access_token" \
+    -H "Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000" \
     -H "Content-Type: application/json" \
     -d '{"shipping_address": "123 Example St, City"}'
     ```
@@ -498,7 +509,7 @@
 *   **成功回應 (Success Response):** `200 OK`（回傳更新後的訂單詳情：`status: paid`、`payment_status: completed`、`payment_deadline: null`）
 *   **錯誤回應:**
     *   `400 Bad Request` `"Payment deadline has passed"`：已超過付款期限（以資料庫時間判斷），訂單即將被自動取消
-    *   `400 Bad Request` `"Order cannot be paid"`：訂單已付款、已取消（含逾時自動取消）
+    *   `400 Bad Request` `"Order cannot be paid"`：訂單已付款、已取消（含逾時自動取消、買家取消）
     *   `404 Not Found`：訂單不存在或不是本人的訂單
 *   **範例 cURL:**
     ```bash
@@ -506,7 +517,29 @@
     -H "Authorization: Bearer your_access_token"
     ```
 
-### 5. 更新訂單狀態 (需要賣家或管理員權限)
+### 5. 取消訂單（買家）
+
+*   **Endpoint:** `POST /orders/{order_id}/cancel`
+*   **說明:** 買家取消自己的訂單，庫存立即歸還。
+    *   `pending`（待付款）→ `cancelled`，`payment_status` 維持 `pending`
+    *   `paid`（已付款、賣家尚未開始處理）→ `cancelled`，`payment_status` 變為 `refunded`（模擬退款）
+    *   `processing` 之後賣家已開始處理，需聯絡賣家或管理員（`PUT /orders/{order_id}`）
+*   **認證:** `Bearer <access_token>`
+*   **成功回應 (Success Response):** `200 OK`（回傳更新後的訂單詳情）
+*   **錯誤回應:**
+    *   `404 Not Found`：訂單不存在或不是本人的訂單（兩者回應相同）
+    *   `409 Conflict` `"Order is already cancelled"`：已取消（含逾時自動取消、賣家取消）
+    *   `409 Conflict` `"Order cannot be cancelled in status '<status>'; please contact the seller"`：`processing`、`shipped`、`delivered`
+    *   `409 Conflict` `"Order was modified concurrently, please retry"`：與付款、逾時取消或賣家操作同時發生且狀態剛好被改變；
+        重新讀取訂單後再決定（例如剛付款成功，可再取消一次並退款）
+*   **一致性:** 與付款、逾時取消 job、賣家操作同時發生時只有一方成功，庫存只會歸還一次。
+*   **範例 cURL:**
+    ```bash
+    curl -X POST "http://your-domain.com/orders/1/cancel" \
+    -H "Authorization: Bearer your_access_token"
+    ```
+
+### 6. 更新訂單狀態 (需要賣家或管理員權限)
 
 *   **Endpoint:** `PUT /orders/{order_id}`
 *   **說明:** 賣家或管理員推進訂單的出貨流程，或取消訂單。

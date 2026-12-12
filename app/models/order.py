@@ -32,6 +32,9 @@ class Order(BaseModel):
     shipping_address = Column(Text, nullable=False)
     notes = Column(Text)
     buyer_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    # 下單 Idempotency-Key（client 產生，per buyer 唯一）。與訂單同一筆交易寫入，
+    # 重送的請求一定找得到第一次建立的訂單，不會因 app 在 commit 後當機而重複下單
+    idempotency_key = Column(String(64), nullable=True)
     
     buyer = relationship("User", back_populates="orders")
     order_items = relationship("OrderItem", back_populates="order", cascade="all, delete-orphan")
@@ -43,6 +46,9 @@ class Order(BaseModel):
         # 部分索引只包含待付款訂單，訂單表再大，索引也只有「目前待付款」那一小部分
         Index("ix_orders_pending_created_at", "created_at",
               postgresql_where=text("status = 'PENDING'")),
+        # 同一買家的同一個 key 只能對應一筆訂單；部分索引不收錄沒有帶 key 的訂單
+        Index("uq_orders_buyer_idempotency_key", "buyer_id", "idempotency_key", unique=True,
+              postgresql_where=text("idempotency_key IS NOT NULL")),
     )
 
     @property

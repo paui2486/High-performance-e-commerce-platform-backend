@@ -66,6 +66,11 @@ RATE_LIMITED = Counter(
 ORDER_TRANSITIONS = Counter(
     "order_status_transitions_total", "Order status transitions", ["from_status", "to_status"]
 )
+# 帶 Idempotency-Key 的下單被判定為重送、回傳既有訂單的次數。
+# kind=sequential：前一次已完成；kind=concurrent：與前一次同時送達（使用者連點、client 逾時重試）
+IDEMPOTENT_REPLAYS = Counter(
+    "order_idempotent_replays_total", "Order creations answered with an existing order", ["kind"]
+)
 
 
 def render() -> tuple[bytes, str]:

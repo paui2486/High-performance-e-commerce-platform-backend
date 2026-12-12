@@ -85,6 +85,28 @@ class ProductRepository(BaseRepository[Product]):
         result = await db.execute(stmt)
         return {row[0]: row[1] for row in result.all()}
 
+    async def increase_stock_bulk(self, db: AsyncSession, quantities: Dict[int, int]) -> None:
+        """
+        一次歸還多個商品的庫存（取消訂單）：2 條 SQL。
+        先依 id 排序鎖定商品列，與下單扣庫存（lock_for_order）、逾時取消的上鎖順序一致，
+        避免與同時進行的下單互相 deadlock；再以一條 UPDATE … FROM (VALUES …) 歸還。
+        """
+        if not quantities:
+            return
+        ids = sorted(quantities)
+        await db.execute(
+            select(Product.id).where(Product.id.in_(ids)).order_by(Product.id).with_for_update()
+        )
+        v = values(column("id", Integer), column("qty", Integer), name="v").data(
+            sorted(quantities.items())
+        )
+        await db.execute(
+            update(Product)
+            .where(Product.id == v.c.id)
+            .values(stock_quantity=Product.stock_quantity + v.c.qty)
+            .execution_options(synchronize_session=False)
+        )
+
     async def increase_stock(
         self,
         db: AsyncSession,

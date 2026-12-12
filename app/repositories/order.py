@@ -54,6 +54,17 @@ class OrderRepository(BaseRepository[Order]):
         result = await db.execute(query)
         return list(result.scalars().all())
     
+    async def get_by_idempotency_key(
+        self, db: AsyncSession, buyer_id: int, key: str
+    ) -> Optional[Order]:
+        """以 (buyer_id, idempotency_key) 找出先前建立的訂單（走 uq_orders_buyer_idempotency_key）。"""
+        query = select(Order).options(
+            selectinload(Order.order_items).selectinload(OrderItem.product)
+        ).where(Order.buyer_id == buyer_id, Order.idempotency_key == key
+        ).execution_options(populate_existing=True)
+        result = await db.execute(query)
+        return result.scalar_one_or_none()
+
     async def get_order_with_items(
         self, 
         db: AsyncSession, 
