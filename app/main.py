@@ -25,10 +25,29 @@ logger = logging.getLogger("app")
 instrument_engine(engine)
 
 
+async def _check_plan_cache_mode() -> None:
+    """
+    plan_cache_mode 在資料庫層設定（migration 0006）。漏跑 migration，或 PgBouncer 的 server 連線在 migration
+    之前就建立（ALTER DATABASE 只影響之後的新連線），搜尋會悄悄退化成 generic plan（0.8 ms → 50 ms+）。
+    啟動時抽查一條連線；不影響啟動（DB 暫時連不上也照常啟動）。
+    """
+    try:
+        async with ReadSessionLocal() as db:
+            mode = (await db.execute(text("SHOW plan_cache_mode"))).scalar()
+    except Exception as exc:
+        logger.warning("Could not check plan_cache_mode: %s", exc)
+        return
+    if mode != "force_custom_plan":
+        logger.warning(
+            "plan_cache_mode is %r, expected 'force_custom_plan': run `alembic upgrade head`, "
+            "then restart pgbouncer so its server connections pick up the database setting", mode)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """應用程式生命週期管理"""
     logger.info("Starting %s %s", settings.APP_NAME, settings.APP_VERSION)
+    await _check_plan_cache_mode()
     yield
     logger.info("Shutting down")
     await engine.dispose()

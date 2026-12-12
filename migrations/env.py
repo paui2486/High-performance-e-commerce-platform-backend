@@ -2,6 +2,7 @@ import asyncio
 from logging.config import fileConfig
 
 from sqlalchemy import pool
+from sqlalchemy.engine import make_url
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -23,9 +24,17 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
+def migration_url() -> str:
+    """設定 DATABASE_MIGRATION_HOST 時直連 PostgreSQL，不經 PgBouncer。"""
+    url = make_url(settings.DATABASE_WRITE_URI)
+    if settings.DATABASE_MIGRATION_HOST:
+        url = url.set(host=settings.DATABASE_MIGRATION_HOST, port=settings.DATABASE_MIGRATION_PORT)
+    return url.render_as_string(hide_password=False)
+
+
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
-    url = settings.DATABASE_WRITE_URI
+    url = migration_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -47,7 +56,7 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     """Run migrations in 'online' mode."""
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = settings.DATABASE_WRITE_URI
+    configuration["sqlalchemy.url"] = migration_url()
     
     connectable = async_engine_from_config(
         configuration,

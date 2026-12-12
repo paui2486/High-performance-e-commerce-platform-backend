@@ -57,6 +57,18 @@ secret grafana_admin_password GRAFANA_ADMIN_PASSWORD
 secret redis_app_password
 secret redis_exporter_password
 secret redis_admin_password
+secret pgbouncer_stats_password
+
+# pgbouncer_exporter（沒有 shell）用 libpq 格式的 pgpass 檔讀密碼，連線字串裡就不必出現密碼
+stats_pw=$(cat "$DIR/pgbouncer_stats_password")
+pgpass="$DIR/pgbouncer_exporter_pgpass"
+want="pgbouncer:6432:pgbouncer:pgbouncer_stats:$stats_pw"
+if [ ! -s "$pgpass" ] || [ "$(cat "$pgpass")" != "$want" ]; then
+    rm -f "$pgpass"
+    write_secret pgbouncer_exporter_pgpass "$want" "由 pgbouncer_stats_password 產生"
+else
+    echo "  保留   pgbouncer_exporter_pgpass（已存在）"
+fi
 
 # redis_exporter（scratch image，沒有 shell）只接受 JSON 格式的密碼檔：{"<redis URI>": "<password>"}
 exporter_pw=$(cat "$DIR/redis_exporter_password")

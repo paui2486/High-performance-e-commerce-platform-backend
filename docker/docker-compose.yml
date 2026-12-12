@@ -23,9 +23,13 @@ services:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
       - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
-      - DATABASE_WRITE_HOST=postgres_master
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      - DATABASE_WRITE_HOST=pgbouncer
+      - DATABASE_WRITE_PORT=6432
+      - DATABASE_MIGRATION_HOST=postgres_master
       - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
-      - DATABASE_READ_HOST=postgres_master
+      - DATABASE_READ_HOST=pgbouncer
+      - DATABASE_READ_PORT=6432
       - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
@@ -42,7 +46,7 @@ services:
       - postgres_password
       - redis_app_password
     depends_on:
-      - postgres_master
+      - pgbouncer
       - redis
       - redis_cache
     networks:
@@ -57,9 +61,13 @@ services:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
       - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
-      - DATABASE_WRITE_HOST=postgres_master
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      - DATABASE_WRITE_HOST=pgbouncer
+      - DATABASE_WRITE_PORT=6432
+      - DATABASE_MIGRATION_HOST=postgres_master
       - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
-      - DATABASE_READ_HOST=postgres_master
+      - DATABASE_READ_HOST=pgbouncer
+      - DATABASE_READ_PORT=6432
       - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
@@ -76,7 +84,7 @@ services:
       - postgres_password
       - redis_app_password
     depends_on:
-      - postgres_master
+      - pgbouncer
       - redis
       - redis_cache
     networks:
@@ -95,9 +103,13 @@ services:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
       - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
-      - DATABASE_WRITE_HOST=postgres_master
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      - DATABASE_WRITE_HOST=pgbouncer
+      - DATABASE_WRITE_PORT=6432
+      - DATABASE_MIGRATION_HOST=postgres_master
       - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
-      - DATABASE_READ_HOST=postgres_master
+      - DATABASE_READ_HOST=pgbouncer
+      - DATABASE_READ_PORT=6432
       - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
       - REDIS_HOST=redis
       - REDIS_CACHE_HOST=redis_cache
@@ -115,6 +127,23 @@ services:
       - jwt_secret_key
       - postgres_password
       - redis_app_password
+    depends_on:
+      - pgbouncer
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+
+  # 連線池：app（每個 worker 一個 SQLAlchemy pool）→ PgBouncer → PostgreSQL 固定約 20 條連線。
+  # 擴充 app 容器 / worker 不再受 PostgreSQL max_connections 限制（docker/pgbouncer/pgbouncer.ini）。
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.26.1-p0
+    entrypoint: ["sh", "/usr/local/bin/start-pgbouncer.sh"]
+    volumes:
+      - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
+      - ./pgbouncer/start-pgbouncer.sh:/usr/local/bin/start-pgbouncer.sh:ro
+    secrets:
+      - postgres_password
+      - pgbouncer_stats_password
     depends_on:
       - postgres_master
     networks:
@@ -198,6 +227,8 @@ secrets:
     file: ./secrets/redis_app_password
   redis_exporter_password:
     file: ./secrets/redis_exporter_password
+  pgbouncer_stats_password:
+    file: ./secrets/pgbouncer_stats_password
   redis_admin_password:
     file: ./secrets/redis_admin_password
 

@@ -59,6 +59,13 @@ groups:
         annotations:
           summary: "Redis（{{ $labels.purpose }}）拒絕了沒有權限的指令；檢查 ACL LOG 與 start-redis.sh 白名單"
 
+      # circuit breaker 開啟：Redis 連續連不上 / 逾時，app 暫時不連 Redis（限流、快取 fail-open，黑名單 fail-closed 回 503）
+      - alert: RedisCircuitOpen
+        expr: sum by (redis) (increase(redis_circuit_opened_total[5m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Redis（{{ $labels.redis }}）circuit breaker 開啟；state 開啟時已登入請求回 503、登入的限流與帳號鎖定暫停"
+
       - alert: LoginBruteForceSuspected
         expr: sum(increase(rate_limit_rejections_total{limit="login_account"}[10m])) > 50
         labels: {severity: warning}
@@ -82,6 +89,21 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "PostgreSQL 連線數超過 max_connections 的 85%"
+
+      - alert: PgBouncerDown
+        expr: up{job="pgbouncer"} == 0 or pgbouncer_up == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "PgBouncer 無法連線（app 的所有 DB 存取都經過它）"
+
+      # client 在 PgBouncer 排隊等 server 連線：default_pool_size 不夠或有長交易佔住連線
+      - alert: PgBouncerClientsWaiting
+        expr: max by (database) (pgbouncer_pools_client_maxwait_seconds{database!="pgbouncer"}) > 1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "PgBouncer 有 client 等待 server 連線超過 1 秒（{{ $labels.database }}）"
 
       # 狀態 Redis 為 noeviction：記憶體滿時拒絕寫入 → 登出 / refresh 回 503、限流 fail-open
       - alert: StateRedisMemoryHigh

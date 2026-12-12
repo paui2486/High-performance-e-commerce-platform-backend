@@ -39,6 +39,9 @@ def setup_logging(level: str = "INFO", fmt: str = "json") -> None:
         handler.setFormatter(JsonFormatter())
     else:
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    # Redis circuit breaker 開啟期間，各元件每個請求一筆的「Redis 不可用」warning 不輸出（breaker 自己會記開關）
+    from app.redis_breaker import SuppressCircuitOpenLogs
+    handler.addFilter(SuppressCircuitOpenLogs())
     root = logging.getLogger()
     root.handlers[:] = [handler]
     root.setLevel(level.upper())

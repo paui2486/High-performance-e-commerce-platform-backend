@@ -23,6 +23,10 @@ docker-compose up -d
 ```bash
 docker-compose exec app1 alembic upgrade head
 ```
+app 經 PgBouncer 連資料庫，migration 則以 `DATABASE_MIGRATION_HOST` 直連 PostgreSQL。
+**從舊版升級**：先跑 `alembic upgrade head`（0006 把 `plan_cache_mode` 改設在資料庫層），再 `docker-compose restart pgbouncer`。
+`ALTER DATABASE` 只對之後新建的連線生效；PgBouncer 若在 migration 之前就連上，它的連線仍是舊設定。
+啟動時 app 會抽查一條連線，設定不對就在 log 留 warning。
 
 4. 訪問：
 - API 文件: http://localhost/docs
@@ -92,6 +96,34 @@ docker-compose -f docker-compose.yml up -d app1 app2 nginx order_expirer     # �
 | `PRODUCT_CACHE_TTL` | `30` | 詳情 TTL（秒），寫入時會主動失效，TTL 只是兜底 |
 | `PRODUCT_NEGATIVE_TTL` | `10` | 不存在 / 已下架商品的 404 快取 |
 | `PRODUCT_LIST_CACHE_TTL` | `10` | 列表 TTL，不主動失效 |
+
+### 資料庫連線池（PgBouncer）
+
+app 與 order_expirer 都經 PgBouncer 連 PostgreSQL（transaction pooling，`docker/pgbouncer/pgbouncer.ini`）：
+
+```
+app worker × N（各自的 SQLAlchemy pool，連到 PgBouncer） → PgBouncer → PostgreSQL（固定約 20 條，硬上限 40）
+```
+
+- 擴充 app 容器或 worker 不再受 PostgreSQL `max_connections`（100）限制。實測 4 個 app 容器時，直連會打滿 100 條連線、出現大量 `too many clients`；經 PgBouncer 0 筆連線錯誤，PostgreSQL 最多 28 條連線。
+- transaction pooling 下每筆交易可能換到不同的 server 連線，**不能依賴 session 狀態**：`SET`（請用 `SET LOCAL` 或資料庫層設定）、advisory lock、`LISTEN`、`WITH HOLD` cursor。prepared statement 由 PgBouncer 處理（`max_prepared_statements`）。
+- 監控：`pgbouncer_exporter`（唯讀統計帳號 `pgbouncer_stats`）；告警 `PgBouncerDown`、`PgBouncerClientsWaiting`。
+- 查看即時狀態：`docker-compose exec pgbouncer sh -c 'PGPASSWORD="$(cat /run/secrets/pgbouncer_stats_password)" psql -h 127.0.0.1 -p 6432 -U pgbouncer_stats pgbouncer -c "show pools"'`
+- 調整 `default_pool_size` 時要讓 `max_db_connections` 加上 exporter 與維運連線後，仍小於 PostgreSQL 的 `max_connections`。
+
+### Redis circuit breaker
+
+Redis「卡住」（不回應而不是拒絕連線）時，每條指令都要等滿 `REDIS_SOCKET_TIMEOUT`（0.5 秒）才失敗。
+每個 Redis client 各有一個 breaker（`app/redis_breaker.py`，每個 worker 各自計算）：連續失敗達門檻就開啟，這段時間內不連 Redis、直接走原本的故障分支。限流、帳號鎖定、快取 fail-open，token 黑名單 fail-closed 回 503。之後只放一個探測請求，探測成功才恢復。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `REDIS_BREAKER_ENABLED` | `true` | |
+| `REDIS_BREAKER_FAILURE_THRESHOLD` | `5` | 連續幾次連線失敗 / 逾時就開啟。Redis 回錯誤（NOPERM、NOSCRIPT…）不算 |
+| `REDIS_BREAKER_RESET_SECONDS` | `5` | 開啟多久後放一個探測請求 |
+
+指標：`redis_circuit_state{redis}`（0 關、1 半開、2 開）、`redis_circuit_opened_total`、`redis_circuit_rejected_total`；告警 `RedisCircuitOpen`。
+breaker 開啟期間，各元件「Redis 不可用」的 warning 不再每個請求輸出一筆，只記錄 breaker 的開啟與恢復。
 
 ### Redis 帳號（ACL）
 

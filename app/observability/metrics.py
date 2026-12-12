@@ -58,6 +58,18 @@ DB_POOL_TIMEOUTS = Counter(
 REDIS_ERRORS = Counter(
     "redis_errors_total", "Redis errors, by component", ["component"]
 )
+# Redis circuit breaker（app/redis_breaker.py）。redis=state|cache
+# state：0 closed、1 half_open、2 open；livemax = 所有存活 worker 中最糟的狀態
+REDIS_CIRCUIT_STATE = Gauge(
+    "redis_circuit_state", "Redis circuit breaker state (0 closed, 1 half-open, 2 open)", ["redis"],
+    multiprocess_mode="livemax",
+)
+REDIS_CIRCUIT_OPENED = Counter(
+    "redis_circuit_opened_total", "Times the Redis circuit breaker opened", ["redis"]
+)
+REDIS_CIRCUIT_REJECTED = Counter(
+    "redis_circuit_rejected_total", "Redis calls failed fast because the circuit was open", ["redis"]
+)
 RATE_LIMITED = Counter(
     "rate_limit_rejections_total", "Requests rejected by the application rate limiter", ["limit"]
 )

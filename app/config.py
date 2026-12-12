@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     
     DATABASE_WRITE_HOST: str = "localhost"
     DATABASE_WRITE_PORT: int = 5432
+    # Alembic migration 直連 PostgreSQL 用（經 PgBouncer transaction pooling 時，長時間持有鎖的
+    # migration、CREATE INDEX CONCURRENTLY 都應該繞過它）。未設定時沿用 DATABASE_WRITE_HOST / PORT。
+    DATABASE_MIGRATION_HOST: Optional[str] = None
+    DATABASE_MIGRATION_PORT: int = 5432
     DATABASE_WRITE_USER: str = "postgres"
     DATABASE_WRITE_PASSWORD: str
     DATABASE_WRITE_NAME: str = "ecommerce"
@@ -71,6 +75,10 @@ class Settings(BaseSettings):
     # fail-open / fail-closed 都來不及發生，請求在 app 內堆積直到整個服務不可用。
     REDIS_SOCKET_TIMEOUT: float = 0.5
     REDIS_CONNECT_TIMEOUT: float = 0.5
+    # Redis circuit breaker（app/redis_breaker.py）：連續失敗這麼多次後，這段時間內不再連 Redis、直接走故障分支
+    REDIS_BREAKER_ENABLED: bool = True
+    REDIS_BREAKER_FAILURE_THRESHOLD: int = 5
+    REDIS_BREAKER_RESET_SECONDS: float = 5.0
     
     JWT_SECRET_KEY: str
     JWT_ALGORITHM: str = "HS256"
@@ -104,10 +112,10 @@ class Settings(BaseSettings):
     ACCESS_LOG: bool = False
     SLOW_REQUEST_MS: float = 500.0    # 超過此值的請求以 WARNING 記錄
     
-    # 每個 uvicorn worker 各自擁有一個 pool，總連線數 =
-    #   容器數 × workers × (DB_POOL_SIZE + DB_MAX_OVERFLOW)
-    # 必須小於 PostgreSQL max_connections（預設 100，並保留管理用連線）。
-    # 預設部署 2 容器 × 2 workers × 20 = 80。擴充 worker 時請同步下修，或改用 PgBouncer。
+    # 每個 uvicorn worker 各自擁有一個 pool，app 端總連線數 = 容器數 × workers × (DB_POOL_SIZE + DB_MAX_OVERFLOW)。
+    # 預設部署經 PgBouncer（docker/pgbouncer/pgbouncer.ini）：這些是連到 PgBouncer 的 client 連線（上限 max_client_conn），
+    # PostgreSQL 端固定約 default_pool_size 條，擴充容器 / worker 不受 PostgreSQL max_connections 限制。
+    # 直連 PostgreSQL 時總數必須小於 max_connections（預設 100，並保留管理用連線）。
     DB_POOL_SIZE: int = 10
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 5  # 取不到連線時快速失敗，而不是讓請求排隊 30 秒

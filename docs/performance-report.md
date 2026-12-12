@@ -1059,6 +1059,106 @@ COMMIT;
 - singleflight 只在 worker 內：4 個 worker 同時未命中，最多查 4 次 DB。
 - 前端若以 `skip` 翻超過 10,000 筆會收到 422，需改用 cursor（API 文件已更新）。
 
+### 7.20 Redis circuit breaker、PgBouncer
+
+#### Redis circuit breaker
+
+**問題**：Redis「卡住」（網路分割、主機過載、慢指令阻塞；連線還在但不回應）時，每條指令都要等滿 `REDIS_SOCKET_TIMEOUT` 0.5 秒才失敗：
+- 登入要多等 1.5 秒（per-IP 限流、帳號失敗計數查詢、清除失敗計數，共 3 次）。
+- 每個已登入請求的黑名單查詢要等 0.5 秒才回 503。
+- 快取 Redis 卡住時，每個已登入請求的使用者快取讀寫、每次商品詳情查詢都要多等 0.5～1 秒。
+
+請求在 app 內堆積，佔住 worker 與 DB 連線，一個 Redis 的故障被放大成整站變慢。
+
+**做法**（`app/redis_breaker.py`）：
+- 狀態 Redis 與快取 Redis 各有一個 breaker，每個 worker 各自計算。
+- **CLOSED**：連續 `REDIS_BREAKER_FAILURE_THRESHOLD`（5）次連線層失敗（連不上、逾時）→ **OPEN**。
+- **OPEN**：不碰 Redis，直接丟 `CircuitOpenError`。它是 redis-py `ConnectionError` 的子類別，既有的 `except RedisError` 分支照常運作：限流 / 帳號鎖定 / 快取 fail-open，黑名單 fail-closed。改變的只有失敗所需時間，從 0.5 秒變成約 0 ms。
+- `REDIS_BREAKER_RESET_SECONDS`（5）秒後 → **HALF_OPEN**：只放一個探測請求，其他請求仍直接失敗；探測成功 → CLOSED，失敗 → 再 OPEN 一輪。
+- **不算失敗的情況**：
+  - Redis 回錯誤（NOSCRIPT、NOPERM、WRONGTYPE）：Redis 活著，算成功。
+  - 呼叫端取消（例如 readiness 的 `wait_for` 逾時）：不計入成敗。
+  - OPEN 前就送出、OPEN 後才回來的請求：不影響狀態，避免 Redis 時好時壞時反覆開關。
+- **實作方式**：`BreakerRedis` 繼承 `redis.asyncio.Redis`，攔截 `execute_command` 與 pipeline 的 `execute`。Lua script（EVALSHA / SCRIPT LOAD）也經過它，呼叫端程式完全不用改。breaker 包在 redis-py 的 retry 外面：一次邏輯呼叫只算一次失敗。
+- **log**：OPEN 期間每個請求都會走一次「Redis 不可用」的 warning 分支。handler 上的 filter 濾掉帶 `CircuitOpenError` 的紀錄，只留 breaker 的開啟 / 恢復紀錄；指標照常計數。實測一次 10 秒故障，app1 只輸出 23 筆 Redis warning。
+- **觀測**：
+  - `redis_circuit_state{redis}`（gauge，`livemax`：任一 worker 開啟就顯示開啟）
+  - `redis_circuit_opened_total`、`redis_circuit_rejected_total`
+  - 新告警 `RedisCircuitOpen`：下方實測中狀態 / 快取兩台都有觸發（firing）
+
+**實測**（`docker pause` 讓 Redis 不回應 10 秒；4 個 client 連續登入、16 個 client 交替 `GET /cart/` 與商品詳情；壓測設定下 app 限流豁免，登入只有 2 次 Redis 呼叫，正式設定是 3 次）
+
+| 情境 | 項目 | 沒有 breaker | 有 breaker |
+|---|---|---|---|
+| 正常 | 登入 p50 / `GET /cart/` p50 | 753 ms / 27 ms | 718 ms / 29 ms |
+| **狀態 Redis 卡住** | 登入 p50 | **1,308 ms**（+555 ms） | **589 ms**（不受影響） |
+| | `GET /cart/`（黑名單 fail-closed） | 503，p50 **507 ms** | 503，p50 **12 ms** |
+| | 10 秒內完成的 cart + 詳情請求 | 640 | **5,782**（9×） |
+| | `/health/ready` | 503，509 ms | 503，5 ms（`CircuitOpenError`） |
+| **快取 Redis 卡住** | `GET /cart/` p50（使用者快取讀寫各逾時一次） | **1,045 ms** | **36 ms**（改查 DB） |
+| | 商品詳情 p50 | **1,023 ms** | **13 ms** |
+| | 10 秒內完成的 cart + 詳情請求 | 160 | **5,072** |
+| 恢復（解除 pause 7 秒後） | | 全部正常 | 全部正常；1,427 個 cart 請求中 2 個 503（探測進行中同時到達的請求） |
+
+- 每個 worker 在開啟前仍要付出 5 次逾時；每 5 秒一次的探測也會讓一個請求等 0.5 秒。這是 cart p95 / max 仍有 0.5～1 秒的原因。
+- 已知限制：breaker 只看「連續」失敗。Redis 若一半成功一半逾時，可能永遠達不到門檻。之後可改成滑動視窗的失敗率。
+
+#### PgBouncer
+
+**問題**：每個 uvicorn worker 各有一個 SQLAlchemy pool（10 + overflow 10）。PostgreSQL 連線數 = 容器數 × workers × 20，2 容器時已達 80 / 100。
+- 多加一個 app 容器就超過 `max_connections`，新連線直接 `FATAL: too many clients`。
+- 每條閒置的 PostgreSQL 連線都是一個 backend process，佔記憶體與 snapshot 成本。
+
+**做法**：
+- 新增 `pgbouncer` 服務（`edoburu/pgbouncer:v1.26.1-p0`，**transaction pooling**），app 與 order_expirer 改連 `pgbouncer:6432`。
+- PostgreSQL 端 `default_pool_size = 20`（4 核 DB），`max_db_connections = 40` 為硬上限；`max_client_conn = 1000`。
+- `query_wait_timeout = 10`：排隊快速失敗，不用預設的 120 秒。
+- **prepared statement**：asyncpg 一律使用 protocol-level prepared statement。PgBouncer ≥ 1.21 的 `max_prepared_statements = 200` 會在 client 換到不同 server 連線時自動重新 prepare，app 不必關閉 statement cache。實測 0 筆 prepared statement 錯誤。
+- **`plan_cache_mode`**：原本由 asyncpg 在 startup packet 帶入（`server_settings`），但 PgBouncer 會拒絕未知的 startup 參數。改為 migration 0006 `ALTER DATABASE … SET plan_cache_mode = force_custom_plan`。
+  - **部署時發現**：`ALTER DATABASE` 只對之後的新連線生效，PgBouncer 在 migration 前建立的 server 連線仍是 `auto`。實測經 PgBouncer `SHOW plan_cache_mode` 回 `auto`，重啟 PgBouncer 後才是 `force_custom_plan`。
+  - 因此 app 啟動時會抽查一條連線，不對就在 log 留 warning；README 也寫明「migration 後重啟 pgbouncer」。
+- **migration 直連**：`DATABASE_MIGRATION_HOST=postgres_master`。長時間持有鎖的 migration 與 `CREATE INDEX CONCURRENTLY` 不經 PgBouncer。
+- **帳密**：`start-pgbouncer.sh` 依 Docker secrets 在 `/tmp` 產生 userlist（0600）。PgBouncer 要以同一組密碼向 PostgreSQL 做 SCRAM，所以必須存明文，只存在容器內的 `/tmp`（不在主機的 git 目錄或映像中）。
+- **監控**：新增 `pgbouncer_exporter` 與唯讀統計帳號 `pgbouncer_stats`，只能執行 SHOW，不能 PAUSE / SHUTDOWN，也連不到業務資料庫。
+  - 密碼以 pgpass 檔提供，連線字串不含密碼。lib/pq 會忽略群組 / 其他人可讀的 pgpass（secret 檔為 0444，compose 的 secret `mode` / `uid` 對檔案型 secret 無效，實測確認），因此 entrypoint 先複製成 0600 再啟動。
+  - 新增 secrets：`pgbouncer_stats_password`、`pgbouncer_exporter_pgpass`；3 個相關容器的 `docker inspect` 中都找不到任何機密。
+- **新告警**：`PgBouncerDown`、`PgBouncerClientsWaiting`（client 排隊超過 1 秒）。
+
+**前後對照**（壓測設定、50 users、30 秒；每輪前把壓測帳號的購物車重設為 10 項）
+
+| 場景 | 直連 | 經 PgBouncer | PostgreSQL CPU（直連 → PgBouncer） |
+|---|---|---|---|
+| `GET /cart/` | 719 RPS | 761 RPS | 45% → 30% |
+| `POST /cart/items` | 627 RPS | 618 RPS | 57% → 47% |
+| 下單（`POST /orders/`） | 125–133 RPS（2 次） | 115–129 RPS（3 次） | 約持平 |
+| 無限捲動（cursor，DB 讀取） | 1,290 RPS | 1,358 RPS | 40% → 26% |
+| 搜尋 | 1,162 RPS | 1,171 RPS | 81% → 67% |
+| PostgreSQL 連線數 | 43–63 | **22** | |
+| PgBouncer 自身 CPU | — | 11–16% | |
+
+- 單機兩個容器時，吞吐量大致持平（± 5%，在誤差範圍內）。PostgreSQL CPU 下降 10–15 個百分點，backend 數從 63 降到 22，省下的是 PostgreSQL 在大量 backend 間切換的成本。
+- 下單略低（約 −5%，與 run-to-run 誤差同量級）。原因推測是 20 條 server 連線上的列鎖等待會佔住 server 連線，加上 transaction pooling 多一跳網路來回。若成為瓶頸，可調高 `default_pool_size`。
+
+**擴充情境**（4 個 app 容器 × 2 workers，每個入口 150 users 同時打搜尋，40 秒）
+
+| | 直連 | 經 PgBouncer |
+|---|---|---|
+| 失敗請求 | **2,857**（`TooManyConnectionsError: sorry, too many clients already`） | **7**（app 端 pool 排隊逾時） |
+| PostgreSQL 連線數 | 打滿 **100**；維運用的 `psql` 也連不進去 | 最多 **28** |
+| 總吞吐量 | 1,024 RPS | 1,081 RPS |
+
+**回歸驗證**（全部經 PgBouncer）
+- Idempotency 整合測試 18 項 ✅：含「撞唯一索引 → rollback → 查既有訂單」的併發路徑。
+- 買家取消 vs expirer 競態：每筆恰好取消一次，庫存完整歸還；0 deadlock。
+- 搶購 50 件：0 超賣。
+- 商品快取 / cursor 端對端 22 項 ✅。
+- 單元測試 235 passed（新增 10 項 breaker 測試，含以「接受連線但不回應」的假 Redis 實測延遲）。
+
+**已知限制**
+- transaction pooling 下不能依賴 session 狀態：`SET`、advisory lock、`LISTEN`、`WITH HOLD` cursor。目前程式都沒有使用，新增時請改用 `SET LOCAL` 或資料庫層設定。
+- PgBouncer 是單一 process 的單點：掛掉時所有 DB 存取失敗（`PgBouncerDown` 告警）。正式環境可跑兩個實例，或改用 `so_reuseport` 多 process。
+- PostgreSQL 的 `pg_stat_activity` / log 看到的 client 位址都是 PgBouncer，要追查來源請用 `application_name`。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
