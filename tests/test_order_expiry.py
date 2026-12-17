@@ -164,6 +164,7 @@ async def test_main_survives_failed_and_hung_sweeps(monkeypatch):
     runs = lambda r: expire_orders.EXPIRY_RUNS.labels(r)._value.get()
     err0, ok0 = runs("error"), runs("success")
     monkeypatch.setattr(expire_orders, "run_once", fake_run_once)
+    monkeypatch.setattr(expire_orders, "settle_flash_sales", AsyncMock(return_value=0))
     monkeypatch.setattr(expire_orders, "setup_logging", lambda *a: None)
     monkeypatch.setattr(expire_orders, "start_http_server", lambda *a: None)
     monkeypatch.setattr(expire_orders, "engine", MagicMock(dispose=AsyncMock()))

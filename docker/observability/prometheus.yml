@@ -20,6 +20,10 @@ scrape_configs:
     static_configs:
       - targets: ["order_expirer:9101"]
 
+  - job_name: flash_sale_worker
+    static_configs:
+      - targets: ["flash_sale_worker:9102"]
+
   - job_name: postgres
     static_configs:
       - targets: ["postgres_exporter:9187"]

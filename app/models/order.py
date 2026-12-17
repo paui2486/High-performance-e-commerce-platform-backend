@@ -68,6 +68,8 @@ class Order(BaseModel):
     checkout_id = Column(Integer, ForeignKey("checkouts.id"), nullable=False)
     # 這筆訂單的賣家（訂單內所有商品都屬於他）。NULL 只出現在拆單功能上線前建立的跨賣家舊訂單，僅管理員能處理
     seller_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    # 秒殺訂單所屬的活動（app/services/flash_sale.py）；一般訂單為 NULL
+    flash_sale_id = Column(Integer, ForeignKey("flash_sales.id"), nullable=True)
 
     buyer = relationship("User", back_populates="orders", foreign_keys=[buyer_id])
     checkout = relationship("Checkout", back_populates="orders")
@@ -87,6 +89,9 @@ class Order(BaseModel):
         Index("ix_orders_checkout_id", "checkout_id"),
         # 賣家的訂單列表：WHERE seller_id = ? ORDER BY created_at DESC
         Index("ix_orders_seller_id_created_at", "seller_id", "created_at"),
+        # 每人每場秒殺限購一單：Redis 已擋掉重複搶購，這是 DB 層的最後防線，也讓 worker 重複處理同一筆時可以去重
+        Index("uq_orders_flash_sale_buyer", "flash_sale_id", "buyer_id", unique=True,
+              postgresql_where=text("flash_sale_id IS NOT NULL")),
     )
 
     @property

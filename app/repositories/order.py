@@ -46,6 +46,42 @@ class OrderRepository(BaseRepository[Order]):
             set_committed_value(item, "product", products[item.product_id])
         return checkout
 
+    async def create_flash_orders(self, db: AsyncSession, sale, product, entries, key_prefix: str) -> Dict[int, Tuple[int, int]]:
+        """
+        秒殺建單（app/services/flash_sale.py 的 worker 呼叫）：每個搶到的買家一筆 checkout + 一筆訂單 + 一筆明細，
+        整批只有 3 條 SQL（checkouts、orders、order_items 各一條多列 INSERT），與筆數無關。
+        checkout.idempotency_key = key_prefix + reservation_id：同一筆搶購被重複處理時可辨識。
+        回傳 {buyer_id: (order_id, checkout_id)}。
+        """
+        checkouts = []
+        for e in entries:
+            order = Order(
+                order_number=f"ORD-{uuid.uuid4().hex[:12].upper()}",
+                total_amount=sale.price,
+                status=OrderStatus.PENDING,
+                payment_status=PaymentStatus.PENDING,
+                shipping_address=e.address,
+                notes=e.notes,
+                buyer_id=e.user_id,
+                seller_id=sale.seller_id,
+                flash_sale_id=sale.id,
+            )
+            order.order_items = [OrderItem(product_id=product.id, quantity=1,
+                                           unit_price=sale.price, total_price=sale.price)]
+            checkout = Checkout(
+                checkout_number=f"CHK-{uuid.uuid4().hex[:12].upper()}",
+                buyer_id=e.user_id,
+                total_amount=sale.price,
+                shipping_address=e.address,
+                notes=e.notes,
+                idempotency_key=key_prefix + e.rid,
+            )
+            checkout.orders = [order]
+            checkouts.append(checkout)
+        db.add_all(checkouts)
+        await db.flush()
+        return {c.buyer_id: (c.orders[0].id, c.id) for c in checkouts}
+
     def _checkout_query(self):
         return select(Checkout).options(
             selectinload(Checkout.orders).selectinload(Order.order_items).selectinload(OrderItem.product)

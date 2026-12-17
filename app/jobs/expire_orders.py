@@ -23,11 +23,12 @@ from datetime import timedelta
 from prometheus_client import Counter, Gauge, start_http_server
 
 from app.config import get_settings
-from app.database import SessionLocal, engine
+from app.database import SessionLocal, engine, redis_client
 from app.models.order import OrderStatus
 from app.observability.log import setup_logging
 from app.observability.metrics import ORDER_TRANSITIONS
 from app.repositories.order import order_repo
+from app.services.flash_sale import count_unfinalized_overdue, finalize_ended_sales
 from app.services.product_cache import invalidate_marked
 
 log = logging.getLogger("app.jobs.expire_orders")
@@ -39,6 +40,11 @@ LAST_SUCCESS = Gauge(
 )
 PENDING_OVERDUE = Gauge(
     "orders_pending_overdue", "PENDING orders past the payment deadline after the last sweep"
+)
+FLASH_SALES_FINALIZED = Counter("flash_sales_finalized_total", "Flash sales settled (unsold quota returned to stock)")
+# 結束超過 10 分鐘仍未結算的秒殺活動：處理中的搶購卡住（worker 停擺、inflight 計數不一致）
+FLASH_SALES_UNFINALIZED = Gauge(
+    "flash_sales_unfinalized_overdue", "Flash sales ended more than 10 minutes ago but not settled yet"
 )
 
 
@@ -76,6 +82,16 @@ async def run_once(session_factory=SessionLocal, timeout: timedelta = None, batc
     return total
 
 
+async def settle_flash_sales(session_factory=SessionLocal, redis=redis_client) -> int:
+    """秒殺結算：結束的活動把沒賣出的 quota 還回商品庫存（app/services/flash_sale.py）。回傳結算的活動數。"""
+    finalized = await finalize_ended_sales(session_factory, redis, get_settings().FLASH_FINALIZE_GRACE_SECONDS)
+    if finalized:
+        FLASH_SALES_FINALIZED.inc(finalized)
+    async with session_factory() as db:
+        FLASH_SALES_UNFINALIZED.set(await count_unfinalized_overdue(db, 600))
+    return finalized
+
+
 async def main(once: bool = False) -> None:
     settings = get_settings()
     setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
@@ -97,6 +113,7 @@ async def main(once: bool = False) -> None:
             started = time.monotonic()
             try:
                 count = await asyncio.wait_for(run_once(), timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
+                await asyncio.wait_for(settle_flash_sales(), timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
                 EXPIRY_RUNS.labels("success").inc()
                 LAST_SUCCESS.set_to_current_time()
                 log.debug("expiry sweep done", extra={"fields": {

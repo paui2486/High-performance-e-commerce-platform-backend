@@ -123,6 +123,19 @@ IDEMPOTENT_REPLAYS = Counter(
 CHECKOUT_SPLIT = Counter("checkout_split_total", "Checkouts split into one order per seller")
 
 
+# ---- 秒殺（app/services/flash_sale.py） ----------------------------------------
+# API 端搶購結果。outcome：accepted（取得名額，等待 worker 建單）、sold_out、sold_out_cached（本 worker
+# 已知售完，未問 Redis）、duplicate（已搶過）、not_started、ended、not_found
+FLASH_PURCHASES = Counter(
+    "flash_sale_purchases_total", "Flash sale purchase attempts, by outcome", ["outcome"]
+)
+# worker 端（app/jobs/flash_sale_worker.py 以單程序 registry 匯出）。outcome：confirmed、duplicate（重複投遞，
+# 訂單已存在）、failed（名額已放回）
+FLASH_ORDERS = Counter(
+    "flash_sale_orders_total", "Flash sale reservations processed by the worker, by outcome", ["outcome"]
+)
+
+
 def render() -> tuple[bytes, str]:
     if _MULTIPROC_DIR:
         from prometheus_client import multiprocess

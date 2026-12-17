@@ -14,6 +14,7 @@ services:
     ports:
       - "80:80"
     volumes:
+      - ./nginx-main.conf:/etc/nginx/nginx.conf:ro
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./nginx-ratelimit-exempt.conf:/etc/nginx/ratelimit-exempt.conf:ro
     depends_on:
@@ -148,6 +149,50 @@ services:
       - redis_app_password
     depends_on:
       - pgbouncer
+      - redis   # 秒殺結算前確認沒有處理中的搶購
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 秒殺建單 worker（app/jobs/flash_sale_worker.py）：從 Redis Stream 讀取搶到名額的請求，批次建立訂單。
+  # 與 API 同一個 image；metrics 在 :9102。可多開（consumer group），但一個就夠。
+  flash_sale_worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "app.jobs.flash_sale_worker"]
+    environment:
+      # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
+      - SECRET_KEY_FILE=/run/secrets/secret_key
+      - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      - DATABASE_WRITE_HOST=pgbouncer
+      - DATABASE_WRITE_PORT=6432
+      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
+      - DATABASE_READ_HOST=pgbouncer
+      - DATABASE_READ_PORT=6432
+      - DATABASE_READ_PASSWORD_FILE=/run/secrets/postgres_password
+      - REDIS_HOST=redis
+      - REDIS_CACHE_HOST=redis_cache
+      # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
+      - REDIS_USERNAME=app
+      - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
+      - DEBUG=false
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
+      # 單一程序：不用 multiprocess 模式，直接由 prometheus_client 的 http server 提供 metrics
+      - PROMETHEUS_MULTIPROC_DIR=
+      - FLASH_WORKER_BATCH_SIZE=${FLASH_WORKER_BATCH_SIZE:-500}
+    secrets:
+      - secret_key
+      - jwt_secret_key
+      - postgres_password
+      - redis_app_password
+    depends_on:
+      - pgbouncer
+      - redis
     networks:
       - ecommerce_network
     restart: unless-stopped

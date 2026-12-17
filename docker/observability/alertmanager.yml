@@ -34,6 +34,9 @@ inhibit_rules:
   # 5xx / 依賴服務故障時，app 的 ERROR log 必然增加（Loki ruler 的 AppErrorLogs 只在「沒有其他告警解釋」時才送）
   - source_matchers: ['alertname=~"High5xxRate|PgBouncerDown|RedisCircuitOpen|AppInstanceDown"']
     target_matchers: ['alertname="AppErrorLogs"']
+  # worker 停擺時 backlog 必然累積
+  - source_matchers: ['alertname="FlashSaleWorkerDown"']
+    target_matchers: ['alertname="FlashSaleBacklog"']
   # 副本掛掉時，app 判定不可用、slot 失去連線都是同一件事
   - source_matchers: ['alertname="PostgresReplicaDown"']
     target_matchers: ['alertname=~"PostgresReplicaNotServing|ReplicationSlotInactive"']

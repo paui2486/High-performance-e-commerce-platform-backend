@@ -51,6 +51,10 @@ def _keys(args) -> list:
         return list(args[3:3 + n])
     if name in ("ping", "script|load", "time"):
         return []
+    if name == "xreadgroup":
+        streams = [(a.decode() if isinstance(a, bytes) else str(a)).upper() for a in args].index("STREAMS")
+        rest = args[streams + 1:]
+        return list(rest[:len(rest) // 2])
     if name == "del":
         return list(args[1:])
     return [args[1]]
@@ -70,12 +74,13 @@ class Recorder:
         if name == "evalsha" and self.noscript_once:
             self.noscript_once = False     # 第一次 EVALSHA 回 NOSCRIPT → redis-py 會 SCRIPT LOAD 後重送
             raise NoScriptError("NOSCRIPT")
-        return {"exists": 0, "get": None, "evalsha": [1, 0], "script|load": "sha", "ttl": -2}.get(name, 1)
+        return {"exists": 0, "get": None, "evalsha": [1, 0], "script|load": "sha", "ttl": -2,
+                "xreadgroup": [], "xautoclaim": ["0-0", [], []], "xlen": 0}.get(name, 1)
 
     async def pipeline_execute(self, pipe, raise_on_error=True):
         for args, _ in pipe.command_stack:
             self.record(self._which(pipe.connection_pool), args)
-        return [None, -2] if pipe.command_stack[0][0][0] == "GET" else [1, True]
+        return [None, -2] if pipe.command_stack and pipe.command_stack[0][0][0] == "GET" else [1, True]
 
     @staticmethod
     def _which(pool):
@@ -127,6 +132,36 @@ async def _exercise_every_redis_path():
     await ratelimit.clear_login_failures("someone")
     await redis_client.ping()                                   # /health/ready
     await cache_client.ping()
+    await _exercise_flash_sale()
+
+
+async def _exercise_flash_sale():
+    from datetime import datetime, timedelta, timezone
+    from app.jobs import flash_sale_worker
+    from app.schemas.flash_sale import FlashPurchase
+    from app.services import flash_sale as fs
+    now = datetime.now(timezone.utc)
+    fs._sold_out_until.clear()       # 上一個測試的「已售完」本地快取會讓搶購不送 Redis
+    await fs.init_sale_keys(redis_client, 5, 100, now, now + timedelta(hours=1))        # 建立活動
+    await fs.flash_sale_service.purchase(5, 1, FlashPurchase(shipping_address="Taipei"))  # 搶購 Lua
+    with pytest.raises(Exception):
+        await fs.flash_sale_service.get_reservation("0" * 32, 1)                      # 查詢結果（不存在 → 404）
+    await fs.get_inflight(redis_client, 5)                                             # 結算前檢查
+    await fs.expire_sale_keys(redis_client, 5)                                         # 結算後
+    # worker：建立 group、讀取（自己的 pending / XAUTOCLAIM / 新的）、回報結果並 ack
+    settings = SimpleNamespace(FLASH_WORKER_BATCH_SIZE=10, FLASH_WORKER_CLAIM_IDLE_MS=1000, FLASH_WORKER_BLOCK_MS=1)
+    await flash_sale_worker.ensure_group(redis_client)
+    await flash_sale_worker._read(redis_client, "c1", {"own_pending": True, "last_claim": 0.0}, settings)
+    await redis_client.xlen(fs.STREAM)
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    session.commit = AsyncMock()
+    entries = [("1-0", {"rid": "a" * 32, "user": "1", "sale": "5", "addr": "x"}),
+               ("2-0", {"rid": "b" * 32, "user": "2", "sale": "5", "addr": "x"})]
+    with patch.object(fs, "_process_sale", AsyncMock(return_value={
+            "a" * 32: ("confirmed", 10, 20), "b" * 32: ("failed", "sale_closed")})):
+        await fs.process_entries(lambda: session, redis_client, entries)
 
 
 @pytest.mark.asyncio
@@ -134,7 +169,8 @@ async def test_every_command_the_app_sends_is_allowed(rec):
     await _exercise_every_redis_path()
     sent = {(inst, cmd) for inst, cmd, _ in rec.calls}
     # 確認真的走過每條路徑（避免 patch 失效時測試空轉通過）
-    assert {"exists", "set", "evalsha", "script|load", "get", "ttl", "incrby", "expire", "del", "ping"} <= \
+    assert {"exists", "set", "evalsha", "script|load", "get", "ttl", "incrby", "expire", "del", "ping",
+            "hset", "xgroup|create", "xreadgroup", "xautoclaim", "xlen", "srem", "decrby", "xack", "xdel"} <= \
         {cmd for inst, cmd in sent if inst == "state"}
     assert {"get", "set", "del", "ping"} <= {cmd for inst, cmd in sent if inst == "cache"}
     denied = sorted((inst, cmd) for inst, cmd in sent
@@ -152,8 +188,12 @@ async def test_every_key_the_app_touches_matches_its_prefixes(rec):
 
 def test_lua_script_commands_are_allowed():
     """Lua script 內的 redis.call 也受 ACL 限制。"""
+    from app.services import flash_sale
     used = {m.lower() for m in re.findall(r"redis\.call\('(\w+)'", ratelimit._GCRA_LUA)}
     assert used == {"time", "get", "set"}
+    assert used <= STATE_CMDS
+    used = {m.lower() for m in re.findall(r"redis\.call\('(\w+)'", flash_sale.PURCHASE_LUA)}
+    assert used == {"hmget", "time", "sismember", "get", "decr", "sadd", "incr", "xadd", "set"}
     assert used <= STATE_CMDS
 
 

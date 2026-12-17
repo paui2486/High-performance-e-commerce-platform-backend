@@ -192,6 +192,39 @@ groups:
         annotations:
           summary: "持續有超過付款期限仍為 PENDING 的訂單（{{ $value }} 筆）"
 
+  # 秒殺（app/services/flash_sale.py、app/jobs/flash_sale_worker.py）
+  - name: flash-sale
+    rules:
+      # worker 停擺時搶購照常進行（只碰 Redis），但訂單不會建立：搶到的人一直看到 pending
+      - alert: FlashSaleWorkerDown
+        expr: up{job="flash_sale_worker"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "秒殺建單 worker 無法抓取 metrics：搶到名額的訂單不會建立"
+
+      # 搶到名額、尚未建單的請求持續累積：DB 變慢或 worker 一直失敗（看 worker 的 ERROR log）
+      - alert: FlashSaleBacklog
+        expr: flash_worker_backlog > 0 and increase(flash_worker_batches_total{result="success"}[2m]) == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "秒殺 backlog {{ $value }} 筆、2 分鐘內沒有成功建單"
+
+      - alert: FlashSaleOrdersFailing
+        expr: increase(flash_sale_orders_total{outcome="failed"}[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "秒殺有搶到名額卻建單失敗的請求（名額已放回）；正常不會發生，看 worker log 的原因"
+
+      # 結束超過 10 分鐘仍未結算（沒賣出的 quota 還沒還回商品庫存）：處理中的搶購計數卡住
+      - alert: FlashSaleNotSettled
+        expr: flash_sales_unfinalized_overdue > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value }} 場秒殺活動結束超過 10 分鐘仍未結算（order_expirer log: still being processed）"
+
   - name: alerting-pipeline
     rules:
       - alert: AlertmanagerDown

@@ -122,6 +122,24 @@ class Settings(BaseSettings):
     ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS: float = 60.0  # 單輪上限：DB 卡住（半斷線）時放棄本輪，下輪重試
     ORDER_EXPIRER_METRICS_PORT: int = 9101
 
+    # 秒殺（app/services/flash_sale.py、app/jobs/flash_sale_worker.py）
+    # 搶購只做 Redis 原子判斷（Lua），成功者進 Redis Stream，由 flash_sale_worker 批次建立訂單。
+    FLASH_SALE_MAX_DURATION_HOURS: int = 168          # 單場活動最長 7 天
+    FLASH_SALE_MAX_QUOTA: int = 100_000
+    # 搶購結果（fs:res:<id>）保留時間：client 以 reservation_id 輪詢，過期後只能查訂單列表
+    FLASH_RESERVATION_TTL_SECONDS: int = 3600
+    # 同一個 worker 內，某場活動售完後這段時間內的請求直接回 410，不再問 Redis（售完後的請求洪峰）。
+    # 有預約失敗把名額放回時，最多晚這麼久才能再被搶到
+    FLASH_SOLD_OUT_CACHE_SECONDS: float = 1.0
+    FLASH_WORKER_BATCH_SIZE: int = 500                # 每批最多處理的搶購數（一筆交易）
+    FLASH_WORKER_BLOCK_MS: int = 1000                 # XREADGROUP 沒有新資料時最多等多久
+    # 其他 worker 認領後超過這段時間仍未確認（ack）的搶購，視為該 worker 已死，改由自己處理
+    FLASH_WORKER_CLAIM_IDLE_MS: int = 60_000
+    FLASH_WORKER_METRICS_PORT: int = 9102
+    # 活動結束多久之後才結算（把沒賣出的 quota 還回商品庫存）。結算前還會確認該活動已沒有處理中的搶購；
+    # 這段緩衝也涵蓋 Redis（TIME）與 PostgreSQL（now()）之間的時鐘差
+    FLASH_FINALIZE_GRACE_SECONDS: int = 30
+
     # 商品讀取快取（app/services/product_cache.py，存在快取 Redis）
     PRODUCT_CACHE_ENABLED: bool = True
     PRODUCT_CACHE_TTL: int = 30            # 詳情；寫入後會主動失效，TTL 只是兜底

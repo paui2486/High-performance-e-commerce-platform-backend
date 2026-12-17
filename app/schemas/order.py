@@ -70,6 +70,8 @@ class OrderInDB(OrderBase):
     checkout_id: int
     # 這筆訂單的賣家；拆單功能上線前的跨賣家舊訂單為 null
     seller_id: Optional[int] = None
+    # 秒殺訂單所屬的活動；一般訂單為 null
+    flash_sale_id: Optional[int] = None
     created_at: datetime
     updated_at: datetime
     # 待付款訂單的付款期限（created_at + ORDER_PAYMENT_TIMEOUT_MINUTES）；逾時未付款會自動取消

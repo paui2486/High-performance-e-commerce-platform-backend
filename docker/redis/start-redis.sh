@@ -38,9 +38,12 @@ case "$role" in
         # bl:*  token 黑名單（app/dependencies/auth.py）：EXISTS / SET
         # rl:*  限流（app/ratelimit.py）：GCRA Lua script（EVALSHA，首次 SCRIPT LOAD；script 內 GET / SET / TIME）、
         #       登入失敗計數（GET / TTL / INCRBY / EXPIRE / DEL；redis-py 的 incr() 實際送出 INCRBY）
+        # fs:*  秒殺（app/services/flash_sale.py）：搶購 Lua script（HMGET / TIME / SISMEMBER / GET / DECR / SADD /
+        #       INCR / XADD / SET）；建立活動 SET / HSET；worker（app/jobs/flash_sale_worker.py）XGROUP CREATE /
+        #       XREADGROUP / XAUTOCLAIM / XLEN / XACK / XDEL / SREM / INCRBY / DECRBY；結算 GET / EXPIRE
         # 新增 Redis 操作時，tests/test_redis_acl.py 會檢查送出的指令是否都在這份白名單內
-        APP_KEYS='~bl:* ~rl:*'
-        APP_CMDS='+get +set +exists +del +incrby +expire +ttl +time +evalsha +script|load'
+        APP_KEYS='~bl:* ~rl:* ~fs:*'
+        APP_CMDS='+get +set +exists +del +incrby +expire +ttl +time +evalsha +script|load +hset +hmget +sismember +sadd +srem +incr +decr +decrby +xadd +xgroup|create +xreadgroup +xautoclaim +xlen +xack +xdel'
         ;;
     cache)
         # user:*     使用者快取（app/dependencies/auth.py）：GET / SET / DEL
