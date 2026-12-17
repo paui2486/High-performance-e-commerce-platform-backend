@@ -661,3 +661,91 @@
     -H "Content-Type: application/json" \
     -d '{"status": "shipped"}'
     ```
+
+---
+
+## 秒殺 (Flash Sales)
+
+限量、限時、每人限購一件的搶購。搶購請求只經過 Redis，訂單由背景 worker 批次建立，因此**搶購是非同步的**：
+`POST /purchase` 只回傳「是否搶到名額」（`202` + `reservation_id`），訂單建立後以 `GET /reservations/{id}` 查詢結果。
+架構與一致性說明見 `app/services/flash_sale.py`、`docs/performance-report.md` §7.24。
+
+### 1. 建立秒殺活動 (需要賣家或管理員權限)
+
+*   **Endpoint:** `POST /flash-sales/`
+*   **說明:** 從商品庫存**預留** `quota` 件給這場活動（建立當下就從 `stock_quantity` 扣除）。
+    活動結束後，沒賣出的 `quota - sold` 件自動還回商品庫存（`order_expirer` 結算，約在結束 30 秒後）。
+*   **認證:** `Bearer <access_token>`（`SELLER` 只能用自己的商品；`ADMIN` 可用任何商品，活動屬於商品的賣家）
+*   **請求主體:**
+    ```json
+    {
+      "product_id": 123,
+      "price": 199,
+      "quota": 1000,
+      "starts_at": "2026-12-20T12:00:00+08:00",
+      "ends_at": "2026-12-20T12:30:00+08:00"
+    }
+    ```
+    *   `price` > 0，最多兩位小數；`quota` 1 – 100,000（`FLASH_SALE_MAX_QUOTA`）
+    *   `starts_at` / `ends_at` 必須帶時區；`ends_at` 必須晚於 `starts_at` 且在未來；最長 168 小時
+*   **成功回應:** `200 OK`
+    ```json
+    {"id": 7, "product_id": 123, "seller_id": 5, "price": "199.00", "quota": 1000, "sold": 0,
+     "starts_at": "2026-12-20T04:00:00Z", "ends_at": "2026-12-20T04:30:00Z", "finalized_at": null, "returned_quantity": null}
+    ```
+*   **錯誤回應:**
+    *   `400 Bad Request`：時間 / 數量超出限制；`"Product is not available"`（已下架）；`"Insufficient stock: <n> available, quota <q>"`
+    *   `404 Not Found`：商品不存在，或不是自己的商品（賣家）
+    *   `503 Service Unavailable`：Redis 暫時無法使用（活動不會建立，可重試）
+
+### 2. 查詢活動狀態（公開）
+
+*   **Endpoint:** `GET /flash-sales/{sale_id}`
+*   **說明:** 活動資料加上剩餘名額。`state`：`scheduled`（未開始）/ `active` / `ended`。
+    `remaining` 是 Redis 中的即時名額（結束後為 0）；活動資料本身在每個 worker 快取 2 秒。
+*   **成功回應:** `200 OK`：上一節的欄位，加上 `"remaining": 312, "state": "active"`
+*   **錯誤回應:** `404 Not Found`
+
+### 3. 搶購
+
+*   **Endpoint:** `POST /flash-sales/{sale_id}/purchase`
+*   **認證:** `Bearer <access_token>`
+*   **請求主體:**
+    ```json
+    {"shipping_address": "台北市信義區…", "notes": "可選，最多 500 字"}
+    ```
+*   **成功回應:** `202 Accepted`，`Location: /api/v1/flash-sales/reservations/<reservation_id>`
+    ```json
+    {"reservation_id": "4f0c…（32 位 hex）", "status": "pending", "order_id": null, "checkout_id": null, "reason": null}
+    ```
+    拿到 `202` 代表名額已保留給你；訂單通常在 1 秒內建立（可能延後，但不會被別人搶走）。
+*   **錯誤回應:**
+    *   `410 Gone` `"Sold out"`：售完（之後幾秒可能因他人建單失敗而釋出名額，可稍後再試）
+    *   `410 Gone` `"Flash sale has ended"`
+    *   `409 Conflict` `"Flash sale has not started"`
+    *   `409 Conflict` `"Already purchased in this flash sale"`：每人限購一件
+    *   `404 Not Found`：活動不存在
+    *   `503 Service Unavailable`（`Retry-After: 1`）：Redis 暫時無法使用
+    *   限流同一般 API（`429`）
+*   **注意:** 不需要也不支援 `Idempotency-Key`：同一個帳號重送只會得到 `409`（已搶過），不會產生第二筆。
+
+### 4. 查詢搶購結果
+
+*   **Endpoint:** `GET /flash-sales/reservations/{reservation_id}`
+*   **認證:** `Bearer <access_token>`（只能查自己的；他人的與不存在的一律 `404`）
+*   **成功回應:** `200 OK`
+    *   `{"status": "pending"}`：訂單建立中，建議每 0.5–1 秒輪詢
+    *   `{"status": "confirmed", "order_id": 9001, "checkout_id": 8001}`：訂單已建立（`pending` 待付款），
+        之後與一般訂單相同：`POST /orders/checkouts/8001/pay` 付款、逾時未付款自動取消、`POST /orders/9001/cancel` 取消。
+        取消時庫存還回**商品**（不放回活動名額）。
+    *   `{"status": "failed", "reason": "sale_closed"}`：建單失敗（極少見，例如活動已結算），名額已釋出
+*   **保存期限:** 結果保留 1 小時（`FLASH_RESERVATION_TTL_SECONDS`）；之後以 `GET /orders/` 查詢訂單（`flash_sale_id` 欄位）。
+*   **錯誤回應:** `404 Not Found`
+
+---
+
+## 追蹤 (Tracing)
+
+啟用 tracing 時（`TRACING_ENABLED=true`，`docker-compose.observability.yml` 預設開啟），被取樣的請求回應會帶
+`X-Trace-Id: <32 位 hex>`，可在 Grafana → Explore → Tempo 直接貼上查詢這個請求的完整時間軸。
+請求若帶 W3C `traceparent` header，會接續上游的 trace。未被取樣（預設 90%）的請求沒有這個 header；所有請求都有 `X-Request-ID`。

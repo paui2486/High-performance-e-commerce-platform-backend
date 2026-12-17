@@ -159,6 +159,14 @@ class Settings(BaseSettings):
     # 且 nginx 已有含 request_id 的 access log，因此預設關閉；慢請求與 5xx 永遠會記錄。
     ACCESS_LOG: bool = False
     SLOW_REQUEST_MS: float = 500.0    # 超過此值的請求以 WARNING 記錄
+    # 分散式追蹤（app/observability/tracing.py）：OTLP gRPC 送到 Alloy，再轉 Tempo
+    TRACING_ENABLED: bool = False
+    TRACING_OTLP_ENDPOINT: str = "http://alloy:4317"
+    # trace 起點的取樣比例（0–1）。0.1：滿載吞吐量約 -4%；1.0：約 -20%，配合 Alloy tail sampling 保留所有錯誤 / 慢請求
+    TRACING_SAMPLE_RATIO: float = Field(default=0.1, ge=0, le=1)
+    TRACING_MAX_QUEUE_SIZE: int = Field(default=16384, ge=512)
+    TRACING_EXPORT_TIMEOUT_SECONDS: int = Field(default=5, ge=1, le=30)
+    ENVIRONMENT: str = "production"
     
     # 每個 uvicorn worker 各自擁有一個 pool，app 端總連線數 = 容器數 × workers × (DB_POOL_SIZE + DB_MAX_OVERFLOW)。
     # 預設部署經 PgBouncer（docker/pgbouncer/pgbouncer.ini）：這些是連到 PgBouncer 的 client 連線（上限 max_client_conn），

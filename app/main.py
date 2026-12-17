@@ -17,6 +17,7 @@ from app.observability.db import instrument_engine
 from app.observability.log import setup_logging
 from app.observability.metrics import DB_POOL_TIMEOUTS, render as render_metrics
 from app.observability.middleware import ObservabilityMiddleware
+from app.observability.tracing import setup_tracing, shutdown_tracing
 from app.routers import auth, cart, flash_sales, orders, products
 
 settings = get_settings()
@@ -63,6 +64,7 @@ async def lifespan(app: FastAPI):
     yield
     logger.info("Shutting down")
     await replica_monitor.stop()
+    shutdown_tracing()
     await engine.dispose()
     await redis_client.aclose()
     if redis_cache_client is not redis_client:
@@ -91,6 +93,9 @@ app.add_middleware(
     slow_request_ms=settings.SLOW_REQUEST_MS,
     debug=settings.DEBUG,
 )
+# 每個 uvicorn worker process import 本模組時各自初始化（匯出執行緒不跨 process）。
+# HTTP server span 由 ObservabilityMiddleware 建立；這裡掛 SQL / Redis 的 span
+setup_tracing("ecommerce-api", engines=[engine, replica_engine], settings=settings)
 
 
 @app.exception_handler(PoolTimeoutError)

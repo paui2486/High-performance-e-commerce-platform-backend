@@ -26,6 +26,7 @@ from app.config import get_settings
 from app.database import SessionLocal, engine, redis_client
 from app.models.order import OrderStatus
 from app.observability.log import setup_logging
+from app.observability.tracing import get_tracer, setup_tracing, shutdown_tracing
 from app.observability.metrics import ORDER_TRANSITIONS
 from app.repositories.order import order_repo
 from app.services.flash_sale import count_unfinalized_overdue, finalize_ended_sales
@@ -95,6 +96,8 @@ async def settle_flash_sales(session_factory=SessionLocal, redis=redis_client) -
 async def main(once: bool = False) -> None:
     settings = get_settings()
     setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
+    setup_tracing("order-expirer", engines=[engine], settings=settings)
+    tracer = get_tracer("app.jobs.expire_orders")
     if not once:
         start_http_server(settings.ORDER_EXPIRER_METRICS_PORT)
 
@@ -112,8 +115,13 @@ async def main(once: bool = False) -> None:
         while not stop.is_set():
             started = time.monotonic()
             try:
-                count = await asyncio.wait_for(run_once(), timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
-                await asyncio.wait_for(settle_flash_sales(), timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
+                # 每一輪一個 trace（逾時取消 + 秒殺結算），其中的 SQL / Redis 是子 span
+                with tracer.start_as_current_span("order_expirer.sweep") as span:
+                    count = await asyncio.wait_for(run_once(), timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
+                    settled = await asyncio.wait_for(settle_flash_sales(),
+                                                     timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
+                    span.set_attribute("orders.expired", count)
+                    span.set_attribute("flash_sales.finalized", settled)
                 EXPIRY_RUNS.labels("success").inc()
                 LAST_SUCCESS.set_to_current_time()
                 log.debug("expiry sweep done", extra={"fields": {
@@ -136,6 +144,7 @@ async def main(once: bool = False) -> None:
             except asyncio.TimeoutError:
                 pass
     finally:
+        shutdown_tracing()
         await engine.dispose()
         log.info("order expirer stopped")
 

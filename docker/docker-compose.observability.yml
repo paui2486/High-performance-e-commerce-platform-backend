@@ -2,6 +2,8 @@
 #   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 # Grafana: http://localhost:3000（admin / docker/secrets/grafana_admin_password）  Prometheus: http://localhost:9090
 # 集中式 log：Alloy 收集所有容器的 log → Loki（保留 7 天）→ Grafana Explore / 「Logs」儀表板查詢
+# 分散式追蹤：app / worker / expirer ─OTLP→ Alloy（tail sampling）→ Tempo（保留 3 天）→ Grafana Explore（Tempo）
+#   本檔對 app 開啟 TRACING_ENABLED；只啟動主 compose 時沒有 collector，tracing 維持關閉
 
 # 容器 log 輪替：Docker 預設 json-file 不限大小，長期執行會塞滿磁碟。每個容器最多 5 × 10 MB；
 # 完整歷史在 Loki（Alloy 透過 Docker API 讀取，輪替不影響收集）。
@@ -174,6 +176,9 @@ services:
       - /etc/alloy/config.alloy
       - --server.http.listen-addr=0.0.0.0:12345
       - --storage.path=/var/lib/alloy/data
+    environment:
+      # trace tail sampling 的基本保留比例（%）：容量優先模式 100，排查模式（TRACING_SAMPLE_RATIO=1.0）設 10
+      - TRACE_TAIL_BASELINE_PERCENT=${TRACE_TAIL_BASELINE_PERCENT:-100}
     volumes:
       - ./observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
       # Docker 寫 log 的目錄（唯讀）。直接讀檔比經 Docker API 串流省約 2/3 的 CPU（報告 §7.22）。
@@ -184,12 +189,41 @@ services:
       - "127.0.0.1:12345:12345"          # Alloy UI：元件狀態與 pipeline 圖
     depends_on:
       - loki
+      - tempo
       - docker-socket-proxy
     networks:
       - ecommerce_network
       - docker_api
     restart: unless-stopped
     logging: *default-logging
+
+  # ---- 分散式追蹤 ----------------------------------------------------------------------------------
+  tempo:
+    image: grafana/tempo:2.8.2
+    command: ["-config.file=/etc/tempo/tempo.yml"]
+    # 映像檔以 uid 10001 執行，named volume 第一次建立時屬於 root：沿用映像檔裡已設定好權限的 /var/tempo
+    user: "10001"
+    volumes:
+      - ./observability/tempo/tempo.yml:/etc/tempo/tempo.yml:ro
+      - tempo_data:/var/tempo
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  # 開啟 tracing（app/observability/tracing.py）：span 送到 Alloy 的 OTLP receiver
+  app1:
+    environment: &tracing-env
+      - TRACING_ENABLED=${TRACING_ENABLED:-true}
+      # 取樣模式見 observability/alloy/config.alloy 開頭（容量優先 0.1 / 排查 1.0）
+      - TRACING_SAMPLE_RATIO=${TRACING_SAMPLE_RATIO:-0.1}
+      - TRACING_OTLP_ENDPOINT=http://alloy:4317
+  app2:
+    environment: *tracing-env
+  order_expirer:
+    environment: *tracing-env
+  flash_sale_worker:
+    environment: *tracing-env
 
   # Alloy 需要容器清單（container id → compose service）才知道每個 log 檔屬於誰。
   # Docker socket 等同主機 root 權限，不直接掛給 Alloy：此 proxy 只放行 GET 的容器 / 網路清單，
@@ -231,5 +265,6 @@ volumes:
   alertmanager_data:
   loki_data:
   alloy_data:
+  tempo_data:
   prometheus_data:
   grafana_data:

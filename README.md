@@ -200,6 +200,64 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 - **效能**：4 核心單機、每秒約 3,000 行 nginx log 時，收集端約 0.07 顆 CPU，吞吐與不收集時無差異（報告 §7.22）。nginx 的 log 等級由 nginx 自己寫入（`level` 欄位），收集端不逐行解析。
 - 限制：單機 Loki、檔案系統儲存；多台主機或長期保存請改用物件儲存（S3 / GCS）。Loki 停機時 Alloy 在記憶體重試約 10 分鐘，更久的部分會遺失（各容器的 json-file 仍有最近 50 MB）。
 
+### 秒殺（flash sale）
+
+熱門商品限量搶購時，一般結帳會讓所有交易排隊等同一個商品列鎖。秒殺改走另一條路，三段各自只做一件事：
+
+```
+POST /flash-sales/{id}/purchase ─→ Redis Lua（時間窗、每人一件、扣名額）─→ 202 + reservation_id
+                                        │ XADD fs:stream
+                                        ▼
+                     flash_sale_worker（consumer group，每批最多 500 筆一筆交易）─→ 訂單（pending 待付款）
+                                        │
+                     order_expirer：活動結束 30 秒後、沒有處理中的搶購時，未賣出的名額還回商品庫存
+```
+
+- 實測 5,000 人同時搶 1,000 件：所有人 5 秒內得到結果、0 錯誤；一般結帳賣完要 16 秒且約 70% 請求 503（報告 §7.24）。
+  售完後的請求由各 worker 本地快取直接回 410，每秒約 4,200 個、p99 32 ms。
+- **不超賣、一人一單**：DB 是帳本（`sold <= quota` CHECK、唯一索引 `(flash_sale_id, buyer_id)`），Redis 只決定誰有資格進入建單。
+- **worker 掛掉不掉單**：entry 在 commit 後才 ack，重啟後重新處理；以 `checkout.idempotency_key = fs-<reservation_id>` 去重。
+  實測秒殺進行中 `kill -9` worker、4 秒後重啟：1,000 單全數建立、無重複。
+- API 見 `api_documentation.md`「秒殺」；建立活動需賣家（自己的商品）或管理員。
+- 監控：`flash_sale_purchases_total{outcome}`、`flash_sale_orders_total{outcome}`、`flash_worker_backlog`、`flash_worker_batch_seconds`；
+  告警 `FlashSaleWorkerDown`、`FlashSaleBacklog`、`FlashSaleOrdersFailing`、`FlashSaleNotSettled`。
+- 需要 Redis ACL 的 `~fs:*` 與 stream 指令（`docker/redis/start-redis.sh` 已設定；升級時重啟 redis 容器）。
+- nginx 的 `worker_connections` 調到 8192（`docker/nginx-main.conf`）：預設 1024 在數千個同時連線時直接拒絕連線。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `FLASH_WORKER_BATCH_SIZE` | `500` | 每批最多建立的訂單數（一筆交易） |
+| `FLASH_FINALIZE_GRACE_SECONDS` | `30` | 活動結束後多久結算（歸還未賣出名額） |
+| `FLASH_SOLD_OUT_CACHE_SECONDS` | `1.0` | 售完後各 worker 不問 Redis、直接回 410 的時間 |
+| `FLASH_SALE_MAX_QUOTA` / `FLASH_SALE_MAX_DURATION_HOURS` | `100000` / `168` | 建立活動的上限 |
+
+### 分散式追蹤（Tempo）
+
+`docker-compose.observability.yml` 開啟 OpenTelemetry tracing：
+
+```
+app / flash_sale_worker / order_expirer ─OTLP gRPC→ Alloy（tail sampling）→ Tempo（保留 3 天）→ Grafana Explore
+```
+
+- **一個 trace 包含**：HTTP 請求（名稱是路由樣板）、其中每一條 SQL（SQL 樣板，不含參數）、每個 Redis 指令 / pipeline / Lua script（只記指令名，不記 key 與值）。
+  秒殺 worker 每一批一個 trace，以 span link 連回每個搶購請求的 trace。
+- **查詢**：回應 header `X-Trace-Id`（被取樣的請求才有）→ Grafana → Explore → Tempo 貼上；
+  或 TraceQL，例如慢於 500 ms 的下單：`{name="POST /api/v1/orders/" && duration > 500ms}`。
+- **log ↔ trace**：app 的 JSON log 帶 `trace_id`；Loki 的 log 詳情有「View trace」連結，Tempo 的 span 有「Logs for this span」。
+- **取樣模式**：
+
+  | 模式 | `TRACING_SAMPLE_RATIO` | `TRACE_TAIL_BASELINE_PERCENT` | 留下的 trace | 滿載吞吐量 |
+  |---|---|---|---|---|
+  | 容量優先（預設） | `0.1` | `100` | 隨機 10% | 約 -4% |
+  | 排查 | `1.0` | `10` | 錯誤 / 慢於 500 ms / 秒殺批次全部，其餘 10% | 約 -20% |
+
+  切換：`TRACING_SAMPLE_RATIO=1.0 TRACE_TAIL_BASELINE_PERCENT=10 docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d`。
+- **開銷**：span 由本專案的輕量 instrumentation 建立（`app/observability/tracing.py`）；官方 FastAPI / SQLAlchemy / redis instrumentation
+  在本專案取樣 10% 時仍降 20% 吞吐量，原因與實測見報告 §7.24。
+- **故障隔離**：Alloy 或 Tempo 停機不影響請求（實測 Alloy 停機 20 秒：18,397 個請求全部 200、p99 2 ms），span 在背景丟棄。
+  告警 `TracingBackendDown`、`TraceSpansDropped`。
+- 只啟動主 compose（沒有 collector）時 tracing 關閉（`TRACING_ENABLED` 預設 `false`）。
+
 ### 登入（bcrypt）
 
 | 環境變數 | 預設 | 說明 |

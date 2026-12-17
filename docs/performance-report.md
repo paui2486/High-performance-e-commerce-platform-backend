@@ -1476,6 +1476,137 @@ COMMIT;
 - 副本長時間停機超過 `max_slot_wal_keep_size`（2 GB）時 slot 失效，需重建副本。
 - `POST /orders/` 回應格式改變，屬於不相容變更，client 需同步更新。
 
+### 7.24 秒殺架構、分散式追蹤
+
+#### 秒殺（flash sale）
+
+**問題（基準實測）**：熱門商品 1,000 件、5,000 個買家同時「加入購物車 → 結帳」（locust，經 nginx，限流豁免）：
+
+| | 結果 |
+|---|---|
+| 賣出 1,000 件花費 | 16.0 秒（第一筆到最後一筆訂單） |
+| 搶到的人等多久 | p50 12 秒、p95 16 秒 |
+| 沒搶到的人等多久才知道 | p50 8.7 秒、p95 17 秒 |
+| 錯誤 | 3,107 個加入購物車、410 個下單回 **503**（DB 連線池取不到連線，約佔 70% 請求） |
+| CPU | app 每個容器約 164%，PostgreSQL 45% |
+
+沒有超賣（條件式扣庫存是正確的），問題是**所有人排隊等同一個商品列鎖**：每筆結帳交易持有列鎖期間，
+其他交易佔著 DB 連線等待，連線池耗盡後連帶其他 API 也 503。
+（先前以單一 httpx 程序量到的「30 秒」是壓測端自己的瓶頸：單程序 50 並發只能送約 370 req/s，改用 locust 重測。）
+
+**做法**：三段分離（`app/services/flash_sale.py`）。
+
+1. **搶購只碰 Redis**：一個 Lua script 原子完成時間窗檢查（Redis `TIME`，所有 worker 同一個時鐘）、每人一件（set）、
+   扣名額、`XADD` 到 stream，回 `202 + reservation_id`。最多 quota 個請求能進到下一段，其餘幾毫秒內得到 410 / 409。
+   售完後各 worker 在 1 秒內直接回 410、不問 Redis。
+2. **建單批次化**：`flash_sale_worker` 以 consumer group 讀 stream，每批（最多 500 筆）一筆交易：
+   `UPDATE flash_sales SET sold = sold + n WHERE … AND sold + n <= quota`，加上三條多列 INSERT（checkouts / orders / order_items）。
+   **不碰商品列**：建立活動時已從商品庫存預留 quota 件。
+3. **結算**：`order_expirer` 在活動結束 30 秒後、`inflight = 0` 時，把 `quota - sold` 件還回商品庫存。
+
+**一致性**
+- DB 是帳本：`CHECK (sold <= quota)`、唯一索引 `(flash_sale_id, buyer_id)`。Redis 與 DB 不一致時只會少賣，不會超賣或一人多單。
+- 至少一次處理：entry 在 commit 並回報結果後才 ack；`checkout.idempotency_key = "fs-" + reservation_id` 讓重複處理只回報既有訂單。
+- 建單失敗（活動已結算等）時，名額與買家資格放回 Redis。
+- 訂單成立後與一般訂單相同（付款、逾時取消、買家取消）；取消時庫存還回商品，不放回活動。
+
+**實測**（同一台 4 核心主機，5,000 個買家、quota 1,000）
+
+| | 一般結帳 | 秒殺（使用者快取冷） | 秒殺（使用者快取熱） |
+|---|---|---|---|
+| 所有人得到結果 | 19 秒 | **4.8 秒** | **3.4 秒** |
+| 搶到的人 p50 / p95 | 12 / 16 秒 | 3.1 / 4.2 秒 | 1.8 秒 / — |
+| 錯誤 | 約 70% 503 | **0** | **0** |
+| 建立 1,000 筆訂單 | 16 秒 | **1.1 秒**（5 批；500 筆一批 523 ms） | — |
+| PostgreSQL CPU | 45% | 23% | 13% |
+| 超賣 / 一人多單 | 無 | 無（sold = 1,000、1,000 位不同買家） | 無 |
+
+- 秒殺的端到端時間主要花在 app 的認證（冷快取時新使用者第一次請求要查 DB，2,142 條 SQL），不在搶購本身：
+  熱快取時伺服器端 p50 101 ms、p99 627 ms。
+- **售完之後的洪流**（50 users、20 秒）：4,180 req/s、p50 10 ms、p99 32 ms（對照 `/auth/me` 4,990 req/s）。
+  96,434 次由本地快取回覆，只有 878 次問到 Redis。
+- 壓測過程發現 nginx 預設 `worker_connections 1024` 在 5,000 個同時連線時直接拒絕（2,693 個連線失敗與部分 500），
+  新增 `docker/nginx-main.conf` 調到 8192（`worker_rlimit_nofile 20000`）。
+
+**故障與流程驗證**
+- worker 停機期間 30 人搶購：全部 202、狀態 pending，剩餘名額正確（70）；worker 重啟後一批 72 ms 全部建單。
+- **秒殺進行中 `kill -9` worker**（第一批 commit 之後），4 秒後重啟：重啟後先處理自己認領未 ack 的 entry，
+  最終 sold = 1,000、1,000 位不同買家、1,000 筆結帳，無重複、無遺漏。
+- 秒殺訂單付款 → paid（價格為活動價）；買家取消 → 商品庫存 +1。
+- 結算：quota 100、賣出 30 → 結束 38 秒後歸還 70 件，商品庫存正確。
+- 未開始 → 409；重複搶購 → 409；查詢他人的 reservation → 404。
+
+**監控**：`flash_sale_purchases_total{outcome}`、`flash_sale_orders_total{outcome}`、`flash_worker_backlog`、
+`flash_worker_batch_seconds`、`flash_sales_unfinalized_overdue`。告警：`FlashSaleWorkerDown`（抑制 `FlashSaleBacklog`）、
+`FlashSaleBacklog`（有積壓且 2 分鐘沒有成功批次）、`FlashSaleOrdersFailing`、`FlashSaleNotSettled`。
+
+**已知限制**
+- 單一 Redis：Redis 故障時無法搶購（503）。已搶到、尚未建單的名額在 Redis 中（AOF 保存），Redis 資料遺失會遺失這些搶購。
+- 每場活動每人一件；不支援購物車內混合秒殺與一般商品。
+- 結果以輪詢取得（WebSocket / SSE 推播未實作）。
+
+#### 分散式追蹤（OpenTelemetry + Tempo）
+
+**架構**：app / worker / expirer → OTLP gRPC → Alloy（memory_limiter → tail_sampling → batch）→ Tempo（本機儲存、保留 3 天）→ Grafana。
+app 的 JSON log 帶 `trace_id`，Loki 與 Tempo 資料來源互相連結；回應帶 `X-Trace-Id`。
+秒殺的搶購請求把 `traceparent` 寫進 stream entry，worker 的批次 span 以 span link 連回（一個 span 不能有數百個父 span）。
+
+**第一版：官方 instrumentation 的開銷**（4 種讀取請求混合、60 users、30 秒 × 2 輪交錯；app CPU 是瓶頸）
+
+| 設定 | 吞吐量（req/s） | 相對關閉 |
+|---|---|---|
+| tracing 關閉 | 1,971 / 2,108 | — |
+| 官方 FastAPI + SQLAlchemy + redis instrumentation，取樣 100% | 1,316 / 1,429 | **-32%** |
+| 同上，取樣 10% | 1,625 / 1,653 | **-20%** |
+
+只取樣 10% 仍降 20%，代表大部分成本與「有沒有記錄」無關。拆開量（取樣 10%）：只開 FastAPI -5%、只開 SQL + Redis -6%
+（此時沒有父 span，client span 在 sampler 就被丟棄），三者同時開 -20%。py-spy 顯示熱點在
+ASGI middleware（`asgi/__init__`、semconv 判斷、`urllib.parse` 處理排除路徑、為了取路由樣板再比對一次所有路由），
+以及每個 SQL / Redis 呼叫即使父 span 不記錄，也先組好 attribute、解析 SQL 才交給 sampler。
+
+**改為輕量 instrumentation**（`app/observability/tracing.py`，只依賴 OTel API / SDK / OTLP exporter）
+- HTTP server span 在既有的 `ObservabilityMiddleware` 建立（路由樣板本來就算好了）；不取樣的請求不 attach context。
+- SQL：在 SQLAlchemy cursor event 中，**先檢查父 span 是否記錄中**，否則直接返回。
+- Redis：包裝 `redis.asyncio` 的 `execute_command` 與 `Pipeline.execute`，同樣先檢查；只記指令名，不記 key / 值。
+
+| 設定 | 吞吐量（req/s） | 相對關閉 |
+|---|---|---|
+| tracing 關閉 | 1,943 / 2,033 | — |
+| 輕量版，取樣 100% | 1,611 / 1,532 | **-20%**（官方版 -32%） |
+| 輕量版，取樣 10% | 1,838 / 1,956 | **-4%**（官方版 -20%，與輪次間差異同一量級） |
+
+取樣 100% 剩下的 20% 是 span 本身的成本：每個請求約 10 個 span（HTTP + SQL + Redis），在 Python 中建立、
+在背景執行緒以 protobuf 編碼匯出，都要搶同一個 GIL。Alloy 約 0.08 顆 CPU、Tempo 0.02 顆。
+
+**取樣策略**：兩種模式，以環境變數切換。
+- **容量優先（預設）**：app 取樣 10%，Alloy 全部保留。開銷 -4%；偶發錯誤只有 10% 機率有 trace（仍有 log 與 metrics）。
+- **排查**：app 取樣 100%，Alloy tail sampling 保留錯誤、慢於 500 ms、秒殺批次的全部 trace，其餘 10%。開銷 -20%。
+
+**故障隔離**
+- Alloy 停機 20 秒期間持續請求：18,397 個全部 200、p50 1.0 ms、p99 2.0 ms。
+  exporter 在背景逾時（5 秒）後丟棄，每個 process 每 5 秒一行 ERROR log。
+- Tempo 停機 170 秒（持續輕量流量、排查模式）：app 沒有任何匯出錯誤（app 只連 Alloy）；Alloy 重試 2 分鐘後丟棄 6,288 個 span，
+  `TracingBackendDown` 與 `TraceSpansDropped` 都觸發（firing）。Tempo 啟動後約 40 秒內 Alloy 仍在 gRPC 重連退避，
+  這段期間的 span 也被丟棄，之後恢復正常。
+- 已知限制：Tempo 重啟時尚未寫成 block 的 WAL 會被移除（log：`failed to replay block. removing`），重啟前數秒的 trace 可能遺失。
+
+**驗證**：Grafana Explore 可依 `X-Trace-Id` 開啟請求的完整時間軸（例如搶購：使用者黑名單 `EXISTS` → 使用者快取 `GET` →
+活動 `SELECT` → `EVALSHA`，共 3.7 ms）；worker 批次 trace 含 SELECT ×3、UPDATE sold、INSERT ×3、回報 pipeline，並連回搶購的 trace；
+Loki 中帶 `trace_id` 的 log 顯示「View trace」連結。
+
+**測試**：單元測試 331 passed（7.23 為 277）。新增項目：
+- 秒殺 38 項：
+  - 搶購結果碼的對應、售完快取、Redis 錯誤 → 503；
+  - 建立活動的驗證與預留庫存 SQL；
+  - worker 的批次內去重、重複投遞回報既有訂單、`sale_closed` / `sale_not_found`；
+  - 批次回報、放回名額、ack（含格式錯誤的 entry）；DB 失敗時不 ack；
+  - 結算時有 inflight 跳過、歸還 `quota - sold`、Redis 不可用時停止。
+- tracing 15 項：
+  - 取樣規則；log 帶 trace_id；
+  - server span 的名稱、接續上游 traceparent、錯誤與 5xx 標記、不取樣時下游不建立 span；
+  - SQL / Redis span 只在父 span 記錄中時建立；Redis span 不記 key；
+  - traceparent → span link。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
@@ -1515,6 +1646,6 @@ for u in 100 300 500 800 1000; do ../loadtest/run.sh mix_$u Browse $u http://loc
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
 docker compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
 
-# 壓測結束：不帶 loadtest 檔重新 up，恢復限流
-docker compose -f docker-compose.yml up -d app1 app2 nginx
+# 壓測結束：不帶 loadtest 檔重新 up，恢復限流（有啟動觀測性堆疊時要一起帶，否則 app 的 tracing 會被關閉）
+docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d app1 app2 nginx
 ```

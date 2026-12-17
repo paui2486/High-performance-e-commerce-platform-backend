@@ -1,0 +1,40 @@
+# Grafana Tempo（單一 process 模式）：儲存 trace，Grafana 以 trace_id 或 TraceQL 查詢。
+# 只從 Alloy 收（OTLP gRPC），不直接對 app 開放：取樣與批次都在 Alloy 做（docker/observability/alloy/config.alloy）。
+stream_over_http_enabled: true
+server:
+  http_listen_port: 3200
+  log_level: warn
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: 0.0.0.0:4317
+
+ingester:
+  # 一個 trace 的 span 在記憶體等這麼久沒有新 span 才寫成 block
+  trace_idle_period: 10s
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    # 保留 3 天：trace 用來排查「剛剛發生的事」，長期趨勢看 Prometheus
+    block_retention: 72h
+
+overrides:
+  defaults:
+    ingestion:
+      # 壓測時每秒上萬個 span（取樣前）。超過時 Tempo 拒收並由 Alloy 重試 / 丟棄，不影響 app
+      rate_limit_bytes: 30000000
+      burst_size_bytes: 60000000
+    global:
+      max_bytes_per_trace: 5000000
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks

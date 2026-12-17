@@ -55,6 +55,10 @@ scrape_configs:
     static_configs:
       - targets: ["loki:3100"]
 
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]
+
   - job_name: alloy
     static_configs:
       - targets: ["alloy:12345"]

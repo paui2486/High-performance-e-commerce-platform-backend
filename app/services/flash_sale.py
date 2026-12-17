@@ -2,8 +2,8 @@
 秒殺（flash sale）。
 
 問題：一般結帳要鎖住商品列（SELECT … FOR UPDATE）才能安全扣庫存。上千人同時搶同一個商品時，
-所有交易排隊等同一個列鎖：實測 5,000 人搶 1,000 件，賣完要 30 秒（約 33 單 / 秒），
-沒搶到的人也要等到輪到自己才知道（p95 16.8 秒），而且整段時間佔滿 DB 連線，連帶拖慢其他 API。
+所有交易排隊等同一個列鎖：實測 5,000 人搶 1,000 件，賣完要 16 秒，沒搶到的人 p95 要 17 秒才知道，
+約 70% 的請求因 DB 連線池耗盡而 503，整段時間佔滿 DB 連線，連帶拖慢其他 API（報告 §7.24）。
 
 架構（三段，各自只做一件事）：
 
@@ -51,6 +51,7 @@ from decimal import Decimal
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from fastapi import HTTPException, status
+from opentelemetry import trace
 from redis.exceptions import RedisError
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -62,6 +63,7 @@ from app.models.order import Checkout, Order
 from app.models.product import Product
 from app.models.user import UserRole
 from app.observability.metrics import FLASH_ORDERS, FLASH_PURCHASES, REDIS_ERRORS
+from app.observability.tracing import inject_traceparent
 from app.repositories.order import order_repo
 from app.repositories.product import product_repo
 from app.schemas.flash_sale import FlashPurchase, FlashSaleCreate, FlashSaleStatus, Reservation
@@ -98,7 +100,8 @@ if stock <= 0 then return {-1, 0} end
 stock = redis.call('DECR', KEYS[2])
 redis.call('SADD', KEYS[3], ARGV[1])
 redis.call('INCR', KEYS[4])
-redis.call('XADD', KEYS[5], '*', 'rid', ARGV[3], 'user', ARGV[1], 'sale', ARGV[2], 'addr', ARGV[4], 'notes', ARGV[5])
+redis.call('XADD', KEYS[5], '*', 'rid', ARGV[3], 'user', ARGV[1], 'sale', ARGV[2], 'addr', ARGV[4], 'notes', ARGV[5],
+           'tp', ARGV[7])
 redis.call('SET', KEYS[6], 'pending:' .. ARGV[1], 'EX', ARGV[6])
 return {1, stock}
 """
@@ -246,8 +249,9 @@ class FlashSaleService:
         rid = uuid.uuid4().hex
         keys = [key(sale_id, "meta"), key(sale_id, "stock"), key(sale_id, "buyers"),
                 key(sale_id, "inflight"), STREAM, res_key(rid)]
+        # tp：搶購請求的 traceparent，worker 的批次 span 以 span link 連回來（app/observability/tracing.py）
         args = [user_id, sale_id, rid, body.shipping_address, body.notes or "",
-                settings.FLASH_RESERVATION_TTL_SECONDS]
+                settings.FLASH_RESERVATION_TTL_SECONDS, inject_traceparent()]
         try:
             code, remaining = await _purchase_script(keys=keys, args=args)
         except RedisError as exc:
@@ -255,6 +259,9 @@ class FlashSaleService:
         code, remaining = int(code), int(remaining)
         if code == 1:
             FLASH_PURCHASES.labels("accepted").inc()
+            span = trace.get_current_span()
+            if span.is_recording():
+                span.set_attribute("flash_sale.reservation_id", rid)
             if remaining <= 0:
                 _sold_out_until[sale_id] = time.monotonic() + settings.FLASH_SOLD_OUT_CACHE_SECONDS
             return rid

@@ -273,3 +273,23 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Loki log 告警規則評估失敗；log 告警可能不會觸發"
+
+  # 分散式追蹤管線（app → Alloy → Tempo）。trace 斷掉不影響服務，但排查時才發現沒有 trace 就來不及了
+  - name: trace-pipeline
+    rules:
+      - alert: TracingBackendDown
+        expr: up{job="tempo"} == 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Tempo 無法連線：新的 trace 只會在 Alloy 排隊重試（最多 2 分鐘）後丟棄"
+
+      # Alloy 送不出去（Tempo 停機 / 拒收）、Alloy 拒收（memory_limiter：流量暴增），或 Tempo 丟棄（超過 ingestion 限制）
+      - alert: TraceSpansDropped
+        expr: |
+          sum(increase(otelcol_exporter_send_failed_spans_total[10m])) > 0
+            or sum(increase(otelcol_receiver_refused_spans_total[10m])) > 0
+            or sum by (reason) (increase(tempo_discarded_spans_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "trace 遺失中（{{ $labels.reason }}）：檢查 Alloy UI（127.0.0.1:12345）與 Tempo 的 overrides 限制"

@@ -25,6 +25,10 @@ redis==5.0.1
 
 # 觀測性
 prometheus-client==0.21.1
+# 分散式追蹤：只用 API / SDK / OTLP exporter；HTTP / SQL / Redis 的 span 由 app/observability/tracing.py 自己建立
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-grpc==1.46.1
 
 # 其他工具
 python-multipart==0.0.6

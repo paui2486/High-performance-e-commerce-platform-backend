@@ -7,6 +7,9 @@
 2. 記錄 http_requests_total / http_request_duration_seconds / in-progress
 3. 記錄該路由的 SQL 次數與耗時
 4. 寫一行 JSON access log；超過 SLOW_REQUEST_MS 或 5xx 以 WARNING / ERROR 等級輸出
+5. 啟用 tracing 時建立 server span（app/observability/tracing.py）：接續上游的 traceparent，
+   名稱是路由樣板；記錄中的 trace 回應帶 X-Trace-Id，例外與 5xx 標成錯誤。
+   不取樣的請求不 attach context：其中的 SQL / Redis 看到「父 span 沒在記錄」就不建立 span
 """
 import json
 import logging
@@ -14,7 +17,12 @@ import re
 import time
 import uuid
 
+from opentelemetry import context as otel_context
+from opentelemetry import propagate, trace
+from opentelemetry.trace import SpanKind, Status, StatusCode
+
 from app.observability import context
+from app.observability.tracing import tracer as _default_tracer
 from app.observability.metrics import (
     DB_QUERIES,
     DB_QUERY_SECONDS,
@@ -27,14 +35,20 @@ access_logger = logging.getLogger("app.access")
 error_logger = logging.getLogger("app.error")
 
 _REQUEST_ID_HEADER = b"x-request-id"
+_TRACE_ID_HEADER = b"x-trace-id"
+_TRACEPARENT_HEADER = b"traceparent"
 _VALID_REQUEST_ID = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 # 不計入 metrics 與 access log 的路徑（Prometheus 每幾秒抓一次，記錄只是雜訊）
 _SKIP_PATHS = frozenset({"/metrics"})
+# 不追蹤的路徑（健康檢查每幾秒一次）
+_NO_TRACE_PATHS = frozenset({"/health", "/ready"})
 
 
 class ObservabilityMiddleware:
-    def __init__(self, app, access_log: bool = False, slow_request_ms: float = 500.0, debug: bool = False):
+    def __init__(self, app, access_log: bool = False, slow_request_ms: float = 500.0, debug: bool = False,
+                 tracer=None):
         self.app = app
+        self.tracer = tracer or _default_tracer
         self.debug = debug
         self.access_log = access_log
         self.slow_request_s = slow_request_ms / 1000.0
@@ -65,18 +79,35 @@ class ObservabilityMiddleware:
             return
 
         request_id = None
+        traceparent = None
         for name, value in scope["headers"]:
             if name == _REQUEST_ID_HEADER:
                 candidate = value.decode("latin-1")
                 if _VALID_REQUEST_ID.match(candidate):
                     request_id = candidate
-                break
+            elif name == _TRACEPARENT_HEADER:
+                traceparent = value.decode("latin-1")
         if request_id is None:
             request_id = uuid.uuid4().hex
         rid_header = (_REQUEST_ID_HEADER, request_id.encode("latin-1"))
 
         ctx = context.RequestContext(request_id=request_id)
         token = context.bind(ctx)
+        method = scope["method"]
+        extra_headers = [rid_header]
+        otel_token = None
+        if scope["path"] in _NO_TRACE_PATHS:
+            span = trace.INVALID_SPAN
+        else:
+            parent = propagate.extract({"traceparent": traceparent}) if traceparent else None
+            span = self.tracer.start_span(method, context=parent, kind=SpanKind.SERVER)
+        recording = span.is_recording()
+        if recording:
+            client = scope.get("client")
+            span.set_attributes({"http.request.method": method, "url.path": scope["path"],
+                                 "http.request_id": request_id, "client.address": client[0] if client else ""})
+            otel_token = otel_context.attach(trace.set_span_in_context(span))
+            extra_headers.append((_TRACE_ID_HEADER, format(span.get_span_context().trace_id, "032x").encode()))
         status_code = 500
         response_started = False
 
@@ -85,7 +116,9 @@ class ObservabilityMiddleware:
             if message["type"] == "http.response.start":
                 response_started = True
                 status_code = message["status"]
-                message["headers"] = [*message.get("headers", ()), rid_header]
+                if recording and ctx.user_id is not None:
+                    span.set_attribute("enduser.id", str(ctx.user_id))
+                message["headers"] = [*message.get("headers", ()), *extra_headers]
             await send(message)
 
         start = time.perf_counter()
@@ -98,6 +131,9 @@ class ObservabilityMiddleware:
             # log 與回應都會失去 request_id，最需要追查的錯誤反而無法對照。
             status_code = 500
             error_logger.error("Unhandled exception", exc_info=exc)
+            if recording:
+                span.record_exception(exc)
+                span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
             if response_started:
                 raise  # 回應已開始送出，無法改寫，只能中斷連線
             body = {"detail": "Internal server error",
@@ -106,13 +142,12 @@ class ObservabilityMiddleware:
             await send({
                 "type": "http.response.start",
                 "status": 500,
-                "headers": [(b"content-type", b"application/json"), rid_header],
+                "headers": [(b"content-type", b"application/json"), *extra_headers],
             })
             await send({"type": "http.response.body", "body": json.dumps(body).encode()})
         finally:
             HTTP_IN_PROGRESS.dec()
             duration = time.perf_counter() - start
-            method = scope["method"]
             route = self._route_label(scope)
             HTTP_REQUESTS.labels(method, route, str(status_code)).inc()
             HTTP_LATENCY.labels(method, route).observe(duration)
@@ -148,4 +183,14 @@ class ObservabilityMiddleware:
                         }
                     },
                 )
+            # 最後才結束 span 並 detach：上面的 access log / 錯誤 log 仍在 span 內，帶 trace_id
+            if recording:
+                if route not in ("unmatched", "unknown"):
+                    span.update_name(f"{method} {route}")
+                    span.set_attribute("http.route", route)
+                span.set_attribute("http.response.status_code", status_code)
+                if status_code >= 500 and span.status.status_code is not StatusCode.ERROR:
+                    span.set_status(Status(StatusCode.ERROR))
+                span.end()
+                otel_context.detach(otel_token)
             context.unbind(token)

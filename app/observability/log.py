@@ -2,6 +2,7 @@
 JSON 結構化 log。每一行都是一個 JSON 物件，方便 Loki / ELK / CloudWatch 直接解析與查詢。
 請求期間的 log 自動帶上 request_id（與 nginx access log、回應 header X-Request-ID 相同），
 可以從 nginx 的一行 log 一路追到 app 的錯誤堆疊。
+有記錄中的 trace 時再帶上 trace_id / span_id（app/observability/tracing.py），Grafana 可從 log 跳到 trace。
 """
 import json
 import logging
@@ -9,6 +10,7 @@ import sys
 import time
 
 from app.observability import context
+from app.observability.tracing import current_ids
 
 
 class JsonFormatter(logging.Formatter):
@@ -25,6 +27,9 @@ class JsonFormatter(logging.Formatter):
             data["request_id"] = ctx.request_id
             if ctx.user_id is not None:
                 data["user_id"] = ctx.user_id
+        ids = current_ids()
+        if ids is not None:
+            data["trace_id"], data["span_id"] = ids
         fields = getattr(record, "fields", None)
         if fields:
             data.update(fields)

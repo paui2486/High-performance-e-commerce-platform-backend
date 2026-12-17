@@ -22,14 +22,17 @@ import time
 
 import redis.asyncio as aioredis
 from prometheus_client import Counter, Gauge, Histogram, start_http_server
+from opentelemetry.trace import SpanKind
 from redis.exceptions import ResponseError
 
 from app.config import get_settings
 from app.database import SessionLocal, engine
 from app.observability.log import setup_logging
+from app.observability.tracing import get_tracer, links_from_traceparents, setup_tracing, shutdown_tracing
 from app.services.flash_sale import GROUP, STREAM, process_entries
 
 log = logging.getLogger("app.jobs.flash_sale_worker")
+tracer = get_tracer("app.jobs.flash_sale_worker")
 
 BATCHES = Counter("flash_worker_batches_total", "Batches processed by the flash sale worker", ["result"])
 BATCH_SIZE = Histogram("flash_worker_batch_size", "Reservations per batch",
@@ -101,7 +104,15 @@ async def run(stop: asyncio.Event) -> None:
                 if not entries:
                     continue
                 started = time.monotonic()
-                counts = await process_entries(SessionLocal, r, entries)
+                # 一批一個 trace；以 span link 連到各搶購請求的 trace（一個 span 只能有一個父 span）
+                with tracer.start_as_current_span(
+                        "flash_sale.process_batch", kind=SpanKind.CONSUMER,
+                        links=links_from_traceparents(f.get("tp", "") for _, f in entries if f),
+                        attributes={"messaging.system": "redis", "messaging.destination.name": STREAM,
+                                    "messaging.batch.message_count": len(entries)}) as span:
+                    counts = await process_entries(SessionLocal, r, entries)
+                    for outcome, n in counts.items():
+                        span.set_attribute(f"flash_sale.{outcome}", n)
                 elapsed = time.monotonic() - started
                 BATCHES.labels("success").inc()
                 BATCH_SIZE.observe(len(entries))
@@ -125,6 +136,7 @@ async def run(stop: asyncio.Event) -> None:
 async def main() -> None:
     settings = get_settings()
     setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
+    setup_tracing("flash-sale-worker", engines=[engine], settings=settings)
     start_http_server(settings.FLASH_WORKER_METRICS_PORT)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -135,6 +147,7 @@ async def main() -> None:
     try:
         await run(stop)
     finally:
+        shutdown_tracing()
         await engine.dispose()
         log.info("flash sale worker stopped")
 
