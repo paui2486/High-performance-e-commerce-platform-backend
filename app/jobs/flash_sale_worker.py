@@ -35,6 +35,8 @@ log = logging.getLogger("app.jobs.flash_sale_worker")
 tracer = get_tracer("app.jobs.flash_sale_worker")
 
 BATCHES = Counter("flash_worker_batches_total", "Batches processed by the flash sale worker", ["result"])
+for _r in ("success", "error"):    # 先建成 0：第一個批次錯誤也能被 increase() 看到（見 metrics.py 的說明）
+    BATCHES.labels(_r)
 BATCH_SIZE = Histogram("flash_worker_batch_size", "Reservations per batch",
                        buckets=(1, 5, 10, 25, 50, 100, 200, 500, 1000))
 BATCH_SECONDS = Histogram("flash_worker_batch_seconds", "Time to process one batch (DB + Redis)",

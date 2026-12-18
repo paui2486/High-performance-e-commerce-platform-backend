@@ -95,6 +95,19 @@ else
     echo "  保留   alertmanager_slack_webhook（空白：不送出通知）"
 fi
 
+# Watchdog（dead man's switch）的 ping URL（外部監控服務提供，例如 healthchecks.io）。不存在時建立空檔：
+# 空檔 = 不送 Watchdog（告警管線故障時沒有人會知道）。填入 URL 後重啟 alertmanager 即啟用。
+dms="$DIR/alertmanager_deadmansswitch_url"
+if [ ! -e "$dms" ]; then
+    ( umask 077 && : > "$dms" )
+    chmod 444 "$dms"
+    echo "  建立   alertmanager_deadmansswitch_url（空白：填入外部 dead man's switch 的 URL 才會送出 Watchdog）"
+elif [ -s "$dms" ]; then
+    echo "  保留   alertmanager_deadmansswitch_url（已設定）"
+else
+    echo "  保留   alertmanager_deadmansswitch_url（空白：不送出 Watchdog）"
+fi
+
 if [ -f "$ENV_FILE" ] && grep -qE '^(POSTGRES_PASSWORD|SECRET_KEY|JWT_SECRET_KEY|REDIS_PASSWORD|GRAFANA_ADMIN_PASSWORD)=' "$ENV_FILE"; then
     echo
     echo "⚠️  .env 仍有機密設定，請刪除這些行（compose 已改由 docker/secrets/ 提供）："

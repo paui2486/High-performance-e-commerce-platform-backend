@@ -147,7 +147,28 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 ```
 - 檔案是空的（`generate_secrets.sh` 預設）時不送通知，告警仍可在 http://localhost:9093 查看與靜音，log 會提示。
 - 維修時先靜音，避免吵醒值班：`docker-compose exec alertmanager amtool silence add alertname=PgBouncerDown --duration=1h --comment=維修 --alertmanager.url=http://localhost:9093`
-- 告警管線本身也有監控：`AlertmanagerDown`、`AlertmanagerNotificationsFailing`（webhook 失效）。這兩條可能送不出去，需要從 Prometheus 的 Alerts 頁面確認。
+- 告警管線本身也有監控：`AlertmanagerDown`、`AlertmanagerNotificationsFailing`（webhook 失效）、`LogAlertsNotDelivered`（Loki 的 log 告警送不到 Alertmanager）。
+  但 Prometheus 或 Alertmanager 自己掛掉時，這些告警也送不出去，所以另外需要下面的 Watchdog。
+
+#### 告警系統的存活監控（Watchdog / dead man's switch）
+
+告警系統掛掉時不會有任何通知，看起來反而「一切正常」。`Watchdog` 是一條永遠觸發的告警，Alertmanager 約每 90 秒把它
+以 webhook 送到**外部**的 dead man's switch 服務（不送 Slack）；外部服務超過時間沒收到，就由它通知值班。
+涵蓋：Prometheus 停機 / 無法評估規則、Alertmanager 停機、Alertmanager 對外網路中斷、整台主機停機。
+
+以 [healthchecks.io](https://healthchecks.io) 為例（Opsgenie Heartbeat、Better Stack 等接受 HTTP ping 的服務皆可）：
+1. 建立 check：Period **2 分鐘**、Grace **5 分鐘**，在該服務設定通知管道（Email / Slack / 電話）。
+2. 把 ping URL 寫入 secret，重建 alertmanager：
+   ```bash
+   cd docker
+   printf '%s' 'https://hc-ping.com/<uuid>' > secrets/alertmanager_deadmansswitch_url   # 檔案權限維持 0444
+   docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d --force-recreate alertmanager
+   ```
+- 檔案是空的（`generate_secrets.sh` 預設）時不送 Watchdog，啟動 log 會提示。
+- 偵測時間：Prometheus 停機後，Alertmanager 仍保留最後一次收到的 Watchdog 約 4 分鐘（實測最後一次 ping 在停機後 3 分 22 秒），
+  加上外部服務的 Period + Grace，約 **10 分鐘**內收到通知。Alertmanager 或主機停機時 ping 立即停止，約 7 分鐘。
+- 不送 resolved：Prometheus 停機後 Alertmanager 會把 Watchdog 標成 resolved，若也送出，外部服務會誤以為還活著。
+- Watchdog 永遠顯示在 Alertmanager / Prometheus 的 Alerts 頁面，屬正常現象。不要靜音它（靜音 = 外部服務會告警）。
 
 ### 唯讀副本（read replica）
 
@@ -219,6 +240,7 @@ POST /flash-sales/{id}/purchase ─→ Redis Lua（時間窗、每人一件、�
 - **worker 掛掉不掉單**：entry 在 commit 後才 ack，重啟後重新處理；以 `checkout.idempotency_key = fs-<reservation_id>` 去重。
   實測秒殺進行中 `kill -9` worker、4 秒後重啟：1,000 單全數建立、無重複。
 - API 見 `api_documentation.md`「秒殺」；建立活動需賣家（自己的商品）或管理員。
+- Grafana dashboard「E-commerce Flash Sale」：搶購結果、秒殺 API 延遲 / 狀態碼、worker backlog / 批次耗時、結算，以及最近建單批次的 Tempo trace。
 - 監控：`flash_sale_purchases_total{outcome}`、`flash_sale_orders_total{outcome}`、`flash_worker_backlog`、`flash_worker_batch_seconds`；
   告警 `FlashSaleWorkerDown`、`FlashSaleBacklog`、`FlashSaleOrdersFailing`、`FlashSaleNotSettled`。
 - 需要 Redis ACL 的 `~fs:*` 與 stream 指令（`docker/redis/start-redis.sh` 已設定；升級時重啟 redis 容器）。

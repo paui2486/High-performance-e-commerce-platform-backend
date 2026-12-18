@@ -1607,6 +1607,51 @@ Loki 中帶 `trace_id` 的 log 顯示「View trace」連結。
   - SQL / Redis span 只在父 span 記錄中時建立；Redis span 不記 key；
   - traceparent → span link。
 
+### 7.25 秒殺 dashboard、告警系統的存活監控（Watchdog）
+
+#### Grafana「E-commerce Flash Sale」dashboard
+
+`docker/observability/grafana/dashboards/ecommerce-flash-sale.json`，三段對應秒殺的三段架構：
+- **搶購**：搶到名額 / 回覆售完 / 本地快取比例 / 訂單建立 / 建單失敗 / 503 的數字；搶購結果與狀態碼的速率；秒殺 API p50 / p99。
+- **建單**：worker 存活、backlog、距上次迴圈、批次錯誤、批次耗時 p99、平均每批筆數；backlog 與建單速度、批次耗時與大小。
+- **結算**：已結算活動、逾期未結算；以及最近建單批次的 Tempo trace 表格（點 Trace ID 開時間軸）。
+
+**以實際秒殺驗證時發現的問題**：5,000 人搶 1,000 件後，「搶到名額」顯示 **0**。
+- 原因：`flash_sale_purchases_total{outcome="accepted"}` 這個 label 在第一次 `inc()` 才建立。app 重啟後的第一場秒殺，
+  Prometheus 抓到的第一個樣本已經是數百，`increase()` / `rate()` 沒有前一個樣本可比，整段搶購被算成 0。
+- 秒殺正好是「部署後突然湧入、幾秒內結束」的流量，最容易踩到。一般 API 的計數器會持續累加，影響只有開頭一個抓取週期。
+- 修正：啟動時把所有 outcome 建成 0（`metrics.py` 的 `FLASH_PURCHASE_OUTCOMES` / `FLASH_ORDER_OUTCOMES`，worker 的批次結果亦同）。
+  測試檢查程式中用到的每個 outcome 都在清單內。重跑後顯示 1,069（實際 1,000；差異是 `increase()` 對時間範圍邊界的外插）。
+
+其他觀察：
+- 批次耗時直方圖的 bucket 較粗（0.25 / 0.5 / 1 / 2.5 秒），分位數是內插值：dashboard 顯示 p99 1.7 秒時，worker log 的實際最大值為 234 ms
+  （高點來自 Docker 重啟後第一場、DB 快取冷的時候）。面板說明已註明，精確值看 worker log 或 Tempo。
+- 這兩輪的端到端時間（搶到的人 p50 4.4–5.0 秒）比 §7.24 慢（1.8–3.1 秒），測試前 Docker 與所有容器剛重啟，
+  PostgreSQL 與使用者快取都是冷的；尚未另外排除 tracing 的影響。
+
+#### Watchdog（dead man's switch）
+
+**問題**：Prometheus、Alertmanager 本身故障，或 Alertmanager 對外送不出通知時，所有告警都會靜默。
+既有的 `AlertmanagerDown`、`AlertmanagerNotificationsFailing` 本身也要經過同一條路才送得出去。
+
+**做法**：
+- Prometheus 規則 `Watchdog`（`vector(1)`，永遠觸發）。
+- Alertmanager 專用 route（最前面、不 continue，不進值班頻道）以 webhook 送到外部的 dead man's switch 服務（URL 在 Docker secret）。
+- 外部服務超過時間沒收到 ping 就通知。`send_resolved: false`：Prometheus 停機後 Alertmanager 會送出 resolved，若送出會被誤當成存活訊號。
+- 另加 `LogAlertsNotDelivered`：Loki ruler 的 log 告警走另一條路到 Alertmanager，Watchdog 涵蓋不到。
+
+**實測**（本機 webhook 接收端代替外部服務）
+- `group_interval` 與 `repeat_interval` 都設 1 分鐘時，ping 實際**每 2 分鐘**一次：重送只在 group_interval 的時間點檢查，
+  距上次剛好差一點不到 1 分鐘就延到下一輪。`group_interval` 改 30 秒後約每 90 秒一次。
+- 停掉 Prometheus（15:08:31）：ping 在 15:08:53、15:10:23、15:11:53 仍送出，之後完全停止，沒有送出 resolved。
+  原因是 Alertmanager 保留最後收到的告警到其 `endsAt`（約 4 分鐘）。外部服務建議 Period 2 分鐘、Grace 5 分鐘，
+  Prometheus 停機約 10 分鐘內會收到通知；Alertmanager 或主機停機時 ping 立即停止。
+- secret 空白時：啟動 log 提示，Watchdog 只出現在 Alertmanager UI，不送任何地方（`amtool config routes test` 確認 Watchdog → `deadmansswitch`、
+  其他告警路由不變）。
+
+**已知限制**：需要一個外部服務（本環境網路無法連到 healthchecks.io，以本機接收端驗證機制）；
+不涵蓋「Prometheus 正常但某個 exporter 停止」：那由各自的 `up == 0` 告警負責。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：

@@ -268,6 +268,15 @@ groups:
         annotations:
           summary: "Alloy 10 分鐘內沒有送出任何 log；檢查 Alloy UI（127.0.0.1:12345）與 docker-socket-proxy"
 
+      # log 告警（Loki ruler）送不到 Alertmanager：Watchdog 只走 Prometheus 這條路，這條要另外看
+      - alert: LogAlertsNotDelivered
+        expr: |
+          sum(increase(loki_prometheus_notifications_errors_total[10m])) > 0
+            or sum(increase(loki_prometheus_notifications_dropped_total[10m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Loki ruler 無法把 log 告警送到 Alertmanager；AppErrorLogs 等 log 告警不會通知"
+
       - alert: LokiRuleEvaluationFailing
         expr: sum(increase(loki_prometheus_rule_evaluation_failures_total[10m])) > 0
         labels: {severity: warning}
@@ -293,3 +302,15 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "trace 遺失中（{{ $labels.reason }}）：檢查 Alloy UI（127.0.0.1:12345）與 Tempo 的 overrides 限制"
+
+  # ---- 告警系統自己的存活訊號（dead man's switch）--------------------------------------------------
+  # Prometheus 停機、規則無法評估、Alertmanager 停機、通知送不出去時，所有告警都會「靜默」：看起來一切正常。
+  # Watchdog 永遠觸發，Alertmanager 每分鐘把它送到外部的 dead man's switch（例如 healthchecks.io）；
+  # 外部服務超過寬限時間沒收到，就由它通知值班。設定見 README「告警系統的存活監控（Watchdog）」。
+  - name: meta
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels: {severity: none}
+        annotations:
+          summary: "告警管線存活訊號，永遠觸發（不是事故）。停止送達外部 dead man's switch 代表 Prometheus / Alertmanager 故障"

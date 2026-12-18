@@ -3,6 +3,10 @@
 # 通知管道：Slack incoming webhook，URL 放在 Docker secret docker/secrets/alertmanager_slack_webhook。
 # 該檔為空時 start-alertmanager.sh 會拿掉下方 BEGIN slack ~ END slack 區塊：告警仍會進 Alertmanager
 # （http://localhost:9093 可查看、靜音），只是不送出通知。
+#
+# Watchdog（dead man's switch）：永遠觸發的告警，每分鐘以 webhook 送到外部監控服務，URL 放在
+# docker/secrets/alertmanager_deadmansswitch_url。外部服務超過寬限時間沒收到，代表告警管線本身故障。
+# 該檔為空時拿掉 BEGIN deadmansswitch ~ END deadmansswitch 區塊：Watchdog 不送任何地方（也不會送到 Slack）。
 global:
   resolve_timeout: 5m
 
@@ -14,6 +18,14 @@ route:
   group_interval: 5m     # 同一組有新告警加入時，最快 5 分鐘再通知一次
   repeat_interval: 4h    # 持續未解決的告警每 4 小時提醒一次
   routes:
+    # 放在最前面且不 continue：Watchdog 只送 dead man's switch，不會出現在值班頻道
+    - matchers: ['alertname="Watchdog"']
+      receiver: deadmansswitch
+      group_by: [alertname]
+      group_wait: 0s
+      # 重送只在 group_interval 的時間點檢查：兩者都設 1m 時實測變成每 2 分鐘一次，group_interval 設 30s 才是約每分鐘
+      group_interval: 30s
+      repeat_interval: 1m
     - matchers: ['severity="critical"']
       receiver: oncall
       group_wait: 10s
@@ -56,3 +68,12 @@ receivers:
           {{ range .Labels.SortedPairs }}{{ if and (ne .Name "alertname") (ne .Name "severity") }}`{{ .Name }}={{ .Value }}` {{ end }}{{ end }}
           {{ end }}
     # END slack
+  - name: deadmansswitch
+    # BEGIN deadmansswitch
+    webhook_configs:
+      - url_file: /run/secrets/alertmanager_deadmansswitch_url
+        # 不送 resolved：Prometheus 停機後 Alertmanager 會把 Watchdog 標成 resolved，
+        # 若也送出，外部服務會把這次通知誤當成「還活著」
+        send_resolved: false
+        max_alerts: 1
+    # END deadmansswitch

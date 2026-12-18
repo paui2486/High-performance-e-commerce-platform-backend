@@ -472,3 +472,21 @@ async def test_finalize_stops_when_redis_down():
         yield select_db
     assert await fs.finalize_ended_sales(factory, redis, 30) == 0
     assert redis.get.await_count == 1
+
+
+# ---- metrics -----------------------------------------------------------------
+
+def test_metric_outcomes_are_precreated():
+    """所有 outcome 啟動時就以 0 存在：第一波搶購不會因為 Prometheus 沒有前一個樣本而在 increase() 中消失。"""
+    import inspect
+    import re
+    from prometheus_client import REGISTRY
+    from app.observability import metrics
+    used = {o for o, _, _ in fs._PURCHASE_ERRORS.values()} | set(
+        re.findall(r'FLASH_PURCHASES\.labels\("(\w+)"\)', inspect.getsource(fs)))
+    assert used <= set(metrics.FLASH_PURCHASE_OUTCOMES)
+    assert {"confirmed", "duplicate", "failed"} == set(metrics.FLASH_ORDER_OUTCOMES)
+    for o in metrics.FLASH_PURCHASE_OUTCOMES:
+        assert REGISTRY.get_sample_value("flash_sale_purchases_total", {"outcome": o}) is not None
+    for o in metrics.FLASH_ORDER_OUTCOMES:
+        assert REGISTRY.get_sample_value("flash_sale_orders_total", {"outcome": o}) is not None

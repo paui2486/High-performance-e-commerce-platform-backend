@@ -41,6 +41,7 @@ services:
       - alertmanager_data:/alertmanager   # 靜音設定與通知紀錄，重啟後不會重複通知
     secrets:
       - alertmanager_slack_webhook
+      - alertmanager_deadmansswitch_url
     ports:
       - "127.0.0.1:9093:9093"
     networks:
@@ -260,6 +261,8 @@ secrets:
     file: ./secrets/pgbouncer_exporter_pgpass
   alertmanager_slack_webhook:
     file: ./secrets/alertmanager_slack_webhook
+  alertmanager_deadmansswitch_url:
+    file: ./secrets/alertmanager_deadmansswitch_url
 
 volumes:
   alertmanager_data:

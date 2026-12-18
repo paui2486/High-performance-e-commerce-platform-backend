@@ -135,6 +135,16 @@ FLASH_ORDERS = Counter(
     "flash_sale_orders_total", "Flash sale reservations processed by the worker, by outcome", ["outcome"]
 )
 
+# 秒殺是部署後突然湧入的短時間流量：label 若在第一次 inc() 才建立，Prometheus 抓到的第一個值就已經是幾百，
+# increase() / rate() 沒有前一個樣本可比、整段搶購算成 0（實測 1,000 個 accepted 在 dashboard 顯示 0）。
+# 啟動時先把所有 outcome 建成 0。
+FLASH_PURCHASE_OUTCOMES = ("accepted", "sold_out", "sold_out_cached", "duplicate", "not_started", "ended", "not_found")
+FLASH_ORDER_OUTCOMES = ("confirmed", "duplicate", "failed")
+for _o in FLASH_PURCHASE_OUTCOMES:
+    FLASH_PURCHASES.labels(_o)
+for _o in FLASH_ORDER_OUTCOMES:
+    FLASH_ORDERS.labels(_o)
+
 
 def render() -> tuple[bytes, str]:
     if _MULTIPROC_DIR:
