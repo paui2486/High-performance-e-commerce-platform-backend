@@ -987,7 +987,7 @@ COMMIT;
   - 這兩者的密碼都只在第一次初始化時套用。
 - **重啟 Redis 的瞬間**：限流的 pipeline 會有零星「Connection closed by server」（實測 2 次，fail-open，請求不受影響），`RedisErrors` 告警會短暫觸發後自行解除。
 - **`RedisAclDenied` 觸發時**：用管理員帳號執行 `ACL LOG` 查看被拒絕的使用者、指令與 key，再決定要補白名單還是追查來源（白名單外的指令也可能是入侵跡象）。
-- **`docker/.env.backup.20251103_172124`** 是早期提交進 git 的檔案，內容是範例值，不是真實密碼，建議之後刪除。
+- ~~**`docker/.env.backup.20251103_172124`** 是早期提交進 git 的檔案，內容是範例值，不是真實密碼，建議之後刪除。~~ → 已刪除，`.gitignore` 加入 `.env.backup*`。檔案仍在 git 歷史中；內容是範例值，不需要改寫歷史。
 
 ### 7.19 Keyset pagination、商品快取
 
