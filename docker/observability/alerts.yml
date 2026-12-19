@@ -225,6 +225,14 @@ groups:
         annotations:
           summary: "{{ $value }} 場秒殺活動結束超過 10 分鐘仍未結算（order_expirer log: still being processed）"
 
+      # 開賣前預熱使用者快取失敗（快取 Redis / DB 不可用）：活動照常進行，但開賣瞬間每位買家各查一次 DB，
+      # 搶購延遲約翻倍（報告 §7.27）。開賣前 2 分鐘內才預熱，持續失敗時要在開賣前處理
+      - alert: FlashSalePrewarmFailing
+        expr: increase(flash_sale_prewarm_runs_total{result="error"}[5m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "秒殺開賣前預熱使用者快取失敗（order_expirer log: flash sale prewarm failed）"
+
   - name: alerting-pipeline
     rules:
       - alert: AlertmanagerDown

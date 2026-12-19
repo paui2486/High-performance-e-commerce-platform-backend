@@ -61,3 +61,8 @@ class Reservation(BaseModel):
     order_id: Optional[int] = None
     checkout_id: Optional[int] = None
     reason: Optional[str] = None
+
+
+class FlashSubscription(BaseModel):
+    flash_sale_id: int
+    subscribed: bool

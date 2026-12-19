@@ -20,6 +20,10 @@
      不碰商品列：建立活動時已從商品庫存預留 quota 件（見 app/models/flash_sale.py）。
      commit 後把結果寫回 Redis（fs:res:<id>），client 以 GET /flash-sales/reservations/{id} 輪詢。
 
+  0. 開賣前預熱（order_expirer 每輪順便執行，prewarm_flash_sales）
+     買家可在開賣前登記關注（POST /flash-sales/{id}/subscribe）。開賣前 FLASH_PREWARM_LEAD_SECONDS 內，
+     把這些買家的使用者資料分批從 DB 載入快取 Redis：開賣瞬間的認證全部命中快取，不會上千人同時查 DB。
+
   3. 結算（order_expirer 每輪順便執行）
      活動結束 FLASH_FINALIZE_GRACE_SECONDS 後、且該活動已沒有處理中的搶購（fs:<id>:inflight = 0），
      把沒賣出的 quota - sold 件還回商品庫存。
@@ -38,6 +42,8 @@ Redis key（狀態 Redis：noeviction + AOF，ACL 前綴 fs:*）：
   fs:<id>:stock     剩餘名額
   fs:<id>:buyers    set：已搶到的買家
   fs:<id>:inflight  已搶到、worker 尚未處理完的數量（結算前必須為 0）
+  fs:<id>:subs      set：登記關注的買家（開賣前預熱用）
+  fs:<id>:warmed    已預熱（值為人數；存在就不再預熱）
   fs:stream         待建單的搶購（所有活動共用一個 stream）
   fs:res:<rid>      搶購結果：pending:<user> / confirmed:<user>:<order>:<checkout> / failed:<user>:<reason>
 """
@@ -58,6 +64,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.database import redis_client
+from app.dependencies.auth import cache_users
 from app.models.flash_sale import FlashSale
 from app.models.order import Checkout, Order
 from app.models.product import Product
@@ -66,8 +73,10 @@ from app.observability.metrics import FLASH_ORDERS, FLASH_PURCHASES, REDIS_ERROR
 from app.observability.tracing import inject_traceparent
 from app.repositories.order import order_repo
 from app.repositories.product import product_repo
-from app.schemas.flash_sale import FlashPurchase, FlashSaleCreate, FlashSaleStatus, Reservation
+from app.repositories.user import user_repo
+from app.schemas.flash_sale import FlashPurchase, FlashSaleCreate, FlashSaleStatus, FlashSubscription, Reservation
 from app.schemas.flash_sale import FlashSale as FlashSaleSchema
+from app.schemas.user import User as UserSchema
 from app.services.product_cache import invalidate_marked, mark_products_changed
 
 logger = logging.getLogger(__name__)
@@ -154,7 +163,7 @@ async def get_inflight(redis, sale_id: int) -> int:
 async def expire_sale_keys(redis, sale_id: int, seconds: int = 86400) -> None:
     # 活動 key 保留一段時間供查詢 / 排查後自動刪除（buyers set 可能很大）
     async with redis.pipeline(transaction=False) as pipe:
-        for part in ("meta", "stock", "buyers", "inflight"):
+        for part in ("meta", "stock", "buyers", "inflight", "subs", "warmed"):
             pipe.expire(key(sale_id, part), seconds)
         await pipe.execute()
 
@@ -214,15 +223,19 @@ class FlashSaleService:
 
     # ---- 查詢活動 -------------------------------------------------------------
     @staticmethod
-    async def get_sale_status(db: AsyncSession, sale_id: int) -> FlashSaleStatus:
+    async def _get_sale(db: AsyncSession, sale_id: int) -> FlashSale:
         cached = _sale_cache.get(sale_id)
         if cached and cached[0] > time.monotonic():
-            sale = cached[1]
-        else:
-            sale = (await db.execute(select(FlashSale).where(FlashSale.id == sale_id))).scalar_one_or_none()
-            if sale is None:
-                raise _http(status.HTTP_404_NOT_FOUND, "Flash sale not found")
-            _sale_cache[sale_id] = (time.monotonic() + _SALE_CACHE_SECONDS, sale)
+            return cached[1]
+        sale = (await db.execute(select(FlashSale).where(FlashSale.id == sale_id))).scalar_one_or_none()
+        if sale is None:
+            raise _http(status.HTTP_404_NOT_FOUND, "Flash sale not found")
+        _sale_cache[sale_id] = (time.monotonic() + _SALE_CACHE_SECONDS, sale)
+        return sale
+
+    @staticmethod
+    async def get_sale_status(db: AsyncSession, sale_id: int) -> FlashSaleStatus:
+        sale = await FlashSaleService._get_sale(db, sale_id)
         now = datetime.now(timezone.utc)
         state = "scheduled" if now < sale.starts_at else ("active" if now < sale.ends_at else "ended")
         remaining = 0
@@ -233,6 +246,37 @@ class FlashSaleService:
                 raise _redis_unavailable(exc)
         return FlashSaleStatus(**FlashSaleSchema.model_validate(sale).model_dump(),
                                remaining=remaining, state=state)
+
+    # ---- 登記關注（開賣前預熱用）---------------------------------------------------
+    @staticmethod
+    async def subscribe(db: AsyncSession, sale_id: int, user: UserSchema) -> FlashSubscription:
+        """
+        買家登記關注活動（重複登記沒有副作用）。開賣前由 order_expirer 把登記的買家載入使用者快取。
+        已進入預熱時段（或已開賣）才登記的人，預熱已跑過，這裡直接把自己寫進快取（user 是剛認證完的資料）。
+        """
+        settings = get_settings()
+        sale = await FlashSaleService._get_sale(db, sale_id)
+        now = datetime.now(timezone.utc)
+        if now >= sale.ends_at:
+            raise _http(status.HTTP_410_GONE, "Flash sale has ended")
+        subs = key(sale_id, "subs")
+        try:
+            async with redis_client.pipeline(transaction=False) as pipe:
+                pipe.sadd(subs, user.id)
+                # 活動結束一天後自動刪除（結算時也會設定，這裡是活動被放棄、沒有結算時的保險）
+                pipe.expire(subs, int((sale.ends_at - now).total_seconds()) + 86400)
+                await pipe.execute()
+        except RedisError as exc:
+            raise _redis_unavailable(exc)
+
+        prewarm_ttl = _prewarm_ttl(sale, now, settings)
+        if prewarm_ttl is not None:
+            try:
+                await cache_users([user], prewarm_ttl)
+            except RedisError as exc:     # 只影響效能（開賣時查 DB），不影響登記
+                REDIS_ERRORS.labels("user_cache").inc()
+                logger.warning("Flash sale late prewarm failed: %s", exc)
+        return FlashSubscription(flash_sale_id=sale_id, subscribed=True)
 
     # ---- 搶購 ----------------------------------------------------------------
     @staticmethod
@@ -428,6 +472,67 @@ async def process_entries(session_factory, redis, raw: Iterable[Tuple[str, dict]
 
 
 # ---- 結算 --------------------------------------------------------------------
+
+def _prewarm_ttl(sale: FlashSale, now: datetime, settings) -> Optional[int]:
+    """
+    在預熱時段內（開賣前 LEAD 秒 ~ 開賣後 HOLD 秒）回傳預熱快取的 TTL（保留到開賣後 HOLD 秒）；否則 None。
+    """
+    until_start = (sale.starts_at - now).total_seconds()
+    if now >= sale.ends_at or not -settings.FLASH_PREWARM_HOLD_SECONDS < until_start <= settings.FLASH_PREWARM_LEAD_SECONDS:
+        return None
+    return int(until_start + settings.FLASH_PREWARM_HOLD_SECONDS)
+
+
+_PREWARM_CHUNK = 1000
+
+
+async def prewarm_flash_sales(session_factory, redis=None, now: Optional[datetime] = None) -> int:
+    """
+    開賣前預熱：即將開賣（FLASH_PREWARM_LEAD_SECONDS 內）且尚未預熱的活動，把登記關注的買家
+    從 DB 分批載入使用者快取（每批 1,000 人：一條 SELECT … WHERE id IN (…) 加一個 Redis pipeline）。
+    停用的帳號不寫入（認證時照常查 DB 後拒絕）。回傳預熱的人數。
+
+    每場只預熱一次（fs:<id>:warmed）；中途失敗不設標記，下一輪重來（SET 覆寫沒有副作用）。
+    多個 expirer 同時執行只會重複寫入同樣的資料。
+    """
+    settings = get_settings()
+    redis = redis or redis_client
+    now = now or datetime.now(timezone.utc)
+    async with session_factory() as db:
+        sales = (await db.execute(
+            select(FlashSale).where(
+                FlashSale.finalized_at.is_(None),
+                FlashSale.starts_at <= now + timedelta(seconds=settings.FLASH_PREWARM_LEAD_SECONDS),
+                FlashSale.starts_at > now - timedelta(seconds=settings.FLASH_PREWARM_HOLD_SECONDS),
+                FlashSale.ends_at > now,
+            ).order_by(FlashSale.starts_at)
+        )).scalars().all()
+
+    total = 0
+    for sale in sales:
+        ttl = _prewarm_ttl(sale, now, settings)
+        if ttl is None or await redis.exists(key(sale.id, "warmed")):
+            continue
+        started = time.monotonic()
+        ids: List[int] = []
+        async for member in redis.sscan_iter(key(sale.id, "subs"), count=_PREWARM_CHUNK):
+            ids.append(int(member))
+            if len(ids) >= settings.FLASH_PREWARM_MAX_USERS:
+                break
+        warmed = 0
+        for i in range(0, len(ids), _PREWARM_CHUNK):
+            chunk = ids[i:i + _PREWARM_CHUNK]
+            async with session_factory() as db:
+                users = [UserSchema.model_validate(r) for r in await user_repo.get_active_many(db, chunk)]
+            warmed += await cache_users(users, ttl)
+        await redis.set(key(sale.id, "warmed"), warmed, ex=ttl)
+        total += warmed
+        logger.info("flash sale users prewarmed", extra={"fields": {
+            "flash_sale_id": sale.id, "subscribers": len(ids), "warmed": warmed, "ttl_seconds": ttl,
+            "starts_in_seconds": round((sale.starts_at - now).total_seconds(), 1),
+            "ms": round((time.monotonic() - started) * 1000, 1)}})
+    return total
+
 
 async def finalize_ended_sales(session_factory, redis, grace_seconds: int) -> int:
     """

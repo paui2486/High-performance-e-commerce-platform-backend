@@ -4,7 +4,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_read_db, get_write_db
 from app.dependencies.auth import get_current_user, require_seller_or_admin
 from app.routing import CommitBeforeResponseRoute
-from app.schemas.flash_sale import FlashPurchase, FlashSale, FlashSaleCreate, FlashSaleStatus, Reservation
+from app.schemas.flash_sale import (
+    FlashPurchase, FlashSale, FlashSaleCreate, FlashSaleStatus, FlashSubscription, Reservation,
+)
 from app.schemas.user import User
 from app.services.flash_sale import flash_sale_service
 
@@ -38,6 +40,20 @@ async def get_reservation(
 async def get_flash_sale(sale_id: int = SaleId, db: AsyncSession = Depends(get_read_db)):
     """活動資訊與目前剩餘名額（不需登入）。"""
     return await flash_sale_service.get_sale_status(db, sale_id)
+
+
+@router.post("/{sale_id}/subscribe", response_model=FlashSubscription,
+             responses={404: {"description": "活動不存在"}, 410: {"description": "活動已結束"}})
+async def subscribe(
+    sale_id: int = SaleId,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_read_db),
+):
+    """
+    登記關注（開賣提醒）。重複登記沒有副作用。
+    登記的買家會在開賣前預先載入快取，開賣瞬間搶購不必等 DB 查使用者資料。
+    """
+    return await flash_sale_service.subscribe(db, sale_id, current_user)
 
 
 @router.post(

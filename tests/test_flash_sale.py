@@ -437,7 +437,7 @@ async def test_finalize_skips_inflight_and_returns_unsold():
     upd_db.commit.assert_awaited_once()
     # 只對結算的活動設定 key 到期
     assert {a[0] for n, a, _ in redis.calls if n == "expire"} == {
-        "fs:2:meta", "fs:2:stock", "fs:2:buyers", "fs:2:inflight"}
+        "fs:2:meta", "fs:2:stock", "fs:2:buyers", "fs:2:inflight", "fs:2:subs", "fs:2:warmed"}
 
 
 @pytest.mark.asyncio
@@ -472,6 +472,179 @@ async def test_finalize_stops_when_redis_down():
         yield select_db
     assert await fs.finalize_ended_sales(factory, redis, 30) == 0
     assert redis.get.await_count == 1
+
+
+# ---- 登記關注與開賣前預熱 ---------------------------------------------------------
+
+PREWARM = SimpleNamespace(FLASH_PREWARM_LEAD_SECONDS=120, FLASH_PREWARM_HOLD_SECONDS=300,
+                          FLASH_PREWARM_MAX_USERS=100_000)
+
+
+def _sale(starts_in: float, lasts: float = 3600, sale_id: int = 5):
+    return SimpleNamespace(id=sale_id, starts_at=NOW + timedelta(seconds=starts_in),
+                           ends_at=NOW + timedelta(seconds=starts_in + lasts))
+
+
+def _buyer(uid: int = 1):
+    from app.schemas.user import User
+    return User(id=uid, email=f"u{uid}@example.com", username=f"u{uid}", role="buyer",
+                is_active=True, is_verified=False)
+
+
+@pytest.mark.parametrize("starts_in,lasts,expected", [
+    (121, 3600, None),       # 還沒進入預熱時段
+    (120, 3600, 420),        # 剛進入：保留到開賣後 HOLD 秒
+    (30, 3600, 330),
+    (0, 3600, 300),
+    (-100, 3600, 200),       # 已開賣：保留到開賣後 HOLD 秒為止
+    (-300, 3600, None),      # 已超過 HOLD：不再預熱
+    (-50, 40, None),         # 已結束
+])
+def test_prewarm_ttl_window(starts_in, lasts, expected):
+    assert fs._prewarm_ttl(_sale(starts_in, lasts), NOW, PREWARM) == expected
+
+
+class _SubRedis(_Redis):
+    def __init__(self, fail=False):
+        super().__init__()
+        self.fail = fail
+
+    def pipeline(self, transaction=True):
+        pipe = _Pipe(self.calls)
+        if self.fail:
+            async def boom():
+                from redis.exceptions import ConnectionError as RCE
+                raise RCE("down")
+            pipe.execute = boom
+        return pipe
+
+
+@pytest.mark.asyncio
+async def test_subscribe_before_window_only_records():
+    redis, cache = _SubRedis(), AsyncMock()
+    with patch.object(fs, "redis_client", redis), patch.object(fs, "cache_users", cache), \
+         patch.object(fs, "get_settings", return_value=PREWARM), \
+         patch.object(fs.FlashSaleService, "_get_sale", AsyncMock(return_value=_sale(3600, 600))):
+        r = await fs.flash_sale_service.subscribe(MagicMock(), 5, _buyer(7))
+    assert r.subscribed and r.flash_sale_id == 5
+    assert redis.calls[0] == ("sadd", ("fs:5:subs", 7), {})
+    name, (k, ttl), _ = redis.calls[1]
+    assert (name, k) == ("expire", "fs:5:subs") and 4199 <= ttl <= 4200 + 86400
+    cache.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_subscribe_inside_window_warms_self_and_tolerates_cache_failure():
+    from redis.exceptions import ConnectionError as RCE
+    cache = AsyncMock(side_effect=RCE("cache down"))
+    with patch.object(fs, "redis_client", _SubRedis()), patch.object(fs, "cache_users", cache), \
+         patch.object(fs, "get_settings", return_value=PREWARM), \
+         patch.object(fs.FlashSaleService, "_get_sale", AsyncMock(return_value=_sale(30))):
+        r = await fs.flash_sale_service.subscribe(MagicMock(), 5, _buyer(7))
+    assert r.subscribed                       # 快取寫入失敗不影響登記
+    (users, ttl), _ = cache.call_args
+    assert [u.id for u in users] == [7] and 300 < ttl <= 330
+
+
+@pytest.mark.asyncio
+async def test_subscribe_ended_is_410_and_redis_down_is_503():
+    with patch.object(fs, "redis_client", _SubRedis()), \
+         patch.object(fs.FlashSaleService, "_get_sale", AsyncMock(return_value=_sale(-100, 50))):
+        with pytest.raises(HTTPException) as e:
+            await fs.flash_sale_service.subscribe(MagicMock(), 5, _buyer())
+    assert e.value.status_code == 410
+    with patch.object(fs, "redis_client", _SubRedis(fail=True)), \
+         patch.object(fs.FlashSaleService, "_get_sale", AsyncMock(return_value=_sale(600))):
+        with pytest.raises(HTTPException) as e:
+            await fs.flash_sale_service.subscribe(MagicMock(), 5, _buyer())
+    assert e.value.status_code == 503
+
+
+class _WarmRedis:
+    def __init__(self, members, warmed=()):
+        self.members, self.warmed, self.sets = members, set(warmed), []
+
+    async def exists(self, k):
+        return int(k in self.warmed)
+
+    async def sscan_iter(self, k, count=None):
+        for m in self.members.get(k, []):
+            yield str(m)
+
+    async def set(self, k, v, ex=None):
+        self.sets.append((k, v, ex))
+
+
+def _warm_db(sales, user_batches):
+    db = MagicMock()
+    db.execute = AsyncMock(side_effect=[_Result(scalars=sales)] + [_Result(scalars=b) for b in user_batches])
+    return db
+
+
+@pytest.mark.asyncio
+async def test_prewarm_loads_subscribers_in_chunks_and_marks_sale():
+    sale = _sale(60)
+    ids = list(range(1, 2501))
+    redis = _WarmRedis({"fs:5:subs": ids})
+    batches = [[_buyer(i) for i in ids[:1000]], [_buyer(i) for i in ids[1000:2000]], [_buyer(i) for i in ids[2000:2400]]]
+    db = _warm_db([sale], batches)
+    cache = AsyncMock(side_effect=lambda users, ttl: len(list(users)))
+    with patch.object(fs, "cache_users", cache), patch.object(fs, "get_settings", return_value=PREWARM):
+        assert await fs.prewarm_flash_sales(_factory(db), redis, NOW) == 2400   # 100 人停用：不寫入
+    sale_sql = _sql(db.execute.await_args_list[0].args[0])
+    assert "finalized_at IS NULL" in sale_sql and "starts_at <=" in sale_sql and "ends_at >" in sale_sql
+    user_sql = _sql(db.execute.await_args_list[1].args[0])
+    assert "users.id IN" in user_sql and "users.is_active IS true" in user_sql
+    assert [len(c.args[0]) for c in cache.await_args_list] == [1000, 1000, 400]
+    assert {c.args[1] for c in cache.await_args_list} == {360}
+    assert redis.sets == [("fs:5:warmed", 2400, 360)]
+
+
+@pytest.mark.asyncio
+async def test_prewarm_skips_already_warmed_and_caps_users():
+    a, b = _sale(60, sale_id=5), _sale(90, sale_id=6)
+    redis = _WarmRedis({"fs:5:subs": [1, 2], "fs:6:subs": list(range(1, 11))}, warmed={"fs:5:warmed"})
+    db = _warm_db([a, b], [[_buyer(i) for i in range(1, 4)]])
+    cache = AsyncMock(side_effect=lambda users, ttl: len(list(users)))
+    settings = SimpleNamespace(**{**vars(PREWARM), "FLASH_PREWARM_MAX_USERS": 3})
+    with patch.object(fs, "cache_users", cache), patch.object(fs, "get_settings", return_value=settings):
+        assert await fs.prewarm_flash_sales(_factory(db), redis, NOW) == 3
+    assert len(cache.await_args_list) == 1
+    assert redis.sets == [("fs:6:warmed", 3, 390)]
+
+
+@pytest.mark.asyncio
+async def test_prewarm_failure_leaves_sale_unmarked_for_retry():
+    from redis.exceptions import ConnectionError as RCE
+    redis = _WarmRedis({"fs:5:subs": [1]})
+    db = _warm_db([_sale(60)], [[_buyer(1)]])
+    with patch.object(fs, "cache_users", AsyncMock(side_effect=RCE("cache down"))), \
+         patch.object(fs, "get_settings", return_value=PREWARM):
+        with pytest.raises(RCE):
+            await fs.prewarm_flash_sales(_factory(db), redis, NOW)
+    assert redis.sets == []
+
+
+@pytest.mark.asyncio
+async def test_expirer_prewarm_errors_do_not_fail_the_sweep():
+    from app.jobs import expire_orders
+    with patch.object(expire_orders, "prewarm_flash_sales", AsyncMock(side_effect=RuntimeError("boom"))):
+        assert await expire_orders.prewarm() == 0
+    with patch.object(expire_orders, "prewarm_flash_sales", AsyncMock(return_value=42)):
+        assert await expire_orders.prewarm() == 42
+
+
+@pytest.mark.asyncio
+async def test_cache_users_uses_same_format_as_auth_cache():
+    from app.dependencies import auth
+    calls = []
+    with patch.object(auth, "redis_cache_client", _Redis()) as r:
+        r.calls = calls
+        assert await auth.cache_users([_buyer(3), _buyer(4)], 120) == 2
+        assert await auth.cache_users([], 120) == 0
+    assert [(n, a[0], kw) for n, a, kw in calls] == [("set", "user:3", {"ex": 120}), ("set", "user:4", {"ex": 120})]
+    from app.schemas.user import User
+    assert User.model_validate_json(calls[0][1][1]).id == 3
 
 
 # ---- metrics -----------------------------------------------------------------

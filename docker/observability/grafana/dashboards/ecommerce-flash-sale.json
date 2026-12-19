@@ -1183,7 +1183,7 @@
     {
       "id": 21,
       "type": "row",
-      "title": "結算（order_expirer）",
+      "title": "開賣前預熱與結算（order_expirer）",
       "collapsed": false,
       "gridPos": {
         "x": 0,
@@ -1315,6 +1315,126 @@
     },
     {
       "id": 24,
+      "type": "stat",
+      "title": "預熱使用者",
+      "description": "開賣前 FLASH_PREWARM_LEAD_SECONDS 內，把登記關注的買家載入使用者快取（開賣瞬間認證不必查 DB）。0 而有活動開賣：沒有人登記，或預熱失敗",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 39,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(increase(flash_sale_users_prewarmed_total[$__range])) or vector(0)",
+          "legendFormat": "",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "stat",
+      "title": "預熱失敗",
+      "description": "快取 Redis / DB 不可用；告警 FlashSalePrewarmFailing。活動照常進行，但開賣瞬間會大量查 DB",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 39,
+        "w": 4,
+        "h": 4
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(increase(flash_sale_prewarm_runs_total{result=\"error\"}[$__range])) or vector(0)",
+          "legendFormat": "",
+          "instant": true
+        }
+      ]
+    },
+    {
+      "id": 26,
       "type": "table",
       "title": "最近的建單批次（Tempo）",
       "description": "每一批一個 trace，含該批的每一條 SQL，並以 span link 連回搶購請求。點 Trace ID 開啟時間軸",

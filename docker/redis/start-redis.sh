@@ -40,13 +40,14 @@ case "$role" in
         #       登入失敗計數（GET / TTL / INCRBY / EXPIRE / DEL；redis-py 的 incr() 實際送出 INCRBY）
         # fs:*  秒殺（app/services/flash_sale.py）：搶購 Lua script（HMGET / TIME / SISMEMBER / GET / DECR / SADD /
         #       INCR / XADD / SET）；建立活動 SET / HSET；worker（app/jobs/flash_sale_worker.py）XGROUP CREATE /
-        #       XREADGROUP / XAUTOCLAIM / XLEN / XACK / XDEL / SREM / INCRBY / DECRBY；結算 GET / EXPIRE
+        #       XREADGROUP / XAUTOCLAIM / XLEN / XACK / XDEL / SREM / INCRBY / DECRBY；結算 GET / EXPIRE；
+        #       登記關注 SADD / EXPIRE、開賣前預熱 EXISTS / SSCAN / SET（買家資料寫入快取 Redis 的 user:*）
         # 新增 Redis 操作時，tests/test_redis_acl.py 會檢查送出的指令是否都在這份白名單內
         APP_KEYS='~bl:* ~rl:* ~fs:*'
-        APP_CMDS='+get +set +exists +del +incrby +expire +ttl +time +evalsha +script|load +hset +hmget +sismember +sadd +srem +incr +decr +decrby +xadd +xgroup|create +xreadgroup +xautoclaim +xlen +xack +xdel'
+        APP_CMDS='+get +set +exists +del +incrby +expire +ttl +time +evalsha +script|load +hset +hmget +sismember +sadd +srem +incr +decr +decrby +xadd +xgroup|create +xreadgroup +xautoclaim +xlen +xack +xdel +sscan'
         ;;
     cache)
-        # user:*     使用者快取（app/dependencies/auth.py）：GET / SET / DEL
+        # user:*     使用者快取（app/dependencies/auth.py；秒殺開賣前預熱也寫這裡）：GET / SET / DEL
         # product:*  商品詳情快取、plist:* 商品列表快取（app/services/product_cache.py）：GET / SET / DEL
         # 新增快取種類時，要在這裡加上 key 前綴
         APP_KEYS='~user:* ~product:* ~plist:*'

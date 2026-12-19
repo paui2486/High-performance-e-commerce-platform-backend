@@ -139,6 +139,16 @@ class Settings(BaseSettings):
     # 活動結束多久之後才結算（把沒賣出的 quota 還回商品庫存）。結算前還會確認該活動已沒有處理中的搶購；
     # 這段緩衝也涵蓋 Redis（TIME）與 PostgreSQL（now()）之間的時鐘差
     FLASH_FINALIZE_GRACE_SECONDS: int = 30
+    # 開賣前預熱使用者快取（app/services/flash_sale.py prewarm_flash_sales，由 order_expirer 每輪執行）：
+    # 開賣瞬間上千位買家同時第一次呼叫 API，使用者快取冷的話每人各查一次 DB，搶購延遲約翻倍（報告 §7.26）。
+    # 在開賣前 LEAD 秒內，把登記關注（POST /flash-sales/{id}/subscribe）的買家一次載入快取。
+    # LEAD 必須大於 ORDER_EXPIRY_INTERVAL_SECONDS，否則可能在開賣後才輪到預熱。
+    FLASH_PREWARM_LEAD_SECONDS: int = Field(default=120, ge=10, le=3600)
+    # 預熱的快取保留到開賣後多久（之後回到一般的 60 秒 TTL）。
+    # 代價：這段期間內停用帳號、變更角色，對這些買家最多延遲 LEAD + 掃描間隔 + HOLD 秒生效
+    # （除非呼叫 invalidate_user_cache）
+    FLASH_PREWARM_HOLD_SECONDS: int = Field(default=300, ge=0, le=3600)
+    FLASH_PREWARM_MAX_USERS: int = Field(default=100_000, ge=0)   # 單場最多預熱人數（快取 Redis 記憶體上限）
 
     # 商品讀取快取（app/services/product_cache.py，存在快取 Redis）
     PRODUCT_CACHE_ENABLED: bool = True

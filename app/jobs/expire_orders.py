@@ -29,7 +29,7 @@ from app.observability.log import setup_logging
 from app.observability.tracing import get_tracer, setup_tracing, shutdown_tracing
 from app.observability.metrics import ORDER_TRANSITIONS
 from app.repositories.order import order_repo
-from app.services.flash_sale import count_unfinalized_overdue, finalize_ended_sales
+from app.services.flash_sale import count_unfinalized_overdue, finalize_ended_sales, prewarm_flash_sales
 from app.services.product_cache import invalidate_marked
 
 log = logging.getLogger("app.jobs.expire_orders")
@@ -47,6 +47,12 @@ FLASH_SALES_FINALIZED = Counter("flash_sales_finalized_total", "Flash sales sett
 FLASH_SALES_UNFINALIZED = Gauge(
     "flash_sales_unfinalized_overdue", "Flash sales ended more than 10 minutes ago but not settled yet"
 )
+
+FLASH_USERS_PREWARMED = Counter("flash_sale_users_prewarmed_total",
+                                "Subscribed buyers loaded into the user cache before a flash sale starts")
+FLASH_PREWARM_RUNS = Counter("flash_sale_prewarm_runs_total", "Flash sale prewarm runs", ["result"])
+for _r in ("success", "error"):
+    FLASH_PREWARM_RUNS.labels(_r)
 
 
 async def run_once(session_factory=SessionLocal, timeout: timedelta = None, batch_size: int = None) -> int:
@@ -93,6 +99,25 @@ async def settle_flash_sales(session_factory=SessionLocal, redis=redis_client) -
     return finalized
 
 
+async def prewarm(session_factory=SessionLocal, redis=redis_client) -> int:
+    """
+    秒殺開賣前預熱使用者快取（app/services/flash_sale.py prewarm_flash_sales）。
+    失敗只記錄並計數，不讓逾時取消 / 結算這一輪失敗：預熱只影響效能，快取 Redis 故障時不該觸發 OrderExpirerStalled。
+    """
+    settings = get_settings()
+    try:
+        warmed = await asyncio.wait_for(prewarm_flash_sales(session_factory, redis),
+                                        timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
+    except Exception:
+        FLASH_PREWARM_RUNS.labels("error").inc()
+        log.exception("flash sale prewarm failed")
+        return 0
+    FLASH_PREWARM_RUNS.labels("success").inc()
+    if warmed:
+        FLASH_USERS_PREWARMED.inc(warmed)
+    return warmed
+
+
 async def main(once: bool = False) -> None:
     settings = get_settings()
     setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
@@ -115,13 +140,15 @@ async def main(once: bool = False) -> None:
         while not stop.is_set():
             started = time.monotonic()
             try:
-                # 每一輪一個 trace（逾時取消 + 秒殺結算），其中的 SQL / Redis 是子 span
+                # 每一輪一個 trace（逾時取消 + 秒殺結算 + 開賣前預熱），其中的 SQL / Redis 是子 span
                 with tracer.start_as_current_span("order_expirer.sweep") as span:
                     count = await asyncio.wait_for(run_once(), timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
                     settled = await asyncio.wait_for(settle_flash_sales(),
                                                      timeout=settings.ORDER_EXPIRY_SWEEP_TIMEOUT_SECONDS)
+                    warmed = await prewarm()
                     span.set_attribute("orders.expired", count)
                     span.set_attribute("flash_sales.finalized", settled)
+                    span.set_attribute("flash_sales.users_prewarmed", warmed)
                 EXPIRY_RUNS.labels("success").inc()
                 LAST_SUCCESS.set_to_current_time()
                 log.debug("expiry sweep done", extra={"fields": {

@@ -17,7 +17,7 @@ Redis 故障策略：
 import hashlib
 import logging
 import time
-from typing import Optional, Sequence, Tuple
+from typing import Iterable, Optional, Sequence, Tuple
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 bearer = HTTPBearer()
 
 USER_CACHE_TTL = 60  # 秒；停用帳號或變更角色後最多延遲這麼久生效，除非呼叫 invalidate_user_cache
+# 例外：秒殺開賣前預熱的買家以較長 TTL 寫入（cache_users，見 config.FLASH_PREWARM_HOLD_SECONDS）
 _USER_CACHE_KEY = "user:{}"
 _BLACKLIST_KEY = "bl:{}"
 
@@ -206,6 +207,21 @@ async def _load_user_from_db(user_id) -> Optional[User]:
         REDIS_ERRORS.labels("user_cache").inc()
         logger.warning("User cache write failed: %s", exc)
     return user
+
+
+async def cache_users(users: Iterable[User], ttl: int) -> int:
+    """
+    以指定 TTL 把使用者寫入快取 Redis（秒殺預熱）。與 _load_user_from_db 回填的格式相同，
+    get_current_user 讀到的就是一般的快取命中。一個 pipeline 送出；失敗時拋 RedisError，由呼叫端決定如何處理。
+    """
+    users = list(users)
+    if not users:
+        return 0
+    async with redis_cache_client.pipeline(transaction=False) as pipe:
+        for user in users:
+            pipe.set(_USER_CACHE_KEY.format(user.id), user.model_dump_json(), ex=max(1, int(ttl)))
+        await pipe.execute()
+    return len(users)
 
 
 async def load_user(user_id: int) -> Optional[User]:

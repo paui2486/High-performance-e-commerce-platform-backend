@@ -239,10 +239,14 @@ POST /flash-sales/{id}/purchase ─→ Redis Lua（時間窗、每人一件、�
 - **不超賣、一人一單**：DB 是帳本（`sold <= quota` CHECK、唯一索引 `(flash_sale_id, buyer_id)`），Redis 只決定誰有資格進入建單。
 - **worker 掛掉不掉單**：entry 在 commit 後才 ack，重啟後重新處理；以 `checkout.idempotency_key = fs-<reservation_id>` 去重。
   實測秒殺進行中 `kill -9` worker、4 秒後重啟：1,000 單全數建立、無重複。
+- **開賣前預熱使用者快取**：開賣瞬間上千位買家同時第一次呼叫 API，使用者快取冷的話每人各查一次 DB，搶購延遲約翻倍（報告 §7.26）。
+  買家可先 `POST /flash-sales/{id}/subscribe` 登記關注；開賣前 2 分鐘內（`FLASH_PREWARM_LEAD_SECONDS`），order_expirer 把登記的買家
+  每 1,000 人一條 SELECT 載入快取 Redis（5,000 人約 0.4 秒）。實測開賣時 DB 查詢從約 4,500 筆降到 8–34 筆，搶購 p50 4.7 → 2.3 秒（報告 §7.27）。
+  代價：預熱的快取保留到開賣後 5 分鐘（`FLASH_PREWARM_HOLD_SECONDS`），這段期間停用帳號對這些買家最多延遲約 7.5 分鐘生效。
 - API 見 `api_documentation.md`「秒殺」；建立活動需賣家（自己的商品）或管理員。
-- Grafana dashboard「E-commerce Flash Sale」：搶購結果、秒殺 API 延遲 / 狀態碼、worker backlog / 批次耗時、結算，以及最近建單批次的 Tempo trace。
-- 監控：`flash_sale_purchases_total{outcome}`、`flash_sale_orders_total{outcome}`、`flash_worker_backlog`、`flash_worker_batch_seconds`；
-  告警 `FlashSaleWorkerDown`、`FlashSaleBacklog`、`FlashSaleOrdersFailing`、`FlashSaleNotSettled`。
+- Grafana dashboard「E-commerce Flash Sale」：搶購結果、秒殺 API 延遲 / 狀態碼、worker backlog / 批次耗時、開賣前預熱、結算，以及最近建單批次的 Tempo trace。
+- 監控：`flash_sale_purchases_total{outcome}`、`flash_sale_orders_total{outcome}`、`flash_worker_backlog`、`flash_worker_batch_seconds`、
+  `flash_sale_users_prewarmed_total`；告警 `FlashSaleWorkerDown`、`FlashSaleBacklog`、`FlashSaleOrdersFailing`、`FlashSaleNotSettled`、`FlashSalePrewarmFailing`。
 - 需要 Redis ACL 的 `~fs:*` 與 stream 指令（`docker/redis/start-redis.sh` 已設定；升級時重啟 redis 容器）。
 - nginx 的 `worker_connections` 調到 8192（`docker/nginx-main.conf`）：預設 1024 在數千個同時連線時直接拒絕連線。
 

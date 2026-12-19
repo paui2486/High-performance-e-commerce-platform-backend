@@ -75,7 +75,8 @@ class Recorder:
             self.noscript_once = False     # 第一次 EVALSHA 回 NOSCRIPT → redis-py 會 SCRIPT LOAD 後重送
             raise NoScriptError("NOSCRIPT")
         return {"exists": 0, "get": None, "evalsha": [1, 0], "script|load": "sha", "ttl": -2,
-                "xreadgroup": [], "xautoclaim": ["0-0", [], []], "xlen": 0}.get(name, 1)
+                "xreadgroup": [], "xautoclaim": ["0-0", [], []], "xlen": 0,
+                "sscan": [0, ["1", "2"]]}.get(name, 1)
 
     async def pipeline_execute(self, pipe, raise_on_error=True):
         for args, _ in pipe.command_stack:
@@ -162,6 +163,19 @@ async def _exercise_flash_sale():
     with patch.object(fs, "_process_sale", AsyncMock(return_value={
             "a" * 32: ("confirmed", 10, 20), "b" * 32: ("failed", "sale_closed")})):
         await fs.process_entries(lambda: session, redis_client, entries)
+    # 登記關注（已進入預熱時段：同時寫自己的使用者快取）與開賣前預熱（SSCAN 登記名單 → 寫使用者快取 → 標記）
+    sale = SimpleNamespace(id=5, starts_at=now + timedelta(seconds=30), ends_at=now + timedelta(hours=1))
+    buyer = auth.User(id=1, email="a@example.com", username="a", role="buyer", is_active=True, is_verified=False)
+    with patch.object(fs.FlashSaleService, "_get_sale", AsyncMock(return_value=sale)):
+        await fs.flash_sale_service.subscribe(MagicMock(), 5, buyer)
+    db = MagicMock()
+    db.__aenter__ = AsyncMock(return_value=db)
+    db.__aexit__ = AsyncMock(return_value=False)
+    db.execute = AsyncMock(side_effect=[
+        MagicMock(scalars=lambda: MagicMock(all=lambda: [sale])),
+        MagicMock(scalars=lambda: MagicMock(all=lambda: [buyer])),
+    ])
+    assert await fs.prewarm_flash_sales(lambda: db, redis_client, now) == 1
 
 
 @pytest.mark.asyncio
@@ -170,7 +184,8 @@ async def test_every_command_the_app_sends_is_allowed(rec):
     sent = {(inst, cmd) for inst, cmd, _ in rec.calls}
     # 確認真的走過每條路徑（避免 patch 失效時測試空轉通過）
     assert {"exists", "set", "evalsha", "script|load", "get", "ttl", "incrby", "expire", "del", "ping",
-            "hset", "xgroup|create", "xreadgroup", "xautoclaim", "xlen", "srem", "decrby", "xack", "xdel"} <= \
+            "hset", "xgroup|create", "xreadgroup", "xautoclaim", "xlen", "srem", "decrby", "xack", "xdel",
+            "sadd", "sscan"} <= \
         {cmd for inst, cmd in sent if inst == "state"}
     assert {"get", "set", "del", "ping"} <= {cmd for inst, cmd in sent if inst == "cache"}
     denied = sorted((inst, cmd) for inst, cmd in sent
