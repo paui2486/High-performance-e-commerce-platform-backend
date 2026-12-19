@@ -103,6 +103,7 @@ docker-compose -f docker-compose.yml up -d app1 app2 nginx order_expirer     # �
 | `PRODUCT_CACHE_TTL` | `30` | 詳情 TTL（秒），寫入時會主動失效，TTL 只是兜底 |
 | `PRODUCT_NEGATIVE_TTL` | `10` | 不存在 / 已下架商品的 404 快取 |
 | `PRODUCT_LIST_CACHE_TTL` | `10` | 列表 TTL，不主動失效 |
+| `CART_MAX_ITEMS` | `100` | 每個購物車最多幾種商品，超過回 400（已在車內的商品仍可累加數量） |
 
 ### 資料庫連線池（PgBouncer）
 

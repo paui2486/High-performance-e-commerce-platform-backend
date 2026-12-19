@@ -1,11 +1,33 @@
 from typing import List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload
 from app.models.cart import CartItem
 from app.models.product import Product
 from app.repositories.base import BaseRepository
+
+
+# 加入購物車的原子 upsert（CartRepository.add_quantity）。
+# - 取代原本的「SELECT → Python 中 += → UPDATE / INSERT → refresh → 再 SELECT」（5 條 SQL）。
+#   原寫法在並發時會遺失更新：實測同一使用者並發加入 20 次，購物車只剩 4 個。
+# - 品項上限放在同一條 SQL 的 WHERE（INSERT … SELECT … WHERE 品項數 < 上限 OR 已在購物車中）：
+#   已在購物車中的商品照常進入 ON CONFLICT 累加；新的一種且已達上限時不寫入、RETURNING 沒有列。
+#   COUNT 走 (user_id, product_id) 唯一索引（Index Only Scan）；未達上限時 EXISTS 不會執行。
+#   同一帳號並發新增不同商品時，各交易看不到彼此未 commit 的列，最多超出並發數：軟上限，目的是封住無限成長。
+# - 為什麼寫成 text()：SQLAlchemy 無法快取 PostgreSQL 的 insert().on_conflict_do_update()（NO_CACHE_KEY），
+#   每次執行都重新編譯：原本的 upsert 每次 1.47 ms CPU，加上品項上限的子查詢後 2.44 ms。
+#   text() 可快取，0.44 ms（報告 §7.29）。from_statement 讓結果仍是 CartItem ORM 物件。
+_ADD_QUANTITY_SQL = text("""
+INSERT INTO cart_items (user_id, product_id, quantity)
+SELECT :user_id, :product_id, :quantity
+WHERE (SELECT count(*) FROM cart_items WHERE user_id = :user_id) < :max_items
+   OR EXISTS (SELECT 1 FROM cart_items WHERE user_id = :user_id AND product_id = :product_id)
+ON CONFLICT (user_id, product_id)
+DO UPDATE SET quantity = cart_items.quantity + excluded.quantity, updated_at = now()
+RETURNING cart_items.*
+""")
+_ADD_QUANTITY_STMT = select(CartItem).from_statement(_ADD_QUANTITY_SQL)
 
 
 class CartRepository(BaseRepository[CartItem]):
@@ -14,8 +36,11 @@ class CartRepository(BaseRepository[CartItem]):
     
     async def get_user_cart_items(self, db: AsyncSession, user_id: int) -> List[CartItem]:
         # ORDER BY id：依加入順序顯示。沒有排序時，列被更新 / rollback 後實體位置改變，畫面順序會跳動
+        # 一條 SQL（JOIN products）。原本 selectinload 是兩條（購物車列 → 商品 IN (…)），
+        # 每條 SQL 在 SQLAlchemy 端都有固定的編譯 / 結果處理成本：1 項時 CPU 1.58 → 0.91 ms（報告 §7.29）。
+        # innerjoin：product_id NOT NULL 且有 FK，每個購物車項目必有商品
         query = select(CartItem).options(
-            selectinload(CartItem.product)
+            joinedload(CartItem.product, innerjoin=True)
         ).where(CartItem.user_id == user_id).order_by(CartItem.id)
         result = await db.execute(query)
         return list(result.scalars().all())
@@ -61,22 +86,21 @@ class CartRepository(BaseRepository[CartItem]):
         db: AsyncSession,
         user_id: int,
         product_id: int,
-        quantity: int
-    ) -> CartItem:
+        quantity: int,
+        max_items: int,
+    ) -> Optional[CartItem]:
         """
         原子 upsert：一條 SQL 完成「不存在就新增、存在就累加」，回傳累加後的結果。
-
-        取代原本的「SELECT → Python 中 += → UPDATE / INSERT → refresh → 再 SELECT」（5 條 SQL）。
-        原寫法在並發時會遺失更新：實測同一使用者並發加入 20 次，購物車只剩 4 個。
+        購物車已有 max_items 種商品、且這是新的一種時不寫入，回傳 None（品項上限）。
+        SQL 與設計理由見 _ADD_QUANTITY_SQL。
         """
-        stmt = insert(CartItem).values(user_id=user_id, product_id=product_id, quantity=quantity)
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[CartItem.user_id, CartItem.product_id],
-            set_={"quantity": CartItem.quantity + stmt.excluded.quantity, "updated_at": func.now()},
-        ).returning(CartItem)
-        result = await db.execute(stmt, execution_options={"populate_existing": True})
-        return result.scalar_one()
-    
+        result = await db.execute(
+            _ADD_QUANTITY_STMT,
+            {"user_id": user_id, "product_id": product_id, "quantity": quantity, "max_items": max_items},
+            execution_options={"populate_existing": True},
+        )
+        return result.scalar_one_or_none()
+
     async def set_quantity(
         self, db: AsyncSession, user_id: int, product_id: int, quantity: int
     ) -> Optional[CartItem]:

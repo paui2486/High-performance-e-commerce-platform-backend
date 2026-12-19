@@ -350,6 +350,8 @@
 *   **Endpoint:** `POST /cart/items`
 *   **說明:** 將指定數量的商品加入購物車。如果商品已存在，則累加數量（並發請求也不會遺失數量）。
 *   **錯誤回應:** `404` 商品不存在或已下架；`400 Insufficient stock`：累加後的購物車數量超過庫存（不只檢查這次加入的數量）。
+    `400 Cart cannot contain more than 100 different products`：購物車已有 100 種商品（上限由 `CART_MAX_ITEMS` 設定），請先移除再加入新商品；
+    已在購物車的商品仍可累加數量。上限是軟上限：同一使用者同時送出多個新增請求時，最多可能超出同時請求數。
 *   **認證:** `Bearer <access_token>`
 *   **請求主體 (Request Body):** `application/json`
     ```json

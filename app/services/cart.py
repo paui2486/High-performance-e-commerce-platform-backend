@@ -1,6 +1,7 @@
 from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import HTTPException, status
+from app.config import get_settings
 from app.models.product import UNAVAILABLE_INACTIVE, UNAVAILABLE_INSUFFICIENT_STOCK
 from app.repositories.cart import cart_repo
 from app.repositories.product import product_repo
@@ -57,8 +58,14 @@ class CartService:
                 detail="Insufficient stock"
             )
         
-        # 共 2 條 SQL：查商品 + 原子 upsert（原本 6 條）
-        item = await cart_repo.add_quantity(db, user_id, product_id, quantity)
+        # 共 2 條 SQL：查商品 + 原子 upsert（原本 6 條；品項上限也在 upsert 這一條裡）
+        max_items = get_settings().CART_MAX_ITEMS
+        item = await cart_repo.add_quantity(db, user_id, product_id, quantity, max_items)
+        if item is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cart cannot contain more than {max_items} different products",
+            )
 
         # 以累加後的「購物車總數量」檢查庫存（原本只檢查這次加入的數量，可以分多次加超過庫存）。
         # 拋出 4xx 時 CommitBeforeResponseRoute 不會 commit，get_db 會 rollback 這次 upsert。

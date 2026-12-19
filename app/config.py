@@ -150,6 +150,10 @@ class Settings(BaseSettings):
     FLASH_PREWARM_HOLD_SECONDS: int = Field(default=300, ge=0, le=3600)
     FLASH_PREWARM_MAX_USERS: int = Field(default=100_000, ge=0)   # 單場最多預熱人數（快取 Redis 記憶體上限）
 
+    # 購物車最多幾種不同商品（app/services/cart.py）。沒有上限時，任何帳號都能把購物車加到數千項，
+    # 讓自己每次 GET /cart/ 都很貴（報告 §7.28）。已在購物車中的商品增加數量不受影響
+    CART_MAX_ITEMS: int = Field(default=100, ge=1, le=10_000)
+
     # 商品讀取快取（app/services/product_cache.py，存在快取 Redis）
     PRODUCT_CACHE_ENABLED: bool = True
     PRODUCT_CACHE_TTL: int = 30            # 詳情；寫入後會主動失效，TTL 只是兜底

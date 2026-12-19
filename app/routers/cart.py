@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.dependencies.auth import get_current_user
 from app.routing import CommitBeforeResponseRoute
@@ -17,7 +17,11 @@ async def get_cart(
     db: AsyncSession = Depends(get_read_db)
 ):
     """取得購物車內容"""
-    return await cart_service.get_user_cart(db, current_user.id)
+    cart = await cart_service.get_user_cart(db, current_user.id)
+    # 直接以 pydantic 序列化成 JSON 回傳（輸出與 response_model 相同，Decimal 一樣是字串）。
+    # 回傳 Response 時 FastAPI 不再做「轉 dict → 依 response_model 重新驗證 → jsonable_encoder → json.dumps」：
+    # 42 項的購物車這段要 1.47 ms CPU（報告 §7.28）。response_model 仍保留給 OpenAPI 文件。
+    return Response(content=cart.model_dump_json(), media_type="application/json")
 
 
 @router.post("/items", response_model=CartItem)

@@ -1783,7 +1783,7 @@ SQLAlchemy 以 greenlet 執行，71% 的樣本看不到上層的 app 呼叫者�
 **新發現（正確性）**：**購物車沒有品項數上限**。壓測帳號因反覆壓測累積到平均 42 項、最多 65 項，`GET /cart/` 的成本隨之上升；
 任何帳號都可以把自己的購物車加到數千項，讓每次查看購物車都很貴。
 
-**建議的修正（依效益排序，尚未實作）**：
+**建議的修正（依效益排序；1–3 已實作，見 §7.29）**：
 
 | # | 修正 | 預估效果 |
 |---|---|---|
@@ -1794,6 +1794,74 @@ SQLAlchemy 以 greenlet 執行，71% 的樣本看不到上層的 app 呼叫者�
 | 5 | 仍不夠時再加 app 容器（CPU-bound，PgBouncer 後 DB 連線不再是限制） | 約線性 |
 
 預估 1 + 2 讓 `GET /cart/`（3 項）約 3.5 → 2.8 ms、（42 項）約 5.5 → 2.5–3 ms；在 Browse 混合流量中 app CPU 約省 10–20%（依購物車大小）。
+
+### 7.29 購物車：1 條 SQL、直接序列化、品項上限
+
+實作 §7.28 建議 1–3。
+
+| 修正 | 檔案 | 內容 |
+|---|---|---|
+| 查詢改 1 條 SQL | `app/repositories/cart.py` | `selectinload`（2 條 SQL）→ `joinedload(CartItem.product, innerjoin=True)`，`ORDER BY cart_items.id` 不變 |
+| 回應直接序列化 | `app/routers/cart.py` | `GET /cart/` 回傳 `Response(cart.model_dump_json())`，略過 FastAPI 的 `serialize_response` + `jsonable_encoder`；`response_model` 保留給 OpenAPI |
+| 品項上限 | `app/config.py`、`app/repositories/cart.py`、`app/services/cart.py` | `CART_MAX_ITEMS`（預設 100）。超過回 `400 Cart cannot contain more than 100 different products`；已在車內的商品仍可累加 |
+
+**品項上限的做法**：檢查併入原本的原子 upsert，不多一次來回：
+
+```sql
+INSERT INTO cart_items (user_id, product_id, quantity)
+SELECT :user_id, :product_id, :quantity
+WHERE (SELECT count(*) FROM cart_items WHERE user_id = :user_id) < :max_items
+   OR EXISTS (SELECT 1 FROM cart_items WHERE user_id = :user_id AND product_id = :product_id)
+ON CONFLICT (user_id, product_id)
+DO UPDATE SET quantity = cart_items.quantity + excluded.quantity, updated_at = now()
+RETURNING cart_items.*
+```
+
+沒有回傳列表示被上限擋下。`count(*)` 走 `_user_product_cart_uc` 的 Index Only Scan（0 heap fetches），未達上限時 `EXISTS` 不會執行。
+這是**軟上限**：同一使用者並發新增不同商品時，各自的 `count(*)` 看不到彼此未 commit 的列，最多超出「同時請求數」。
+目的是封住「購物車數千項」的最差情況，不需要嚴格到要鎖使用者列。
+
+**過程中的發現：SQLAlchemy 無法快取 `ON CONFLICT` 敘述**。
+
+| 版本 | CPU / 加入購物車請求 |
+|---|---|
+| 舊（無上限，`insert().on_conflict_do_update()`） | 5.22–5.50 ms |
+| 第 1 版：先另查 `count(*)` 再 upsert | 6.05–6.33 ms（多一次來回） |
+| 第 2 版：SQLAlchemy `insert().from_select()` + 子查詢 + `on_conflict_do_update()` | 6.95–7.10 ms |
+| **最終：`text()` + `select(CartItem).from_statement()`** | **3.11–3.42 ms** |
+
+第 2 版比第 1 版更慢。原因是 PostgreSQL dialect 的 `on_conflict_do_update()` 沒有 cache key（`NO_CACHE_KEY`），
+**每次執行都重新編譯 SQL**。in-process 量測：同一敘述 SQLAlchemy 版編譯 + 執行 1.47 ms（含子查詢 2.44 ms），`text()` 版 0.44 ms，320 次中 319 次命中 compiled cache。
+舊版本來也每次都在重編 upsert，所以最終版加上限後反而比舊版快約 38%。
+（其他可能也無法快取的敘述：結帳的 `UPDATE … FROM (VALUES …)`、秒殺 worker 的多列 insert，值得做一次全面的 cache 命中掃描。）
+
+**回應相容性**：新舊映像對空購物車（34 B）、1 項（406 B）、42 項（15,637 B）的 `GET /cart/` 回應 **逐位元組相同**，
+`content-type: application/json`，Decimal 仍是字串。
+
+**A/B（舊 = 上一個 commit 的映像，新 = 本次；loadtest 設定豁免限流；各 2 輪以上）**：
+
+| 情境 | 舊 | 新 | 差異 |
+|---|---|---|---|
+| `GET /cart/`，1 項：CPU / 請求 | 3.42–3.48 ms | 2.54–2.78 ms | −20～−26% |
+| 　同上：rps（200 人） | 836–843 | 1,010–1,080 | +20～+28% |
+| `GET /cart/`，42 項：CPU / 請求 | 5.19–5.71 ms | 3.97–4.18 ms | −23～−27% |
+| 　同上：rps | 520–567 | 669–705 | +24～+29% |
+| 加入購物車（空車開始）：CPU / 請求 | 5.22–5.50 ms | 3.11–3.42 ms | 約 −38% |
+| 　同上：rps | 476–503 | 704–784 | +45～+55% |
+| Browse 800 人：app CPU（滿載 400%） | 140–143% | 128–131% | −9% |
+| 　同上：整體 p99 | 290–390 ms | 270–280 ms | |
+| 　同上：`/cart/` p99 | 440–600 ms | 370–440 ms | |
+
+Browse 混合流量兩邊都是約 770 rps（未飽和，由 locust 使用者數決定），所以省下的是 CPU 餘裕與尾端延遲。
+加入購物車壓測中，新版有 371–591 個 400：locust 使用者集中在少數 token，這些帳號在 5 秒內加到 100 種上限，屬預期行為（舊版同情境下單一購物車長到 142–175 項）。
+
+**E2E 驗證**：
+- 加入 → 累加 → 超過庫存 400（交易回滾，數量不變）。
+- 加到 100 種 → 第 101 種 400、品項數維持 100。
+- 上限時累加既有商品 200。
+- 移除 1 項後可再加入新商品。
+
+測試：351 passed（新增敘述可快取、上限回 None → 400、購物車只用 1 條 JOIN 的單元測試）。
 
 ## 8. 驗收指標（建議）
 

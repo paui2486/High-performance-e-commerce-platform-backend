@@ -29,16 +29,36 @@ def compiled(stmt):
 
 @pytest.mark.asyncio
 async def test_add_quantity_is_single_atomic_upsert():
+    from app.repositories import cart as cart_module
     db = AsyncMock()
     db.info = {}  # AsyncSession.info：記錄待失效的商品快取
-    db.execute.return_value = MagicMock(scalar_one=lambda: "row")
-    assert await cart_repo.add_quantity(db, 1, 5, 2) == "row"
+    db.execute.return_value = MagicMock(scalar_one_or_none=lambda: "row")
+    assert await cart_repo.add_quantity(db, 1, 5, 2, 100) == "row"
     assert db.execute.await_count == 1
-    sql = compiled(db.execute.call_args.args[0])
-    assert "INSERT INTO cart_items" in sql
-    assert "ON CONFLICT (user_id, product_id) DO UPDATE" in sql
-    assert "quantity = (cart_items.quantity + excluded.quantity)" in sql
-    assert "RETURNING" in sql
+    stmt, params = db.execute.call_args.args
+    assert stmt is cart_module._ADD_QUANTITY_STMT          # 預先建立、可快取的語句
+    assert params == {"user_id": 1, "product_id": 5, "quantity": 2, "max_items": 100}
+    assert db.execute.call_args.kwargs["execution_options"] == {"populate_existing": True}
+    sql = " ".join(cart_module._ADD_QUANTITY_SQL.text.split())
+    assert "INSERT INTO cart_items (user_id, product_id, quantity) SELECT :user_id, :product_id, :quantity" in sql
+    assert "ON CONFLICT (user_id, product_id) DO UPDATE SET quantity = cart_items.quantity + excluded.quantity" in sql
+    # 品項上限在同一條 SQL：品項數 < 上限，或這個商品已在購物車中
+    assert "WHERE (SELECT count(*) FROM cart_items WHERE user_id = :user_id) < :max_items" in sql
+    assert "OR EXISTS (SELECT 1 FROM cart_items WHERE user_id = :user_id AND product_id = :product_id)" in sql
+    assert "RETURNING cart_items.*" in sql
+
+
+def test_add_quantity_statement_is_cacheable():
+    """SQLAlchemy 無法快取 insert().on_conflict_do_update()（每次重新編譯）；text() 可以。"""
+    from app.repositories import cart as cart_module
+    assert cart_module._ADD_QUANTITY_STMT._generate_cache_key() is not None
+
+
+@pytest.mark.asyncio
+async def test_add_quantity_returns_none_when_limit_blocks_insert():
+    db = AsyncMock()
+    db.execute.return_value = MagicMock(scalar_one_or_none=lambda: None)
+    assert await cart_repo.add_quantity(db, 1, 5, 2, 100) is None
 
 
 @pytest.mark.asyncio
@@ -122,6 +142,7 @@ async def test_add_to_cart_uses_loaded_product_without_extra_queries():
          patch("app.services.cart.cart_repo.add_quantity", AsyncMock(return_value=item)) as add:
         result = await cart_service.add_to_cart(AsyncMock(), 1, 5, 2)
     add.assert_awaited_once()
+    assert add.await_args.args[-1] == 100           # CART_MAX_ITEMS 預設值傳給 upsert
     assert result.quantity == 3 and result.subtotal == Decimal("30.00")
 
 
@@ -234,6 +255,29 @@ async def test_set_quantity_is_single_update_returning():
     assert sql.startswith("UPDATE cart_items SET quantity=")
     assert "WHERE cart_items.user_id = %(user_id_1)s AND cart_items.product_id = %(product_id_1)s" in sql
     assert "RETURNING cart_items" in sql
+
+
+@pytest.mark.asyncio
+async def test_add_to_cart_limit_reached_is_400():
+    with patch("app.services.cart.product_repo.get", AsyncMock(return_value=product())), \
+         patch("app.services.cart.cart_repo.add_quantity", AsyncMock(return_value=None)), \
+         patch("app.services.cart.get_settings", return_value=SimpleNamespace(CART_MAX_ITEMS=100)):
+        with pytest.raises(HTTPException) as exc:
+            await cart_service.add_to_cart(AsyncMock(), 1, 5, 1)
+    assert exc.value.status_code == 400 and "100 different products" in exc.value.detail
+
+
+@pytest.mark.asyncio
+async def test_cart_items_loaded_with_one_join():
+    """一條 SQL（JOIN products），不是 selectinload 的兩條。"""
+    db = AsyncMock()
+    db.info = {}
+    db.execute.return_value = MagicMock()
+    db.execute.return_value.scalars.return_value.all.return_value = []
+    await cart_repo.get_user_cart_items(db, 1)
+    assert db.execute.await_count == 1
+    sql = compiled(db.execute.call_args.args[0])
+    assert "JOIN products" in sql and "LEFT OUTER" not in sql
 
 
 @pytest.mark.asyncio
