@@ -1730,6 +1730,71 @@ app CPU 滿載下搶購 p50 從 1.6–1.9 秒變成 3.5–3.9 秒。
 **仍是瓶頸的部分**：預熱後 app CPU 峰值仍有 120–135%（每容器 2 個 worker），5,000 個請求在約 3.5 秒內處理完；
 再往下要靠擴充 app 容器或減少每個請求的 CPU（JWT 驗證、JSON 序列化），不在本項範圍。
 
+### 7.28 app CPU profiling
+
+**目的**：秒殺開賣瞬間與 800 人混合流量時 app CPU 都已滿載（§7.27、§6.2），在決定「加容器」或「改程式」之前，先找出 CPU 花在哪裡。
+
+**方法**（loadtest 設定豁免限流；app 映像不變）：
+1. **py-spy**：以 sidecar 容器共用 app1 的 PID namespace（`--pid=container:docker-app1-1 --cap-add SYS_PTRACE`）取樣 uvicorn worker，
+   800 人 Browse 混合流量（列表 10 : 詳情 8 : 搜尋 2 : 看購物車 4 : 加入購物車 1）。
+2. **每請求 CPU**：單一端點壓測，app1 + app2 所有程序的 utime + stime 增量 ÷ 請求數（伺服器端實測，含 uvicorn / middleware）。
+3. **in-process 分解**：在 app 容器內以 httpx `ASGITransport` 直接呼叫 FastAPI app（真實 DB / Redis），以 `time.process_time` 量測各步驟。
+   （in-process 數字含 httpx client 本身的 CPU，只用來比較相對大小。）
+
+**py-spy 的整體分布**（混合流量、忙碌樣本）：SQLAlchemy 32%、uvicorn HTTP / asyncio streams 13%、event loop 9%、FastAPI / Starlette 路由與 DI 7%、
+asyncpg 6%、app 程式碼 4%、Pydantic / JSON 4%、metrics / tracing / logging 4%、Redis client 3%、JWT 3%。
+SQLAlchemy 以 greenlet 執行，71% 的樣本看不到上層的 app 呼叫者，所以改用每請求 CPU 歸因到端點。
+
+**每請求 CPU（伺服器端）**：
+
+| 端點 | CPU / 請求 | 在 Browse 混合流量中的 CPU 占比 |
+|---|---|---|
+| `/health`（框架底線） | 0.22 ms | — |
+| 商品列表（快取命中） | 0.56 ms | 8.5% |
+| `/auth/me`（只有認證） | 0.57 ms | — |
+| 商品詳情，熱門分布（多數命中快取） | 0.69 ms | — |
+| 商品詳情，隨機 id（多數未命中） | 1.91 ms | 23% |
+| 搜尋（不快取） | 2.28 ms | 7% |
+| 加入購物車（寫入交易） | 4.80 ms | 7% |
+| **`GET /cart/`**（壓測帳號平均 42 項） | **8.88 ms** | **54%** |
+
+`GET /cart/` 依購物車大小（另建 1 / 3 / 10 / 42 項的測試帳號各 200 個）：3.46 / 3.51 / 4.19 / 5.50 ms。
+**1 項就要 3.46 ms**，是 `/auth/me` 的 6 倍（認證相同），所以大部分是固定成本，不是品項數。
+
+**`GET /cart/` 分解**（in-process CPU）：
+
+| 步驟 | 1 項 | 42 項 |
+|---|---|---|
+| 開 session + `SELECT 1`（任何 DB 存取的固定成本） | 0.44 ms | — |
+| **現行 `selectinload`（2 條 SQL：購物車列 → 商品 IN (…)）** | **1.58 ms** | **2.70 ms** |
+| `joinedload`（1 條 SQL） | 0.91 ms | 1.56 ms |
+| Core `select … join` 取 rows（1 條 SQL，不建 ORM 物件） | 0.79 ms | 1.06 ms |
+| 回應序列化（FastAPI `serialize_response` + `jsonable_encoder` + `json.dumps`） | < 0.05 ms | **1.47 ms** |
+
+認證本身不貴：`get_current_user` L1 命中 0.20 ms、未命中（Redis pipeline）0.51 ms；JWT 解碼 0.04 ms；Redis 一條指令 0.12 ms（breaker wrapper 幾乎沒有成本）。
+秒殺端點也不貴（in-process）：搶購（Lua）1.37 ms、查結果 1.20 ms、活動狀態 0.80 ms，其中約 2/3 是每個已登入請求的固定成本。
+
+**排除的懷疑**：
+- py-spy 看到約 4% 的 `hmac.py` 直接掛在 event loop 下，先懷疑是 DB 連線反覆建立（每次 SCRAM 認證）。
+  以 `/proc/net/tcp` 觀察：負載前後到 PgBouncer 都是固定 40 條（2 worker × 2 engine × 10）、沒有 TIME_WAIT，到 Redis 128 條固定，**沒有連線翻攪**。
+  改用 blocking 取樣（完整 stack）後 hmac 只占 1.6%，nonblocking 取樣的 stack 不完整造成誤判。
+- JWT（python-jose）每次 42 µs，不是瓶頸。
+
+**新發現（正確性）**：**購物車沒有品項數上限**。壓測帳號因反覆壓測累積到平均 42 項、最多 65 項，`GET /cart/` 的成本隨之上升；
+任何帳號都可以把自己的購物車加到數千項，讓每次查看購物車都很貴。
+
+**建議的修正（依效益排序，尚未實作）**：
+
+| # | 修正 | 預估效果 |
+|---|---|---|
+| 1 | 購物車查詢改為 1 條 SQL（`joinedload` 或 Core select） | `GET /cart/` −0.7 ms（1 項）～ −1.6 ms（42 項） |
+| 2 | 購物車回應直接 `model_dump_json()` 回傳，略過 FastAPI 的 `jsonable_encoder` | 42 項時 −1.4 ms |
+| 3 | 購物車品項數上限（例如 100 種），超過回 400 | 封住最差情況；防濫用 |
+| 4 | 商品詳情未命中、搜尋改用 Core 取 rows 直接產生 JSON | 詳情未命中 1.91 ms、搜尋 2.28 ms 的一部分 |
+| 5 | 仍不夠時再加 app 容器（CPU-bound，PgBouncer 後 DB 連線不再是限制） | 約線性 |
+
+預估 1 + 2 讓 `GET /cart/`（3 項）約 3.5 → 2.8 ms、（42 項）約 5.5 → 2.5–3 ms；在 Browse 混合流量中 app CPU 約省 10–20%（依購物車大小）。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
