@@ -1,42 +1,14 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.dependencies.auth import get_current_user
+from app.routing import CommitBeforeResponseRoute
 from app.database import get_write_db, get_read_db
 from app.repositories.cart import cart_repo
-from app.repositories.user import user_repo
 from app.schemas.cart import Cart, CartItem, CartItemCreate, CartItemUpdate
 from app.schemas.user import User
 from app.services.cart import cart_service
-from app.utils.security import decode_token
 
-router = APIRouter(prefix="/cart", tags=["購物車"])
-security = HTTPBearer()
-
-
-async def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security),
-    db: AsyncSession = Depends(get_read_db)
-) -> User:
-    """取得當前使用者"""
-    token = credentials.credentials
-    payload = decode_token(token)
-    
-    if payload is None or payload.get("type") != "access":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    user_id = payload.get("sub")
-    user = await user_repo.get(db, id=user_id)
-    
-    if user is None or not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate credentials"
-        )
-    
-    return user
+router = APIRouter(prefix="/cart", tags=["購物車"], route_class=CommitBeforeResponseRoute)
 
 
 @router.get("/", response_model=Cart)
@@ -45,7 +17,11 @@ async def get_cart(
     db: AsyncSession = Depends(get_read_db)
 ):
     """取得購物車內容"""
-    return await cart_service.get_user_cart(db, current_user.id)
+    cart = await cart_service.get_user_cart(db, current_user.id)
+    # 直接以 pydantic 序列化成 JSON 回傳（輸出與 response_model 相同，Decimal 一樣是字串）。
+    # 回傳 Response 時 FastAPI 不再做「轉 dict → 依 response_model 重新驗證 → jsonable_encoder → json.dumps」：
+    # 42 項的購物車這段要 1.47 ms CPU（報告 §7.28）。response_model 仍保留給 OpenAPI 文件。
+    return Response(content=cart.model_dump_json(), media_type="application/json")
 
 
 @router.post("/items", response_model=CartItem)
@@ -67,29 +43,8 @@ async def update_cart_item(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_write_db)
 ):
-    """更新購物車項目數量"""
-    cart_item = await cart_repo.get_cart_item(db, current_user.id, product_id)
-    
-    if not cart_item:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Cart item not found"
-        )
-    
-    cart_item.quantity = item_in.quantity
-    await db.flush()
-    await db.refresh(cart_item, ["product"])
-    
-    subtotal = cart_item.product.price * cart_item.quantity
-    
-    return CartItem(
-        id=cart_item.id,
-        user_id=cart_item.user_id,
-        product_id=cart_item.product_id,
-        quantity=cart_item.quantity,
-        product=cart_item.product,
-        subtotal=subtotal
-    )
+    """更新購物車項目數量（檢查商品是否上架、數量是否超過庫存）"""
+    return await cart_service.update_quantity(db, current_user.id, product_id, item_in.quantity)
 
 
 @router.delete("/items/{product_id}")

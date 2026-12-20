@@ -1,0 +1,38 @@
+# 以 log 內容觸發的告警（Loki ruler 每分鐘評估，送到 Alertmanager）。
+# 只放「指標看不到、但 log 看得到」的狀況；HTTP 5xx 比例、延遲等已由 Prometheus 告警（alerts.yml）負責。
+groups:
+  - name: log-alerts
+    rules:
+      # app 的 ERROR log：未捕捉例外、登入非預期錯誤、rehash 以外的寫入失敗等。
+      # 回應可能仍是 4xx / 200（例如例外被吃掉後走降級路徑），5xx 告警不一定會觸發。
+      - alert: AppErrorLogs
+        expr: sum by (service) (count_over_time({service=~"app.*|order_expirer", level="ERROR"}[5m])) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} 5 分鐘內 {{ $value }} 筆 ERROR log"
+          description: >-
+            Grafana → Explore → Loki：{service="{{ $labels.service }}", level="ERROR"}，
+            以 request_id 對照 nginx access log 與錯誤堆疊。
+
+      # PostgreSQL 的 ERROR / FATAL：deadlock、unique violation 以外的約束錯誤、認證失敗、連線數用盡等。
+      # 這些不會出現在 app 的 HTTP 指標（例如被重試吃掉的 deadlock），只有 DB log 看得到。
+      - alert: PostgresErrorLogs
+        expr: sum(count_over_time({service="postgres_master", level="ERROR"}[5m])) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL 5 分鐘內 {{ $value }} 筆 ERROR / FATAL log"
+          description: '查詢：{service="postgres_master", level="ERROR"}（含 DETAIL / STATEMENT 行）'
+
+      # 超過 log_min_duration_statement（200 ms）的慢 SQL 持續出現
+      - alert: PostgresSlowQueries
+        expr: sum(count_over_time({service="postgres_master"} |= "duration:" [10m])) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL 10 分鐘內 {{ $value }} 筆超過 200 ms 的 SQL"
+          description: '查詢：{service="postgres_master"} |= "duration:"；彙總排行看 pg_stat_statements。'

@@ -1,0 +1,230 @@
+// Grafana Alloy：
+//   1. log：收集本機所有 compose 容器的 stdout / stderr，整理後送到 Loki。
+//   2. trace：接收 app / worker / expirer 的 OTLP span，tail sampling 後送到 Tempo（本檔最後一段）。
+// app 不需要改任何程式：它照樣把 JSON log 寫到 stdout，由 Docker 寫成 json-file、Alloy 讀檔。
+//
+// Label（建立索引、決定 stream，必須是低基數）：service、container、stream、level（app / PostgreSQL）
+// Structured metadata（不建索引、可直接篩選）：app 的 request_id、user_id、logger、status、route
+// request_id 若當 label，每個請求都會開一條新 stream，Loki 的索引會爆掉。
+//
+// 效能（4 CPU 單機、nginx 每秒約 2,800 行 access log 的實測，docs/performance-report.md §7.22）：
+// - 讀取：直接讀 Docker 的 json-file，不經 Docker API 串流 log（後者多一層 dockerd + proxy，CPU 約 3 倍）
+// - 解析：只解析量少的 app / PostgreSQL log；nginx 的等級由 nginx 自己寫進 log（$log_level），
+//   Loki 自動辨識為 detected_level，Alloy 不逐行處理 nginx log
+
+// ---- 容器探索：經 docker-socket-proxy 讀取容器清單（只讀），用來把 log 檔對應到 compose service ----
+discovery.docker "containers" {
+  host             = "tcp://docker-socket-proxy:2375"
+  refresh_interval = "10s"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  // 只收 docker compose 啟動的容器（有 service label 的）
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex         = ".+"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/?(.*)"
+    target_label  = "container"
+  }
+  // Docker json-file 的位置：/var/lib/docker/containers/<id>/<id>-json.log（唯讀掛載給 Alloy）
+  rule {
+    source_labels = ["__meta_docker_container_id"]
+    target_label  = "__path__"
+    replacement   = "/var/lib/docker/containers/$1/$1-json.log"
+  }
+}
+
+local.file_match "containers" {
+  path_targets = discovery.relabel.containers.output
+}
+
+loki.source.file "containers" {
+  targets    = local.file_match.containers.targets
+  forward_to = [loki.process.pipeline.receiver]
+  // 第一次看到某個檔案時從結尾開始讀（不重送容器過去的 log）；之後依 positions 接續，重啟不重送、不漏送。
+  // log 輪替（max-size）時 Alloy 會跟著換到新檔。
+  tail_from_end = true
+}
+
+loki.process "pipeline" {
+  // json-file 每行是 {"log": "...", "stream": "stdout", "time": "..."}：取出原始內容、stream 與時間
+  stage.docker { }
+
+  // 檔名每個容器不同、重建就換，不需要當 label
+  stage.label_drop {
+    values = ["filename"]
+  }
+
+  // ---- app / order_expirer / flash_sale_worker：app/observability/log.py 輸出的 JSON（平常只有 WARNING 以上，量很少）----
+  stage.match {
+    selector = "{service=~\"app.*|order_expirer|flash_sale_worker\"}"
+
+    stage.json {
+      expressions = {
+        level      = "level",
+        logger     = "logger",
+        request_id = "request_id",
+        user_id    = "user_id",
+        status     = "status",
+        route      = "route",
+        trace_id   = "trace_id",
+      }
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+    stage.structured_metadata {
+      // trace_id：Grafana 的 Loki 資料來源以它產生「View trace」連結（provisioning/datasources/loki.yml）
+      values = { request_id = "", user_id = "", logger = "", status = "", route = "", trace_id = "" }
+    }
+  }
+
+  // ---- PostgreSQL：一筆錯誤會跨多行（ERROR / DETAIL / STATEMENT），先合併成一筆 ----
+  stage.match {
+    selector = "{service=\"postgres_master\"}"
+
+    // PostgreSQL 每一行都帶時間前綴（log_line_prefix），因此以「時間 + 主等級」判斷新紀錄的開頭，
+    // DETAIL / HINT / CONTEXT / STATEMENT / QUERY 行併入前一筆，查詢時錯誤與觸發它的 SQL 在同一筆。
+    stage.multiline {
+      firstline     = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+ \\S+ \\[\\d+\\] (?:LOG|ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DEBUG\\d?):"
+      max_wait_time = "3s"
+    }
+    stage.regex {
+      expression = "^\\S+ \\S+ \\S+ \\[\\d+\\] (?P<pg_level>[A-Z]+):"
+    }
+    stage.template {
+      source   = "level"
+      template = "{{ if regexMatch \"^(ERROR|FATAL|PANIC)$\" .pg_level }}ERROR{{ else if eq .pg_level \"WARNING\" }}WARNING{{ else if .pg_level }}INFO{{ end }}"
+    }
+    stage.labels {
+      values = { level = "" }
+    }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  // Loki 暫時無法寫入（重啟、升級）時在記憶體中重試，最長退避 5 分鐘、重試 10 次。
+  // 磁碟 WAL 在 Alloy v1.22 仍屬 experimental，未啟用；Loki 停機超過約 10 分鐘的部分會遺失
+  // （容器的 json-file 仍保有最近 50 MB，可用 docker logs 查）。
+  endpoint {
+    url                 = "http://loki:3100/loki/api/v1/push"
+    max_backoff_period  = "5m"
+    max_backoff_retries = 10
+  }
+}
+
+// ================================================================================================
+// Trace：app ──OTLP gRPC :4317──> receiver → memory_limiter → tail_sampling → batch → Tempo
+// ================================================================================================
+//
+// 取樣分兩段，兩種模式（docker-compose.observability.yml 的環境變數）：
+//
+//   模式            TRACING_SAMPLE_RATIO（app）  TRACE_TAIL_BASELINE_PERCENT（Alloy）  留下的 trace           app 開銷（滿載）
+//   容量優先（預設）  0.1                         100                                  隨機 10%                約 -4% 吞吐量
+//   排查            1.0                         10                                   錯誤 / 慢請求全部 + 10%  約 -20% 吞吐量
+//
+// app 端（head sampling）在請求一開始就要決定記不記，那時還不知道會不會出錯、會不會慢；
+// Alloy 這裡（tail sampling）等 trace 的 span 到齊（decision_wait）才決定，錯誤、慢請求、秒殺批次全部保留。
+// 但 tail sampling 只能從 app 送來的 trace 裡挑：預設只送 10%，偶發錯誤只有 10% 機率有 trace。
+// 要完整覆蓋錯誤就切到排查模式，代價是每個請求都建立、匯出 span（app CPU 是本專案的瓶頸，報告 §7.24）。
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  output {
+    traces = [otelcol.processor.memory_limiter.default.input]
+  }
+}
+
+// tail sampling 要把等待決定的 trace 放在記憶體：流量暴增時先拒收（app 端丟棄），不讓 Alloy 被 OOM kill
+// 連帶中斷 log 收集
+otelcol.processor.memory_limiter "default" {
+  check_interval = "1s"
+  limit          = "512MiB"
+  spike_limit    = "128MiB"
+  output {
+    traces = [otelcol.processor.tail_sampling.default.input]
+  }
+}
+
+otelcol.processor.tail_sampling "default" {
+  // 一個 trace 第一個 span 到達後等 5 秒再決定（app 每秒匯出一次，請求逾時上限也在數秒內）
+  decision_wait               = "5s"
+  num_traces                  = 100000
+  expected_new_traces_per_sec = 2000
+
+  // 任一 policy 命中就保留
+  policy {
+    name = "errors"
+    type = "status_code"
+    status_code {
+      status_codes = ["ERROR"]
+    }
+  }
+  policy {
+    name = "slow"
+    type = "latency"
+    latency {
+      threshold_ms = 500
+    }
+  }
+  // 秒殺建單批次：數量少（一場活動幾批），每一批都值得看
+  policy {
+    name = "flash-sale-batches"
+    type = "ottl_condition"
+    ottl_condition {
+      error_mode = "ignore"
+      span       = ["name == \"flash_sale.process_batch\""]
+    }
+  }
+  // 其餘的保留比例：容量優先模式 100（app 已經只送 10%），排查模式 10
+  policy {
+    name = "baseline"
+    type = "probabilistic"
+    probabilistic {
+      sampling_percentage = encoding.from_json(coalesce(sys.env("TRACE_TAIL_BASELINE_PERCENT"), "100"))
+    }
+  }
+
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  timeout         = "2s"
+  send_batch_size     = 4096
+  send_batch_max_size = 8192
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true
+    }
+  }
+  // Tempo 暫時無法寫入時在記憶體排隊重試；超過就丟棄（告警 TraceExportFailing）
+  sending_queue {
+    queue_size = 2000
+  }
+  retry_on_failure {
+    max_elapsed_time = "2m"
+  }
+}
