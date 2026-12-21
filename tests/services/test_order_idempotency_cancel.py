@@ -250,7 +250,8 @@ async def test_increase_stock_bulk_locks_in_id_order_then_single_update():
         str(c.args[0].compile(dialect=postgresql.dialect())) for c in db.execute.await_args_list]
     assert "FOR UPDATE" in lock_sql and "ORDER BY products.id" in lock_sql
     assert update_sql.startswith("UPDATE products SET stock_quantity=(products.stock_quantity + v.qty)")
-    assert "VALUES" in update_sql
+    assert "FROM unnest(" in update_sql
+    assert db.execute.await_args_list[1].args[1] == {"ids": [10, 12], "qtys": [2, 1]}
 
 
 @pytest.mark.asyncio

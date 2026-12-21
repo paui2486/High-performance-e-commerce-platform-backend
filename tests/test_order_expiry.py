@@ -39,7 +39,7 @@ async def test_expire_batch_sql_shape():
         _Result(scalars=[11, 12]),                 # UPDATE orders ... RETURNING id
         _Result(rows=[(3, 2), (7, 5)]),            # SUM(quantity) GROUP BY product_id
         _Result(),                                 # lock products
-        _Result(), _Result(),                      # restock 2 products
+        _Result(),                                 # restock: one UPDATE … FROM unnest
     ]
     ids = await order_repo.expire_overdue_batch(db, timedelta(minutes=30), 200)
     assert ids == [11, 12]
@@ -56,9 +56,9 @@ async def test_expire_batch_sql_shape():
 
     assert "GROUP BY order_items.product_id ORDER BY order_items.product_id" in stmts[1]
     assert "ORDER BY products.id FOR UPDATE" in stmts[2]
-    assert "stock_quantity=(products.stock_quantity +" in stmts[3]
-    params = [c.args[0].compile().params for c in db.execute.await_args_list[3:]]
-    assert [(p["id_1"], p["stock_quantity_1"]) for p in params] == [(3, 2), (7, 5)]
+    assert "stock_quantity=(products.stock_quantity + v.qty)" in stmts[3] and "unnest(" in stmts[3]
+    assert len(stmts) == 4   # 原本每個商品一條 UPDATE
+    assert db.execute.await_args_list[3].args[1] == {"ids": [3, 7], "qtys": [2, 5]}
 
 
 @pytest.mark.asyncio

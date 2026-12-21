@@ -7,7 +7,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 from app.models.order import Checkout, Order, OrderItem, OrderStatus, PaymentStatus
 from app.models.product import Product
 from app.repositories.base import BaseRepository
-from app.services.product_cache import mark_products_changed
+from app.repositories.product import product_repo
 import uuid
 
 
@@ -227,19 +227,8 @@ class OrderRepository(BaseRepository[Order]):
             .group_by(OrderItem.product_id)
             .order_by(OrderItem.product_id)
         )).all()
-        product_ids = [pid for pid, _ in restock]
-        # ORDER BY + FOR UPDATE：PostgreSQL 依排序後的順序逐列上鎖
-        await db.execute(
-            select(Product.id).where(Product.id.in_(product_ids)).order_by(Product.id).with_for_update()
-        )
-        for product_id, quantity in restock:
-            await db.execute(
-                update(Product)
-                .where(Product.id == product_id)
-                .values(stock_quantity=Product.stock_quantity + quantity)
-                .execution_options(synchronize_session=False)
-            )
-        mark_products_changed(db, product_ids)
+        # 依 product_id 排序鎖定後一條 UPDATE 歸還（與取消訂單共用；原本每個商品一條 UPDATE）
+        await product_repo.increase_stock_bulk(db, {pid: int(qty) for pid, qty in restock})
         return list(cancelled)
 
     async def count_overdue(self, db: AsyncSession, timeout: timedelta) -> int:

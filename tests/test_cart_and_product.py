@@ -127,12 +127,23 @@ async def test_decrease_stock_bulk_is_single_guarded_update():
     db.execute.return_value = MagicMock(all=lambda: [(3, 8), (9, 0)])
     assert await product_repo.decrease_stock_bulk(db, {9: 1, 3: 2}) == {3: 8, 9: 0}
     assert db.execute.await_count == 1
-    sql = compiled(db.execute.call_args.args[0])
-    assert "FROM (VALUES" in sql
+    stmt, params = db.execute.call_args.args
+    sql = compiled(stmt)
+    # unnest 陣列參數：不論品項數都是同一條可快取的敘述（VALUES(...).data() 沒有 cache key）
+    assert "FROM unnest(" in sql and "AS v(id, qty)" in sql
+    assert stmt._generate_cache_key() is not None
+    assert params == {"ids": [3, 9], "qtys": [2, 1]}
     # 以 Product.can_fulfill(v.qty) 為條件：可購買（上架）且庫存足夠
     assert "products.is_active = true AND products.stock_quantity >= v.qty" in sql
     assert "stock_quantity=(products.stock_quantity - v.qty)" in sql
     assert "RETURNING products.id, products.stock_quantity" in sql
+
+
+@pytest.mark.asyncio
+async def test_stock_bulk_statements_are_cacheable_and_shared():
+    from app.repositories import product as product_module
+    for stmt in (product_module._DECREASE_STOCK_STMT, product_module._INCREASE_STOCK_STMT):
+        assert stmt._generate_cache_key() is not None
 
 
 @pytest.mark.asyncio

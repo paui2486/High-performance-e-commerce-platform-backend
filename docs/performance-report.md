@@ -1833,7 +1833,7 @@ RETURNING cart_items.*
 第 2 版比第 1 版更慢。原因是 PostgreSQL dialect 的 `on_conflict_do_update()` 沒有 cache key（`NO_CACHE_KEY`），
 **每次執行都重新編譯 SQL**。in-process 量測：同一敘述 SQLAlchemy 版編譯 + 執行 1.47 ms（含子查詢 2.44 ms），`text()` 版 0.44 ms，320 次中 319 次命中 compiled cache。
 舊版本來也每次都在重編 upsert，所以最終版加上限後反而比舊版快約 38%。
-（其他可能也無法快取的敘述：結帳的 `UPDATE … FROM (VALUES …)`、秒殺 worker 的多列 insert，值得做一次全面的 cache 命中掃描。）
+（其他可能也無法快取的敘述見 §7.30 的全面掃描。）
 
 **回應相容性**：新舊映像對空購物車（34 B）、1 項（406 B）、42 項（15,637 B）的 `GET /cart/` 回應 **逐位元組相同**，
 `content-type: application/json`，Decimal 仍是字串。
@@ -1862,6 +1862,53 @@ Browse 混合流量兩邊都是約 770 rps（未飽和，由 locust 使用者數
 - 移除 1 項後可再加入新商品。
 
 測試：351 passed（新增敘述可快取、上限回 None → 400、購物車只用 1 條 JOIN 的單元測試）。
+
+### 7.30 SQL 編譯快取全面掃描
+
+**目的**：§7.29 發現 SQLAlchemy 無法快取 `ON CONFLICT` 敘述而每次重新編譯（約 1 ms CPU）。找出其他同類敘述。
+
+**方法**：
+- 在 app 容器內以全域 `after_cursor_execute` 事件監聽 `Engine`，對每次執行記錄 `ExecutionContext` 的快取狀態（`cached since` / `generated in` / `no key`）。
+- 以 httpx `ASGITransport` 直接驅動 FastAPI app（真實 DB / Redis），涵蓋所有端點：
+  - 註冊、登入、refresh、`/auth/me`、登出；
+  - 商品列表（cursor / skip / 搜尋 / 分類）、詳情、404、建立、修改、下架；
+  - 購物車新增、累加、修改、刪除、清空；
+  - 結帳（含 Idempotency-Key 重送）、查詢、付款、取消、賣家改狀態、賣家訂單；
+  - 秒殺建立、關注、搶購、查結果；
+  - 背景工作：worker 批次、預熱、逾時取消、結算。
+- 同一流程跑 3 輪（商品快取關閉、每輪清除使用者快取以走 DB 路徑），第 2–3 輪仍不是 cache hit 的就是問題敘述。
+  - 為了讓本程序處理秒殺 stream 與逾時訂單，掃描時暫停 order_expirer、flash_sale_worker 容器。
+
+**結果**：60 種敘述、405 次執行中，只有庫存的批次 UPDATE 無法快取：
+
+| 敘述 | 使用處 | 狀態 |
+|---|---|---|
+| `UPDATE products … FROM (VALUES (…), (…)) AS v WHERE … RETURNING` | 結帳扣庫存（`decrease_stock_bulk`） | `NO_KEY`，且每種品項數都是不同的 SQL |
+| `UPDATE products … FROM (VALUES …) AS v` | 取消訂單歸還庫存（`increase_stock_bulk`） | `NO_KEY` |
+
+原因：`values(...).data(rows)` 把資料列嵌入敘述結構，無法產生 cache key。其他敘述（含 §7.29 改寫後的購物車 upsert、秒殺 worker 的批次敘述）第 2 輪起都是 cache hit。
+
+**修正**：
+- 改為 `FROM unnest(:ids::int[], :qtys::int[]) AS v(id, qty)`，以模組層級敘述加上陣列參數執行。
+  - 不論幾項都是同一條已快取的 SQL。
+  - PostgreSQL 計畫仍是 Nested Loop + `products_pkey` Index Scan（unnest 預估 100 列也不會改成全表掃描）。
+- 順帶：逾時取消 job 原本「依序鎖定商品後，每個商品一條 UPDATE」，改為共用 `increase_stock_bulk`（同樣依 id 排序鎖定，再一條 UPDATE），N 次來回 → 1 次。
+
+| 量測 | VALUES（舊） | unnest（新） |
+|---|---|---|
+| in-process，每次執行 CPU，1 / 3 / 10 項 | 1.11 / 1.52 / 1.49 ms | 0.46 / 0.61 / 0.50 ms |
+| 下單壓測（加 3 項 + 結帳，100 人，loadtest 設定，2 輪）：CPU / 訂單 | 15.79–16.89 ms | 15.08–15.75 ms |
+| 　同上：訂單 rps | 141–150 | 148–156 |
+| 　同上：訂單 p99 | 420–450 ms | 390–400 ms |
+
+約 −5% CPU / 訂單，與 in-process 每次省 0.6–1 ms 一致。
+結帳本身的大部分 CPU 在 3 次加入購物車與 ORM（訂單、明細、checkout 建立），不在這條敘述。
+
+修正後重新掃描：59 種敘述第 2–3 輪 **全部 cache hit**。測試：352 passed（新增：兩條庫存敘述可快取、參數為排序後的陣列、逾時取消只用一條 UPDATE 歸還）。
+
+> 掃描腳本不在 repo 內（會建立測試帳號、商品與訂單，只適合壓測環境）。新增 SQL 時的原則：
+> 不要用 `values().data()`、PostgreSQL `insert().on_conflict_*()`（改用 `text()` + `from_statement`），
+> 並在單元測試中斷言 `stmt._generate_cache_key() is not None`。
 
 ## 8. 驗收指標（建議）
 

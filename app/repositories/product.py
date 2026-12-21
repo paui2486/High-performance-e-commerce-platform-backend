@@ -1,9 +1,39 @@
 from typing import Dict, List, Optional
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import Integer, column, select, update, and_, or_, values
+from sqlalchemy import Integer, bindparam, column, func, select, update, and_, or_
+from sqlalchemy.dialects.postgresql import ARRAY
 from app.models.product import Product
 from app.repositories.base import BaseRepository
 from app.services.product_cache import mark_products_changed
+
+
+# 批次調整庫存的 (product_id, qty) 來源：FROM unnest(:ids::int[], :qtys::int[]) AS v(id, qty)。
+# 不用 values(...).data(rows)：資料會被嵌入敘述結構，SQLAlchemy 無法產生 cache key（NO_KEY），
+# 每次下單 / 取消都重新編譯，且每種品項數都是不同的 SQL。unnest 版不論幾項都是同一條已快取的敘述，
+# CPU 每次 1.1–1.5 ms → 0.5 ms（報告 §7.30）。PostgreSQL 計畫：Nested Loop + products_pkey Index Scan。
+_STOCK_ROWS = func.unnest(
+    bindparam("ids", type_=ARRAY(Integer)), bindparam("qtys", type_=ARRAY(Integer))
+).table_valued(column("id", Integer), column("qty", Integer)).render_derived(name="v")
+
+_DECREASE_STOCK_STMT = (
+    update(Product)
+    .where(Product.id == _STOCK_ROWS.c.id, Product.can_fulfill(_STOCK_ROWS.c.qty))
+    .values(stock_quantity=Product.stock_quantity - _STOCK_ROWS.c.qty)
+    .returning(Product.id, Product.stock_quantity)
+    .execution_options(synchronize_session=False)
+)
+
+_INCREASE_STOCK_STMT = (
+    update(Product)
+    .where(Product.id == _STOCK_ROWS.c.id)
+    .values(stock_quantity=Product.stock_quantity + _STOCK_ROWS.c.qty)
+    .execution_options(synchronize_session=False)
+)
+
+
+def _stock_params(quantities: Dict[int, int]) -> dict:
+    rows = sorted(quantities.items())
+    return {"ids": [pid for pid, _ in rows], "qtys": [qty for _, qty in rows]}
 
 
 class ProductRepository(BaseRepository[Product]):
@@ -76,23 +106,13 @@ class ProductRepository(BaseRepository[Product]):
 
     async def decrease_stock_bulk(self, db: AsyncSession, quantities: Dict[int, int]) -> Dict[int, int]:
         """
-        一條 UPDATE … FROM (VALUES …) 扣減多個商品的庫存，回傳 {product_id: 扣減後庫存}。
+        一條 UPDATE … FROM unnest(…) 扣減多個商品的庫存，回傳 {product_id: 扣減後庫存}。
         呼叫前應已以 lock_for_order 依序鎖定這些商品（UPDATE 本身無法保證上鎖順序）。
 
         WHERE 以 Product.can_fulfill(qty)（可購買且庫存足夠）為條件：即使呼叫端漏了檢查也不會超賣、
         也不會賣出下架商品；回傳筆數少於商品數代表有商品不可購買或不存在，呼叫端必須 rollback。
         """
-        v = values(column("id", Integer), column("qty", Integer), name="v").data(
-            sorted(quantities.items())
-        )
-        stmt = (
-            update(Product)
-            .where(Product.id == v.c.id, Product.can_fulfill(v.c.qty))
-            .values(stock_quantity=Product.stock_quantity - v.c.qty)
-            .returning(Product.id, Product.stock_quantity)
-            .execution_options(synchronize_session=False)
-        )
-        result = await db.execute(stmt)
+        result = await db.execute(_DECREASE_STOCK_STMT, _stock_params(quantities))
         remaining = {row[0]: row[1] for row in result.all()}
         mark_products_changed(db, remaining)
         return remaining
@@ -101,7 +121,7 @@ class ProductRepository(BaseRepository[Product]):
         """
         一次歸還多個商品的庫存（取消訂單）：2 條 SQL。
         先依 id 排序鎖定商品列，與下單扣庫存（lock_for_order）、逾時取消的上鎖順序一致，
-        避免與同時進行的下單互相 deadlock；再以一條 UPDATE … FROM (VALUES …) 歸還。
+        避免與同時進行的下單互相 deadlock；再以一條 UPDATE … FROM unnest(…) 歸還。
         """
         if not quantities:
             return
@@ -109,15 +129,7 @@ class ProductRepository(BaseRepository[Product]):
         await db.execute(
             select(Product.id).where(Product.id.in_(ids)).order_by(Product.id).with_for_update()
         )
-        v = values(column("id", Integer), column("qty", Integer), name="v").data(
-            sorted(quantities.items())
-        )
-        await db.execute(
-            update(Product)
-            .where(Product.id == v.c.id)
-            .values(stock_quantity=Product.stock_quantity + v.c.qty)
-            .execution_options(synchronize_session=False)
-        )
+        await db.execute(_INCREASE_STOCK_STMT, _stock_params(quantities))
         mark_products_changed(db, ids)
 
     async def increase_stock(
