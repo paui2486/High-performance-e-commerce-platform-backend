@@ -1783,7 +1783,7 @@ SQLAlchemy 以 greenlet 執行，71% 的樣本看不到上層的 app 呼叫者�
 **新發現（正確性）**：**購物車沒有品項數上限**。壓測帳號因反覆壓測累積到平均 42 項、最多 65 項，`GET /cart/` 的成本隨之上升；
 任何帳號都可以把自己的購物車加到數千項，讓每次查看購物車都很貴。
 
-**建議的修正（依效益排序；1–3 已實作，見 §7.29）**：
+**建議的修正（依效益排序；1–3 已實作，見 §7.29；4 見 §7.31）**：
 
 | # | 修正 | 預估效果 |
 |---|---|---|
@@ -1909,6 +1909,58 @@ Browse 混合流量兩邊都是約 770 rps（未飽和，由 locust 使用者數
 > 掃描腳本不在 repo 內（會建立測試帳號、商品與訂單，只適合壓測環境）。新增 SQL 時的原則：
 > 不要用 `values().data()`、PostgreSQL `insert().on_conflict_*()`（改用 `text()` + `from_statement`），
 > 並在單元測試中斷言 `stmt._generate_cache_key() is not None`。
+
+### 7.31 商品詳情 / 列表 / 搜尋：Core 取 rows 直接產生 JSON
+
+實作 §7.28 建議 4。兩個端點原本就直接回傳序列化好的 bytes（沒有經過 FastAPI 的 `jsonable_encoder`），剩下的成本是：
+AsyncSession、ORM 物件建立、Pydantic 驗證、每次請求重新組 SQL 表達式。
+
+**in-process 比較**（真實 DB，每次 CPU）：
+
+| 方式 | 詳情（未命中快取） | 搜尋（20 筆） |
+|---|---|---|
+| 原本：ORM + `Product.model_validate` / `TypeAdapter.dump_json` | 0.61 ms | 0.85 ms |
+| Core 取 rows + `pydantic_core.to_json`，經 session | 0.40 ms | 0.52 ms（預建敘述） |
+| **Core 取 rows + `to_json`，直接用連線（不建 session）** | **0.30 ms** | **0.31 ms** |
+| PostgreSQL `json_build_object` 產生 JSON | 0.39 ms | — |
+
+PostgreSQL 產生 JSON 沒有比較快，且輸出格式不同（`"name" : "x"` 有空白），不採用。
+
+**修正**：
+
+| 項目 | 檔案 | 內容 |
+|---|---|---|
+| JSON 產生 | `app/schemas/product.py` | `PRODUCT_FIELDS = tuple(Product.model_fields)`；`product_json(row)` / `products_json(rows)` 以 `pydantic_core.to_json` 序列化 |
+| 查詢 | `app/repositories/product.py` | `get_active_row` / `list_active_rows`：只取公開欄位（順序同 schema）。詳情敘述預先建立；列表 / 搜尋依條件組合（cursor / 分類 / 搜尋 / skip）預建最多 16 種，值一律是 bind 參數。原本的 ORM `get_active_products` 移除 |
+| 連線 | `app/database.py`、`app/db_replica.py` | 新增 `read_connection()`；`replica_read` 改為交給 fn `AsyncConnection`（只有商品列表 / 搜尋使用） |
+| 詳情路由 | `app/routers/products.py` | 移除 `Depends(get_read_db)`：只在快取未命中時取連線，**快取命中不再建立 session** |
+
+略過 Pydantic 回應驗證是安全的：欄位的正確性由 DB 約束保證（NOT NULL、`price > 0`、`stock >= 0`）。
+
+**回應相容性**（快取清空後新舊映像各抓一次，全部是 DB 路徑）：
+- 詳情 7 個商品 + 1 個 404：**逐位元組相同**。
+- 列表 / 搜尋：**JSON 內容相同**，只有欄位順序改變。原本以 `TypeAdapter` 序列化 ORM 物件時，欄位順序是 ORM 物件屬性的順序（`name, stock_quantity, is_active, …`），現在與詳情一致，依 schema 順序。
+- 空結果逐位元組相同；狀態碼、`X-Next-Cursor`、`Link`、content-type 都相同。
+
+**A/B（舊 = 上一個 commit 的映像；loadtest 設定豁免限流；每輪前清空商品快取；2 輪）**：
+
+| 端點 | 舊 CPU / 請求 | 新 CPU / 請求 | 差異 | rps（舊 → 新） |
+|---|---|---|---|---|
+| 商品詳情，隨機 id（多數未命中） | 1.46–1.47 ms | 0.86–0.89 ms | **−40%** | 1,752 → 2,443–2,555 |
+| 商品詳情，熱門分布（多數命中） | 0.59–0.62 ms | 0.45–0.46 ms | −25%（命中不再建 session） | 3,528–3,721 → 4,247–4,289 |
+| 搜尋 | 1.94–2.08 ms | 1.35–1.44 ms | **−30%** | 1,196–1,290 → 1,527–1,568 |
+| 列表（多數命中快取） | 0.41–0.45 ms | 0.39–0.45 ms | 持平 | 持平 |
+| Browse 800 人：app CPU（滿載 400%） | 118–119% | 98–103% | −15% | 約 778（未飽和） |
+| 　同上：p99 | 140–150 ms | 110–120 ms | | |
+
+（Browse 的 app CPU 與 §7.29 不是同一輪量測，不直接比較；以本節同輪的新舊 A/B 為準。）
+商品詳情熱門分布的少量失敗是已下架商品的 404，新舊版相同。
+
+測試：372 passed。
+- 新增：Core JSON 與 schema 序列化逐位元組相同（含中文、引號、換行、`0.10`）；
+- 新增：16 種列表敘述都可快取、搜尋保留 `id + 0` 排序、值都是 bind 參數；
+- 新增：詳情只取上架商品；
+- 路由測試改為 mock rows。
 
 ## 8. 驗收指標（建議）
 

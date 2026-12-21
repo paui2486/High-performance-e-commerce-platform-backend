@@ -1,5 +1,6 @@
 from pydantic import BaseModel, field_validator
-from typing import Optional
+from pydantic_core import to_json
+from typing import Any, Iterable, Optional, Sequence
 from decimal import Decimal
 
 
@@ -84,3 +85,20 @@ class ProductInDB(ProductBase):
 
 class Product(ProductInDB):
     pass
+
+
+# ---- 讀取熱路徑：Core rows 直接產生 JSON ----------------------------------------
+# 商品詳情 / 列表 / 搜尋以 Core 只取這些欄位（順序同 Product schema），不建 ORM 物件、不跑 Pydantic 驗證，
+# 以 pydantic_core.to_json 直接序列化：輸出與 Product.model_validate(obj).model_dump_json() 逐位元組相同
+# （Decimal 為字串、中文不轉義），CPU 約省 0.2–0.5 ms / 請求（報告 §7.31）。
+# 資料正確性由 DB 約束保證（NOT NULL、CHECK price > 0、stock >= 0），所以略過回應驗證是安全的。
+PRODUCT_FIELDS: tuple = tuple(Product.model_fields)
+
+
+def product_json(row: Sequence[Any]) -> bytes:
+    """row：依 PRODUCT_FIELDS 順序的欄位值。"""
+    return to_json(dict(zip(PRODUCT_FIELDS, row)))
+
+
+def products_json(rows: Iterable[Sequence[Any]]) -> bytes:
+    return to_json([dict(zip(PRODUCT_FIELDS, row)) for row in rows])

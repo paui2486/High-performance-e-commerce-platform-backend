@@ -129,8 +129,8 @@ def _sessionmaker(name, calls):
 @pytest.fixture
 def sessions():
     calls = []
-    with patch.object(db_replica, "ReplicaSessionLocal", _sessionmaker("replica", calls)), \
-         patch.object(db_replica, "ReadSessionLocal", _sessionmaker("primary", calls)):
+    with patch.object(db_replica, "replica_connection", _sessionmaker("replica", calls)), \
+         patch.object(db_replica, "read_connection", _sessionmaker("primary", calls)):
         yield calls
 
 

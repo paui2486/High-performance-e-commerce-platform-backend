@@ -14,10 +14,11 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
-from app.database import get_read_db
+from collections import namedtuple
+from contextlib import asynccontextmanager
 from app.models.product import Product as ProductModel
 from app.routers import products as products_router
-from app.schemas.product import Product
+from app.schemas.product import PRODUCT_FIELDS, Product, product_json, products_json
 from app.services import product_cache as pc
 
 
@@ -217,19 +218,50 @@ def _product(i, **kw):
     return ProductModel(**fields)
 
 
+# Core 查詢回傳的 row：依 PRODUCT_FIELDS 順序、可用屬性取值（同 sqlalchemy Row）
+_Row = namedtuple("_Row", PRODUCT_FIELDS)
+
+
+def _row(i, **kw):
+    p = _product(i, **kw)
+    return _Row(*(getattr(p, f) for f in PRODUCT_FIELDS))
+
+
+@asynccontextmanager
+async def _fake_connection():
+    yield object()
+
+
 @pytest_asyncio.fixture
 async def api(redis):
     app = FastAPI()
     app.include_router(products_router.router, prefix="/api/v1")
-    app.dependency_overrides[get_read_db] = lambda: None
-    async with AsyncClient(app=app, base_url="http://test") as c:
-        yield c
+    with patch.object(products_router, "read_connection", _fake_connection), \
+         patch("app.db_replica.read_connection", _fake_connection):
+        async with AsyncClient(app=app, base_url="http://test") as c:
+            yield c
+
+
+def test_core_json_is_byte_identical_to_schema_serialization():
+    """Core rows → JSON 與原本 ORM 物件 → Product schema 的輸出逐位元組相同（price 字串、中文不轉義、欄位順序）。"""
+    for kw in ({}, {"description": "說明 \"引號\"\n換行", "image_url": "http://x/1.jpg", "price": Decimal("0.10")},
+               {"category": None, "stock_quantity": 0}):
+        p = _product(7, **kw)
+        assert product_json(_row(7, **kw)) == Product.model_validate(p).model_dump_json().encode()
+    rows = [_row(1), _row(2, description="d")]
+    assert json.loads(products_json(rows)) == [json.loads(Product.model_validate(_product(1)).model_dump_json()),
+                                               json.loads(Product.model_validate(_product(2, description="d")).model_dump_json())]
+
+
+def test_public_fields_match_schema():
+    assert PRODUCT_FIELDS == tuple(Product.model_fields)
+    assert set(PRODUCT_FIELDS) <= set(ProductModel.__table__.c.keys())
 
 
 @pytest.mark.asyncio
 async def test_detail_route_caches_and_matches_schema_serialization(api):
     p = _product(7)
-    with patch.object(products_router.product_repo, "get", AsyncMock(return_value=p)) as get:
+    with patch.object(products_router.product_repo, "get_active_row", AsyncMock(return_value=_row(7))) as get:
         r1 = await api.get("/api/v1/products/7")
         r2 = await api.get("/api/v1/products/7")
     assert (r1.status_code, r1.headers["x-cache"]) == (200, "MISS")
@@ -237,13 +269,14 @@ async def test_detail_route_caches_and_matches_schema_serialization(api):
     get.assert_awaited_once()
     assert r1.content == r2.content
     # 快取的 bytes 與原本 response_model 的輸出一致（price 仍為字串、中文不轉義）
-    assert r1.json() == json.loads(Product.model_validate(p).model_dump_json())
+    assert r1.content == Product.model_validate(p).model_dump_json().encode()
     assert r1.json()["price"] == "12.50" and "商品 7" in r1.text
 
 
 @pytest.mark.asyncio
 async def test_detail_route_404_for_inactive_and_missing(api):
-    with patch.object(products_router.product_repo, "get", AsyncMock(side_effect=[_product(8, is_active=False), None])):
+    # get_active_row 只回傳上架商品：下架與不存在都是 None
+    with patch.object(products_router.product_repo, "get_active_row", AsyncMock(side_effect=[None, None])):
         assert (await api.get("/api/v1/products/8")).status_code == 404
         assert (await api.get("/api/v1/products/9")).status_code == 404
         r = await api.get("/api/v1/products/8")    # 負快取命中，不再查 DB
@@ -255,9 +288,9 @@ async def test_detail_route_404_for_inactive_and_missing(api):
 
 @pytest.mark.asyncio
 async def test_list_route_keyset_pagination(api):
-    page = [_product(i) for i in (1, 2)]
-    repo = AsyncMock(side_effect=[page, [_product(3)]])
-    with patch.object(products_router.product_repo, "get_active_products", repo):
+    page = [_row(i) for i in (1, 2)]
+    repo = AsyncMock(side_effect=[page, [_row(3)]])
+    with patch.object(products_router.product_repo, "list_active_rows", repo):
         r1 = await api.get("/api/v1/products/", params={"limit": 2, "category": "c"})
         nxt = r1.headers["x-next-cursor"]
         assert r1.headers["link"] == f'</api/v1/products/?limit=2&category=c&cursor={nxt}>; rel="next"'
@@ -269,8 +302,8 @@ async def test_list_route_keyset_pagination(api):
 
 @pytest.mark.asyncio
 async def test_list_route_cache_and_search_bypass(api):
-    repo = AsyncMock(return_value=[_product(1)])
-    with patch.object(products_router.product_repo, "get_active_products", repo):
+    repo = AsyncMock(return_value=[_row(1)])
+    with patch.object(products_router.product_repo, "list_active_rows", repo):
         assert (await api.get("/api/v1/products/")).headers["x-cache"] == "MISS"
         assert (await api.get("/api/v1/products/")).headers["x-cache"] == "HIT"
         assert (await api.get("/api/v1/products/", params={"search": "x"})).headers["x-cache"] == "BYPASS"
@@ -289,5 +322,50 @@ async def test_list_route_cache_and_search_bypass(api):
     ({"cursor": "x" * 65}, 422),
 ])
 async def test_list_route_rejects_bad_paging(api, params, code):
-    with patch.object(products_router.product_repo, "get_active_products", AsyncMock(return_value=[])):
+    with patch.object(products_router.product_repo, "list_active_rows", AsyncMock(return_value=[])):
         assert (await api.get("/api/v1/products/", params=params)).status_code == code
+
+
+# ---- repository：Core 敘述 ---------------------------------------------------
+
+def _pg_sql(stmt) -> str:
+    from sqlalchemy.dialects import postgresql
+    return " ".join(str(stmt.compile(dialect=postgresql.dialect())).split())
+
+
+@pytest.mark.parametrize("flags", [(a, c, s, k) for a in (0, 1) for c in (0, 1) for s in (0, 1) for k in (0, 1)])
+def test_list_statements_are_prebuilt_and_cacheable(flags):
+    from app.repositories import product as repo_module
+    stmt = repo_module._list_stmt(*map(bool, flags))
+    assert stmt is repo_module._list_stmt(*map(bool, flags))       # 每種條件組合只建一次
+    assert stmt._generate_cache_key() is not None
+    sql = _pg_sql(stmt)
+    assert sql.startswith("SELECT products.name, products.description, products.price")
+    assert "products.is_active = true" in sql and "LIMIT %(limit)s" in sql
+    assert ("ORDER BY products.id + %(id_1)s" in sql) == bool(flags[2])   # 搜尋：id + 0 讓 planner 走 trigram index
+    assert ("OFFSET %(skip)s" in sql) == bool(flags[3])
+
+
+@pytest.mark.asyncio
+async def test_list_active_rows_binds_values():
+    from app.repositories.product import product_repo
+    conn = AsyncMock()
+    conn.execute.return_value = SimpleNamespace(all=lambda: ["r"])
+    assert await product_repo.list_active_rows(conn, limit=20, category="c", search="ab%", after_id=5) == ["r"]
+    stmt, params = conn.execute.await_args.args
+    assert params == {"limit": 20, "after_id": 5, "category": "c", "pattern": "%ab%%"}
+    sql = _pg_sql(stmt)
+    assert "products.id > %(after_id)s" in sql and "products.category = %(category)s" in sql
+    assert "products.name ILIKE %(pattern)s OR products.description ILIKE %(pattern)s" in sql
+
+
+@pytest.mark.asyncio
+async def test_get_active_row_only_active():
+    from app.repositories import product as repo_module
+    conn = AsyncMock()
+    conn.execute.return_value = SimpleNamespace(first=lambda: None)
+    assert await repo_module.product_repo.get_active_row(conn, 9) is None
+    stmt, params = conn.execute.await_args.args
+    assert stmt is repo_module._DETAIL_STMT and params == {"product_id": 9}
+    assert "products.id = %(product_id)s AND products.is_active = true" in _pg_sql(stmt)
+    assert stmt._generate_cache_key() is not None

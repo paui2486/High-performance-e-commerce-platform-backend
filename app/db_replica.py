@@ -30,10 +30,10 @@ from typing import Awaitable, Callable, Optional, Tuple, TypeVar
 
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeoutError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.config import get_settings
-from app.database import ReadSessionLocal, ReplicaSessionLocal, replica_engine
+from app.database import read_connection, replica_connection, replica_engine
 from app.observability.metrics import DB_REPLICA_HEALTHY, DB_REPLICA_LAG, DB_REPLICA_READS
 
 logger = logging.getLogger(__name__)
@@ -152,18 +152,19 @@ replica_monitor = ReplicaMonitor(
 )
 
 
-async def replica_read(fn: Callable[[AsyncSession], Awaitable[T]], *, monitor: ReplicaMonitor = None) -> T:
+async def replica_read(fn: Callable[[AsyncConnection], Awaitable[T]], *, monitor: ReplicaMonitor = None) -> T:
     """
-    在副本上執行 fn(session)；副本不可用或執行失敗時改在主庫（唯讀 AUTOCOMMIT session）執行。
+    在副本上執行 fn(conn)；副本不可用或執行失敗時改在主庫（唯讀 AUTOCOMMIT 連線）執行。
 
-    fn 可能被執行兩次（副本失敗後在主庫重跑），所以必須是純讀取；結果請在 fn 內序列化完成，
-    session 關閉後 ORM 物件就不能再延遲載入。
+    fn 拿到的是 Core 連線（AsyncConnection），不是 ORM session：使用者只有商品列表 / 搜尋，
+    以 Core 取 rows 直接產生 JSON，省下 session 與 ORM 物件的成本（報告 §7.31）。
+    fn 可能被執行兩次（副本失敗後在主庫重跑），所以必須是純讀取；結果請在 fn 內處理完成。
     """
     monitor = monitor or replica_monitor
     if monitor.usable():
         try:
-            async with ReplicaSessionLocal() as session:
-                result = await fn(session)
+            async with replica_connection() as conn:
+                result = await fn(conn)
         except _FALLBACK_ERRORS as exc:
             monitor.mark_failed(exc)
             DB_REPLICA_READS.labels("primary_error").inc()
@@ -173,5 +174,5 @@ async def replica_read(fn: Callable[[AsyncSession], Awaitable[T]], *, monitor: R
             return result
     elif monitor.enabled:
         DB_REPLICA_READS.labels("primary_unhealthy").inc()
-    async with ReadSessionLocal() as session:
-        return await fn(session)
+    async with read_connection() as conn:
+        return await fn(conn)

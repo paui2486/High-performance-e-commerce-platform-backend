@@ -1,5 +1,5 @@
 from sqlalchemy import URL
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
 from typing import AsyncGenerator, Optional
 from fastapi import Request
@@ -160,6 +160,19 @@ async def get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
         finally:
             if session.in_transaction():
                 await session.rollback()
+
+
+def read_connection() -> AsyncConnection:
+    """
+    主庫唯讀連線（AUTOCOMMIT，`async with read_connection() as conn:`）。
+    給只執行 Core 敘述、不需要 ORM 的熱路徑：比 AsyncSession 每次少約 0.1–0.2 ms CPU（報告 §7.31）。
+    """
+    return read_only_engine.connect()
+
+
+def replica_connection() -> AsyncConnection:
+    """唯讀副本連線。不要直接使用：經 app.db_replica.replica_read（含健康檢查與改查主庫）。"""
+    return replica_engine.connect()
 
 
 async def get_read_db() -> AsyncGenerator[AsyncSession, None]:

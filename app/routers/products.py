@@ -2,14 +2,13 @@ from typing import List, Optional
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, status
-from pydantic import TypeAdapter
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from app.dependencies.auth import get_current_user, require_seller
 from app.routing import CommitBeforeResponseRoute
-from app.database import get_write_db, get_read_db
+from app.database import get_write_db, read_connection
 from app.db_replica import replica_read
 from app.repositories.product import product_repo
-from app.schemas.product import Product, ProductCreate, ProductUpdate
+from app.schemas.product import Product, ProductCreate, ProductUpdate, product_json, products_json
 from app.schemas.user import User
 from app.services.product_cache import (
     decode_cursor, encode_cursor, get_list_json, get_product_json, list_cache_key, mark_products_changed,
@@ -18,7 +17,6 @@ from app.services.product_cache import (
 router = APIRouter(prefix="/products", tags=["商品"], route_class=CommitBeforeResponseRoute)
 
 
-_product_list_adapter = TypeAdapter(List[Product])
 
 
 def _next_link(request: Request, cursor: str) -> str:
@@ -69,12 +67,13 @@ async def get_products(
         except ValueError:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid cursor")
 
-    async def query(db: AsyncSession):
-        products = await product_repo.get_active_products(
-            db, skip=skip, limit=limit, category=category, search=search, after_id=after_id
+    async def query(conn: AsyncConnection):
+        # Core 取 rows 直接產生 JSON（不建 ORM 物件、不經 session），見 app/schemas/product.py
+        rows = await product_repo.list_active_rows(
+            conn, skip=skip, limit=limit, category=category, search=search, after_id=after_id
         )
-        nxt = encode_cursor(products[-1].id) if len(products) == limit else None
-        return _product_list_adapter.dump_json(products), nxt
+        nxt = encode_cursor(rows[-1].id) if len(rows) == limit else None
+        return products_json(rows), nxt
 
     async def load():
         # 列表可容忍落後（本來就有不主動失效的快取）：走唯讀副本，副本不可用時自動改查主庫
@@ -96,20 +95,18 @@ async def get_products(
 
 
 @router.get("/{product_id}", response_model=Product, responses={404: {"description": "商品不存在或已下架"}})
-async def get_product(
-    product_id: int = Path(ge=1, le=2**63 - 1),
-    db: AsyncSession = Depends(get_read_db)
-):
+async def get_product(product_id: int = Path(ge=1, le=2**63 - 1)):
     """
     取得單一商品詳情（快取，見 app/services/product_cache.py）。
 
     刻意查主庫而不是副本：寫入後會主動刪快取，刪除後的回填若讀到落後的副本，舊資料會被寫回快取留到 TTL。
+    只在快取未命中時才取 DB 連線（不再以 dependency 為每個請求建立 session），
+    以 Core 取 row 直接產生 JSON，輸出與 Product schema 序列化逐位元組相同（報告 §7.31）。
     """
     async def load():
-        product = await product_repo.get(db, id=product_id)
-        if not product or not product.is_active:
-            return None
-        return Product.model_validate(product).model_dump_json().encode()
+        async with read_connection() as conn:
+            row = await product_repo.get_active_row(conn, product_id)
+        return product_json(row) if row is not None else None
 
     body, cache_status = await get_product_json(product_id, load)
     if body is None:
