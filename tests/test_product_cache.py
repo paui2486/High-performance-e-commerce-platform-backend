@@ -183,6 +183,7 @@ async def test_stock_changes_mark_products():
     from app.repositories.product import product_repo
     s = SimpleNamespace(info={}, execute=AsyncMock())
     s.execute.return_value.all = lambda: [(3, 8), (9, 0)]
+    s.connection = AsyncMock(return_value=s)
     await product_repo.decrease_stock_bulk(s, {9: 1, 3: 2})
     await product_repo.increase_stock_bulk(s, {4: 1})
     await product_repo.increase_stock(s, 5, 1)

@@ -34,8 +34,24 @@ _INCREASE_STOCK_STMT = (
 )
 
 
+_LOCK_IDS_STMT = (
+    select(Product.id)
+    .where(Product.id.in_(bindparam("ids", expanding=True)))
+    .order_by(Product.id)
+    .with_for_update()
+)
+
+
 # 公開欄位（順序同 Product schema，product_json / products_json 依此順序產生 JSON）
 _PUBLIC_COLUMNS = [Product.__table__.c[name] for name in PRODUCT_FIELDS]
+
+# 下單鎖定商品：取公開欄位（回應中的商品資料）FOR UPDATE，以 Core 執行（ProductRepository.lock_for_order）
+_LOCK_FOR_ORDER_STMT = (
+    select(*_PUBLIC_COLUMNS)
+    .where(Product.id.in_(bindparam("ids", expanding=True)))
+    .order_by(Product.id)
+    .with_for_update()
+)
 
 _DETAIL_STMT = select(*_PUBLIC_COLUMNS).where(
     Product.id == bindparam("product_id"), Product.is_active == True  # noqa: E712
@@ -118,17 +134,14 @@ class ProductRepository(BaseRepository[Product]):
         都以相同順序取鎖，多商品訂單之間不會 deadlock。
         鎖定後讀到的庫存即為權威值：在本交易 commit 前沒有其他交易能修改這些列，
         後續的檢查不再是「可能過時的 fast-fail」。
-        populate_existing：若 identity map 已有這些商品（例如先前的請求流程載入過），以鎖定後的值覆蓋。
+
+        以 Core 取 rows（經 session 的連線，同一筆交易），再建成 transient Product（不加入 session）：
+        可購買判斷（Product.unavailable_reason）與回應都直接用它們，不經過 ORM 查詢與 identity map。
+        經 session.execute 的 ORM 查詢每次 0.78 ms CPU，Core + transient 0.40 ms（報告 §7.32）。
         """
-        stmt = (
-            select(Product)
-            .where(Product.id.in_(product_ids))
-            .order_by(Product.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        result = await db.execute(stmt)
-        return {p.id: p for p in result.scalars().all()}
+        conn = await db.connection()
+        result = await conn.execute(_LOCK_FOR_ORDER_STMT, {"ids": list(product_ids)})
+        return {row.id: Product(**row._mapping) for row in result}
 
     async def decrease_stock_bulk(self, db: AsyncSession, quantities: Dict[int, int]) -> Dict[int, int]:
         """
@@ -138,7 +151,8 @@ class ProductRepository(BaseRepository[Product]):
         WHERE 以 Product.can_fulfill(qty)（可購買且庫存足夠）為條件：即使呼叫端漏了檢查也不會超賣、
         也不會賣出下架商品；回傳筆數少於商品數代表有商品不可購買或不存在，呼叫端必須 rollback。
         """
-        result = await db.execute(_DECREASE_STOCK_STMT, _stock_params(quantities))
+        conn = await db.connection()  # Core 直接在連線上執行（同一筆交易），略過 session 的 ORM 執行層
+        result = await conn.execute(_DECREASE_STOCK_STMT, _stock_params(quantities))
         remaining = {row[0]: row[1] for row in result.all()}
         mark_products_changed(db, remaining)
         return remaining
@@ -152,10 +166,9 @@ class ProductRepository(BaseRepository[Product]):
         if not quantities:
             return
         ids = sorted(quantities)
-        await db.execute(
-            select(Product.id).where(Product.id.in_(ids)).order_by(Product.id).with_for_update()
-        )
-        await db.execute(_INCREASE_STOCK_STMT, _stock_params(quantities))
+        conn = await db.connection()
+        await conn.execute(_LOCK_IDS_STMT, {"ids": ids})
+        await conn.execute(_INCREASE_STOCK_STMT, _stock_params(quantities))
         mark_products_changed(db, ids)
 
     async def increase_stock(

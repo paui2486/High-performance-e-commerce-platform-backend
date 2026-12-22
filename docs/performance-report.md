@@ -1902,7 +1902,7 @@ Browse 混合流量兩邊都是約 770 rps（未飽和，由 locust 使用者數
 | 　同上：訂單 p99 | 420–450 ms | 390–400 ms |
 
 約 −5% CPU / 訂單，與 in-process 每次省 0.6–1 ms 一致。
-結帳本身的大部分 CPU 在 3 次加入購物車與 ORM（訂單、明細、checkout 建立），不在這條敘述。
+結帳本身的大部分 CPU 在 3 次加入購物車與 ORM（訂單、明細、checkout 建立），不在這條敘述（後者見 §7.32）。
 
 修正後重新掃描：59 種敘述第 2–3 輪 **全部 cache hit**。測試：352 passed（新增：兩條庫存敘述可快取、參數為排序後的陣列、逾時取消只用一條 UPDATE 歸還）。
 
@@ -1961,6 +1961,74 @@ PostgreSQL 產生 JSON 沒有比較快，且輸出格式不同（`"name" : "x"` 
 - 新增：16 種列表敘述都可快取、搜尋保留 `id + 0` 排序、值都是 bind 參數；
 - 新增：詳情只取上架商品；
 - 路由測試改為 mock rows。
+
+### 7.32 結帳：Core 取出 / 鎖定 / 扣庫存，checkout + 訂單 + 明細一條 SQL
+
+§7.30 的結論：下單的 CPU 大部分在 ORM 建立訂單（checkout、orders、order_items 的 unit of work），不在扣庫存那條 SQL。
+
+**修正前的分解**（in-process，真實 DB，每輪在交易內執行後 rollback）：
+
+| 步驟 | 1 項 | 3 項 |
+|---|---|---|
+| 取出購物車 `DELETE … USING products … RETURNING`（ORM bulk delete，經 session） | 0.75 ms | 0.77 ms |
+| 鎖定商品 `SELECT … FOR UPDATE`（ORM 查詢 + `populate_existing`） | 0.69 ms | 0.79 ms |
+| 扣庫存 `UPDATE … FROM unnest(…)`（經 session） | 0.61 ms | 0.64 ms |
+| 建立 checkout / 訂單 / 明細（ORM flush，3 條 INSERT） | 約 2.3 ms | 約 2.6 ms |
+| **service 合計**（`create_order_from_cart`） | **4.38 ms** | **4.85 ms** |
+| 回應：`serialize_response` + `jsonable_encoder` + `json.dumps` | 0.29 ms | 0.40 ms |
+
+**修正**：
+
+| 項目 | 檔案 | 內容 |
+|---|---|---|
+| 取出購物車 | `app/repositories/cart.py` | 模組層級 Core `DELETE`，在 session 的連線上執行（同一筆交易） |
+| 鎖定商品 | `app/repositories/product.py` | Core 取公開欄位 `FOR UPDATE`（`expanding` bind，可快取），建成 transient `Product`（不加入 session）。可購買判斷仍是 `Product.unavailable_reason`，回應直接用這些物件 |
+| 扣 / 還庫存 | 同上 | `decrease_stock_bulk`、`increase_stock_bulk` 改在連線上執行（取消訂單、逾時取消也受惠） |
+| 建立訂單 | `app/repositories/order.py` | `_CREATE_CHECKOUT_SQL`：一條 data-modifying CTE 依序 INSERT checkouts → orders → order_items，陣列參數（unnest），明細以 `JOIN o USING (seller_id)` 對到自己賣家的訂單；直接由 RETURNING 組出 `Checkout` schema |
+| 回應 | `app/routers/orders.py` | `Response(checkout.model_dump_json())`，略過 FastAPI 回應驗證與 `jsonable_encoder`；Idempotency-Key 重送查到的 ORM 物件在這裡轉成 schema |
+
+SQL：6 條 → **4 條**（DB 來回少 2 次）。不論幾個賣家、幾項商品都是同一組已快取的敘述。
+
+**修正後的分解**（同一支腳本）：
+
+| 步驟 | 1 項 | 3 項 |
+|---|---|---|
+| 取出購物車 | 0.33 ms | 0.34 ms |
+| 鎖定商品 | 0.42 ms | 0.49 ms |
+| 扣庫存 | 0.35 ms | 0.37 ms |
+| **service 合計** | **1.66 ms（−62%）** | **1.82 ms（−62%）** |
+
+**正確性**（真實 DB，交易內驗證後 rollback）：
+- 購物車含 3 個賣家的 4 項商品，外加 1 項下架商品：
+  - 拆成 3 筆訂單，各自的金額正確；
+  - 庫存扣減正確，回應中的庫存是扣減後的值；
+  - 下架商品留在購物車；
+  - 狀態是 `PENDING / PENDING`。
+- 回應與 `GET /orders/checkouts/{id}` 的 ORM 讀回結果**逐位元組相同**，也與舊路由（`response_model` + `JSONResponse`）**逐位元組相同**。測試資料含中文、引號、換行、`0.10`。
+- 同一個 Idempotency-Key 再結帳：CTE 撞到 `uq_checkouts_buyer_idempotency_key`，拋出 `IntegrityError`，與 ORM 版相同（`place_order` 會 rollback 後回傳先前的結帳）。
+- HTTP 端對端（經 nginx）：新建、重送（`Idempotent-Replayed: true`）、`GET /checkouts/{id}` 三者內容相同；空購物車 400、取消 200。
+
+**A/B**（加 3 項 + 結帳，100 人，loadtest 設定，舊 = 上一個 commit 的映像；4 輪，新舊交錯、後兩輪順序對調）：
+
+| 量測 | 舊 | 新 |
+|---|---|---|
+| CPU / 訂單（含 3 次加入購物車） | 19.1–23.1 ms | **14.7–15.9 ms（約 −28%）** |
+| 訂單 rps | 103–125 | **139–151** |
+| 訂單 p50 | 230–270 ms | 180 ms |
+| 訂單 p99 | 450–690 ms | 340–550 ms |
+
+- 舊版本輪的 CPU / 訂單比 §7.30 量到的 15–16 ms 高：DB 中累積了較多未付款訂單，各輪的環境不同。所以只比較同一輪的新舊。
+- 伺服器端每筆省下的 CPU（約 5–7 ms）大於 in-process 的差距（service 約 2.7 ms + 回應約 0.3 ms）。推測是並發時 ORM 物件造成的 GC 與 greenlet 切換成本，未進一步驗證。
+
+測試：379 passed。新增 `tests/test_order_core.py`：
+- 一條 SQL、陣列參數、enum label；
+- 依訂單分組組出 schema、付款期限、回應中的庫存；
+- 列數不符時拋錯；
+- 回應與舊路由逐位元組相同；
+- transient 商品可套用可購買判斷；
+- 新敘述都可快取。
+
+既有測試改為 mock session 的連線（`db.connection()`）。
 
 ## 8. 驗收指標（建議）
 

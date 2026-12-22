@@ -5,7 +5,6 @@ from collections import defaultdict
 from typing import Optional, Tuple
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm.attributes import set_committed_value
 from fastapi import HTTPException, status
 from app.repositories.order import order_repo
 from app.repositories.cart import cart_repo
@@ -76,7 +75,7 @@ class OrderService:
         idempotency_key: Optional[str] = None,
     ) -> Tuple[Checkout, bool]:
         """
-        結帳入口，回傳 (checkout, 是否為重送)。購物車含多個賣家時，checkout 內有多筆訂單（每個賣家一筆）。
+        結帳入口，回傳 (checkout, 是否為重送)：新建立的是 Checkout schema，重送是查到的 ORM Checkout。購物車含多個賣家時，checkout 內有多筆訂單（每個賣家一筆）。
 
         帶 Idempotency-Key 時，同一買家同一個 key 只會建立一筆 checkout；重送回傳第一次建立的結果（目前狀態）。
         key 與 checkout、訂單在同一筆交易寫入（checkouts.idempotency_key + 唯一索引），沒有「已 commit、key 卻沒記錄」的空窗。
@@ -119,13 +118,12 @@ class OrderService:
         idempotency_key: Optional[str] = None,
     ) -> Checkout:
         """
-        從購物車結帳，依賣家拆成多筆訂單。固定 6 條 SQL，與商品種類數、賣家數無關：
+        從購物車結帳，依賣家拆成多筆訂單。固定 4 條 SQL，與商品種類數、賣家數無關：
           1. DELETE cart_items … USING products … RETURNING   讀取 + 鎖定 + 移除上架中的購物車項目
           2. SELECT products … ORDER BY id FOR UPDATE   依序鎖商品，取得權威的價格 / 庫存 / 賣家
-          3. UPDATE products … FROM (VALUES …)      一次扣完所有庫存
-          4. INSERT checkouts … RETURNING
-          5. INSERT orders … RETURNING               每個賣家一筆，合併成一條多列 INSERT
-          6. INSERT order_items … RETURNING
+          3. UPDATE products … FROM unnest(…)       一次扣完所有庫存
+          4. WITH INSERT checkouts, INSERT orders, INSERT order_items … SELECT   一條 SQL 建立結帳、訂單、明細
+        全部以 Core 執行（不建 ORM 物件、不經過 unit of work），回傳回應用的 Checkout schema（報告 §7.32）。
         下架商品不會進入訂單，留在購物車（與 GET /cart/ 的 available=false、total_amount 一致）。
         任何檢查失敗都拋 HTTPException，get_db 會 rollback 整筆交易（購物車、庫存都恢復）：
         一個賣家的商品庫存不足，整筆結帳都不成立，不會只成立部分賣家的訂單。
@@ -175,8 +173,8 @@ class OrderService:
                 detail="Stock changed while placing the order, please retry"
             )
         for product_id, stock in remaining.items():
-            # 回應中的商品庫存反映扣減後的值（UPDATE 以 Core 執行，不會更新 ORM 物件）
-            set_committed_value(products[product_id], "stock_quantity", stock)
+            # 回應中的商品庫存反映扣減後的值（products 是鎖定時讀到的 transient 物件，不在 session 中）
+            products[product_id].stock_quantity = stock
 
         orders_data = []
         for seller_id in sorted(items_by_seller):

@@ -1,6 +1,6 @@
 from typing import List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import and_, delete, func, select, text, update
+from sqlalchemy import and_, bindparam, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import joinedload
 from app.models.cart import CartItem
@@ -30,6 +30,19 @@ RETURNING cart_items.*
 _ADD_QUANTITY_STMT = select(CartItem).from_statement(_ADD_QUANTITY_SQL)
 
 
+# 下單取出購物車（CartRepository.take_cart_items）：Core 敘述，直接在連線上執行
+_CART = CartItem.__table__
+_TAKE_CART_ITEMS_STMT = (
+    delete(_CART)
+    .where(
+        _CART.c.user_id == bindparam("user_id"),
+        Product.id == _CART.c.product_id,   # 多表條件 → PostgreSQL DELETE … USING products
+        Product.is_purchasable,             # 與購物車顯示、結帳檢查共用同一個判斷
+    )
+    .returning(_CART.c.product_id, _CART.c.quantity)
+)
+
+
 class CartRepository(BaseRepository[CartItem]):
     def __init__(self):
         super().__init__(CartItem)
@@ -56,18 +69,11 @@ class CartRepository(BaseRepository[CartItem]):
         - DELETE 只作用於語句開始時已存在的列，下單期間並發加入的新商品不會被刪除、留在購物車。
         - 下單失敗（4xx）時交易 rollback，購物車原樣恢復。
         取代原本的 SELECT … FOR UPDATE + selectin 載入商品 + 最後的 DELETE（3 條 → 1 條）。
+        以 Core 在 session 的連線上執行（同一筆交易）：ORM bulk DELETE 每次 0.72 ms CPU，Core 0.30 ms（報告 §7.32）。
         """
-        stmt = (
-            delete(CartItem)
-            .where(
-                CartItem.user_id == user_id,
-                Product.id == CartItem.product_id,   # 多表條件 → PostgreSQL DELETE … USING products
-                Product.is_purchasable,              # 與購物車顯示、結帳檢查共用同一個判斷
-            )
-            .returning(CartItem.product_id, CartItem.quantity)
-        )
-        result = await db.execute(stmt, execution_options={"synchronize_session": False})
-        return [(row[0], row[1]) for row in result.all()]
+        conn = await db.connection()
+        result = await conn.execute(_TAKE_CART_ITEMS_STMT, {"user_id": user_id})
+        return [(row[0], row[1]) for row in result]
     
     async def get_cart_item(
         self, 

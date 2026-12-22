@@ -245,6 +245,7 @@ async def test_cancel_lost_race_is_409_and_does_not_restock(db):
 async def test_increase_stock_bulk_locks_in_id_order_then_single_update():
     db = AsyncMock()
     db.info = {}  # AsyncSession.info：記錄待失效的商品快取
+    db.connection = AsyncMock(return_value=db)  # Core 敘述在 session 的連線上執行：同一個 mock 記錄
     await product_repo.increase_stock_bulk(db, {12: 1, 10: 2})
     lock_sql, update_sql = [
         str(c.args[0].compile(dialect=postgresql.dialect())) for c in db.execute.await_args_list]

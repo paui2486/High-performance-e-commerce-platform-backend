@@ -1,14 +1,53 @@
 from datetime import timedelta
 from typing import Dict, List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func, select, desc, update
+from sqlalchemy import func, select, desc, text, update
 from sqlalchemy.orm import selectinload
-from sqlalchemy.orm.attributes import set_committed_value
 from app.models.order import Checkout, Order, OrderItem, OrderStatus, PaymentStatus
+from app.config import get_settings
 from app.models.product import Product
+from app.schemas.order import Checkout as CheckoutSchema
 from app.repositories.base import BaseRepository
 from app.repositories.product import product_repo
 import uuid
+
+
+# 結帳建立 checkout + 各賣家訂單 + 明細：一條 SQL（data-modifying CTE），3 次 INSERT 在同一個敘述完成。
+# - 陣列參數（unnest）讓不論幾個賣家 / 幾項商品都是同一條已快取的 SQL（報告 §7.30 的原則）。
+# - WITH ORDINALITY + ORDER BY ord：id 依呼叫端給的順序（賣家、product_id）配發。
+# - 明細以 seller_id 對到自己的訂單（每個賣家一筆訂單，seller_id 在 o 中唯一）。
+# - 最後的 SELECT 讀的是三個 INSERT 的 RETURNING（同一個敘述內，CTE 的輸出是唯一看得到新列的方式）。
+_CREATE_CHECKOUT_SQL = text("""
+WITH c AS (
+    INSERT INTO checkouts (checkout_number, buyer_id, total_amount, shipping_address, notes, idempotency_key)
+    VALUES (:checkout_number, :buyer_id, :checkout_total, :shipping_address, :notes, :idempotency_key)
+    RETURNING id, created_at
+), o AS (
+    INSERT INTO orders (order_number, total_amount, status, payment_status, shipping_address, notes,
+                        buyer_id, checkout_id, seller_id)
+    SELECT v.order_number, v.total_amount, v.status, v.payment_status, :shipping_address, :notes,
+           :buyer_id, c.id, v.seller_id
+    FROM c, unnest(CAST(:o_numbers AS varchar[]), CAST(:o_totals AS numeric[]), CAST(:o_sellers AS int[]),
+                   CAST(:o_statuses AS orderstatus[]), CAST(:o_payments AS paymentstatus[]))
+            WITH ORDINALITY AS v(order_number, total_amount, seller_id, status, payment_status, ord)
+    ORDER BY v.ord
+    RETURNING id, order_number, seller_id, created_at, updated_at
+), i AS (
+    INSERT INTO order_items (order_id, product_id, quantity, unit_price, total_price)
+    SELECT o.id, v.product_id, v.quantity, v.unit_price, v.total_price
+    FROM unnest(CAST(:i_sellers AS int[]), CAST(:i_products AS int[]), CAST(:i_qtys AS int[]),
+                CAST(:i_prices AS numeric[]), CAST(:i_totals AS numeric[]))
+            WITH ORDINALITY AS v(seller_id, product_id, quantity, unit_price, total_price, ord)
+    JOIN o USING (seller_id)
+    ORDER BY v.ord
+    RETURNING id, order_id, product_id, quantity, unit_price, total_price
+)
+SELECT c.id AS checkout_id, c.created_at AS checkout_created_at,
+       o.id AS order_id, o.order_number, o.seller_id, o.created_at, o.updated_at,
+       i.id AS item_id, i.product_id, i.quantity, i.unit_price, i.total_price
+FROM i JOIN o ON o.id = i.order_id CROSS JOIN c
+ORDER BY o.id, i.id
+""")
 
 
 class OrderRepository(BaseRepository[Order]):
@@ -21,30 +60,97 @@ class OrderRepository(BaseRepository[Order]):
         checkout_data: dict,
         orders_data: List[Tuple[dict, List[dict]]],
         products: Dict[int, Product],
-    ) -> Checkout:
+    ) -> CheckoutSchema:
         """
-        建立 checkout、各賣家的訂單與明細：3 條 SQL，與賣家數、商品數無關
-        （INSERT checkouts RETURNING、INSERT orders … VALUES (…), (…) RETURNING、INSERT order_items 同上）。
+        建立 checkout、各賣家的訂單與明細：**一條 SQL**（_CREATE_CHECKOUT_SQL），與賣家數、商品數無關，
+        回傳回應用的 Checkout schema（不建 ORM 物件）。
 
-        - SQLAlchemy 2.0 在 PostgreSQL 上以 RETURNING 取回 id 與 server default，多筆以 insertmanyvalues
-          合併成一條 INSERT，不需要 refresh。
-        - products：呼叫端已鎖定並載入的商品。直接掛到明細上（set_committed_value 不觸發 SQL 或 backref），
-          回應所需的資料都在記憶體中，不必再 SELECT。
+        - 原本以 ORM（Checkout → orders → order_items）flush：3 條 INSERT、3 次 DB 來回，
+          unit of work 與 ORM 物件建立的 CPU 約 2.1–2.5 ms；改為 CTE 一條 SQL 後約 0.5 ms（報告 §7.32）。
+        - orders_data 依賣家排序、items 依 product_id 排序（呼叫端保證），id 依此順序配發，
+          回應中訂單依 id、明細依 id 排列，與 GET /orders/checkouts/{id} 相同。
+        - products：呼叫端已鎖定的商品（庫存已更新為扣減後的值），直接放進回應，不必再 SELECT。
         """
-        checkout = Checkout(checkout_number=f"CHK-{uuid.uuid4().hex[:12].upper()}", **checkout_data)
-        orders, all_items = [], []
+        sellers, o_numbers, o_totals, o_statuses, o_payments = [], [], [], [], []
+        i_sellers, i_products, i_qtys, i_prices, i_totals = [], [], [], [], []
         for order_data, items_data in orders_data:
-            order = Order(order_number=f"ORD-{uuid.uuid4().hex[:12].upper()}", **order_data)
-            items = [OrderItem(**data) for data in items_data]
-            order.order_items = items
-            orders.append(order)
-            all_items.extend(items)
-        checkout.orders = orders
-        db.add(checkout)
-        await db.flush()
-        for item in all_items:
-            set_committed_value(item, "product", products[item.product_id])
-        return checkout
+            seller_id = order_data["seller_id"]
+            sellers.append(seller_id)
+            o_numbers.append(f"ORD-{uuid.uuid4().hex[:12].upper()}")
+            o_totals.append(order_data["total_amount"])
+            o_statuses.append(order_data["status"].name)       # PostgreSQL enum 的 label 是成員名稱（PENDING）
+            o_payments.append(order_data["payment_status"].name)
+            for item in items_data:
+                i_sellers.append(seller_id)
+                i_products.append(item["product_id"])
+                i_qtys.append(item["quantity"])
+                i_prices.append(item["unit_price"])
+                i_totals.append(item["total_price"])
+        checkout_number = f"CHK-{uuid.uuid4().hex[:12].upper()}"
+        conn = await db.connection()
+        rows = (await conn.execute(_CREATE_CHECKOUT_SQL, {
+            "checkout_number": checkout_number,
+            "buyer_id": checkout_data["buyer_id"],
+            "checkout_total": checkout_data["total_amount"],
+            "shipping_address": checkout_data["shipping_address"],
+            "notes": checkout_data["notes"],
+            "idempotency_key": checkout_data["idempotency_key"],
+            "o_numbers": o_numbers, "o_totals": o_totals, "o_sellers": sellers,
+            "o_statuses": o_statuses, "o_payments": o_payments,
+            "i_sellers": i_sellers, "i_products": i_products, "i_qtys": i_qtys,
+            "i_prices": i_prices, "i_totals": i_totals,
+        })).all()
+        if len(rows) != len(i_products):
+            # 每個明細都必須對到自己賣家的訂單（JOIN o USING (seller_id)）；正常不會發生
+            raise RuntimeError(f"checkout insert returned {len(rows)} rows for {len(i_products)} items")
+
+        timeout = timedelta(minutes=get_settings().ORDER_PAYMENT_TIMEOUT_MINUTES)
+        first = rows[0]
+        order_data_by_seller = {od["seller_id"]: od for od, _ in orders_data}
+        orders, by_order = [], {}
+        for row in rows:
+            entry = by_order.get(row.order_id)
+            if entry is None:
+                od = order_data_by_seller[row.seller_id]
+                entry = {
+                    "id": row.order_id,
+                    "order_number": row.order_number,
+                    "total_amount": od["total_amount"],
+                    "status": od["status"],
+                    "payment_status": od["payment_status"],
+                    "shipping_address": od["shipping_address"],
+                    "notes": od["notes"],
+                    "buyer_id": od["buyer_id"],
+                    "checkout_id": first.checkout_id,
+                    "seller_id": row.seller_id,
+                    "flash_sale_id": None,
+                    "created_at": row.created_at,
+                    "updated_at": row.updated_at,
+                    "payment_deadline": row.created_at + timeout,
+                    "order_items": [],
+                }
+                by_order[row.order_id] = entry
+                orders.append(entry)
+            entry["order_items"].append({
+                "id": row.item_id,
+                "order_id": row.order_id,
+                "product_id": row.product_id,
+                "quantity": row.quantity,
+                "unit_price": row.unit_price,
+                "total_price": row.total_price,
+                "product": products[row.product_id],
+            })
+        return CheckoutSchema.model_validate({
+            "id": first.checkout_id,
+            "checkout_number": checkout_number,
+            "buyer_id": checkout_data["buyer_id"],
+            "total_amount": checkout_data["total_amount"],
+            "shipping_address": checkout_data["shipping_address"],
+            "notes": checkout_data["notes"],
+            "created_at": first.checkout_created_at,
+            "payment_deadline": first.checkout_created_at + timeout,
+            "orders": orders,
+        })
 
     async def create_flash_orders(self, db: AsyncSession, sale, product, entries, key_prefix: str) -> Dict[int, Tuple[int, int]]:
         """

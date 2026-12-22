@@ -41,6 +41,7 @@ async def test_expire_batch_sql_shape():
         _Result(),                                 # lock products
         _Result(),                                 # restock: one UPDATE … FROM unnest
     ]
+    db.connection = AsyncMock(return_value=db)  # Core 敘述在 session 的連線上執行：同一個 mock 記錄
     ids = await order_repo.expire_overdue_batch(db, timedelta(minutes=30), 200)
     assert ids == [11, 12]
 

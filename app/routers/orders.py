@@ -16,7 +16,6 @@ router = APIRouter(prefix="/orders", tags=["訂單"], route_class=CommitBeforeRe
 @router.post("/", response_model=Checkout, dependencies=[ratelimit.limit_per_user(ratelimit.ORDER_CREATE_PER_USER)])
 async def create_order(
     order_in: OrderCreate,
-    response: Response,
     idempotency_key: Optional[str] = Header(
         default=None, alias="Idempotency-Key", min_length=1, max_length=64,
         pattern=r"^[A-Za-z0-9._:-]+$",
@@ -30,9 +29,11 @@ async def create_order(
     回傳整筆結帳（checkout）。付款以 checkout 為單位一次完成；出貨、取消、退款以訂單為單位。
     """
     checkout, replayed = await order_service.place_order(db, current_user.id, order_in, idempotency_key)
-    if replayed:
-        response.headers["Idempotent-Replayed"] = "true"
-    return checkout
+    # 直接回傳序列化好的 JSON，略過 FastAPI 的回應驗證 + jsonable_encoder（輸出與 response_model 相同）。
+    # 新建立的已是 Checkout schema（model_validate 原樣回傳）；重送查到的是 ORM 物件，在這裡轉換。
+    body = Checkout.model_validate(checkout).model_dump_json()
+    headers = {"Idempotent-Replayed": "true"} if replayed else None
+    return Response(body, media_type="application/json", headers=headers)
 
 
 @router.get("/", response_model=List[Order])

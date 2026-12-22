@@ -74,7 +74,8 @@ async def test_clear_cart_is_single_delete():
 async def test_take_cart_items_is_single_delete_returning():
     db = AsyncMock()
     db.info = {}  # AsyncSession.info：記錄待失效的商品快取
-    db.execute.return_value = MagicMock(all=lambda: [(3, 2), (5, 1)])
+    db.execute.return_value = [(3, 2), (5, 1)]
+    db.connection = AsyncMock(return_value=db)  # Core 敘述在 session 的連線上執行：同一個 mock 記錄
     assert await cart_repo.take_cart_items(db, 7) == [(3, 2), (5, 1)]
     assert db.execute.await_count == 1
     sql = compiled(db.execute.call_args.args[0])
@@ -113,10 +114,13 @@ async def test_lock_for_order_locks_in_id_order():
     from app.repositories.product import product_repo
     db = AsyncMock()
     db.info = {}  # AsyncSession.info：記錄待失效的商品快取
-    db.execute.return_value = MagicMock()
-    db.execute.return_value.scalars.return_value.all.return_value = []
+    db.execute.return_value = []
+    db.connection = AsyncMock(return_value=db)  # Core 敘述在 session 的連線上執行：同一個 mock 記錄
     await product_repo.lock_for_order(db, [9, 3])
-    assert compiled(db.execute.call_args.args[0]).endswith("ORDER BY products.id FOR UPDATE")
+    stmt, params = db.execute.call_args.args
+    assert compiled(stmt).endswith("ORDER BY products.id FOR UPDATE")
+    assert params == {"ids": [9, 3]}
+    assert stmt._generate_cache_key() is not None
 
 
 @pytest.mark.asyncio
@@ -125,6 +129,7 @@ async def test_decrease_stock_bulk_is_single_guarded_update():
     db = AsyncMock()
     db.info = {}  # AsyncSession.info：記錄待失效的商品快取
     db.execute.return_value = MagicMock(all=lambda: [(3, 8), (9, 0)])
+    db.connection = AsyncMock(return_value=db)  # Core 敘述在 session 的連線上執行：同一個 mock 記錄
     assert await product_repo.decrease_stock_bulk(db, {9: 1, 3: 2}) == {3: 8, 9: 0}
     assert db.execute.await_count == 1
     stmt, params = db.execute.call_args.args
