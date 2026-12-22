@@ -31,9 +31,9 @@ async def add_to_cart(
     db: AsyncSession = Depends(get_write_db)
 ):
     """添加商品到購物車"""
-    return await cart_service.add_to_cart(
-        db, current_user.id, item_in.product_id, item_in.quantity
-    )
+    item = await cart_service.add_to_cart(db, current_user.id, item_in.product_id, item_in.quantity)
+    # 與 GET /cart/ 相同：直接序列化回傳，略過 FastAPI 的回應驗證 + jsonable_encoder（輸出相同）
+    return Response(content=item.model_dump_json(), media_type="application/json")
 
 
 @router.put("/items/{product_id}", response_model=CartItem)
@@ -44,7 +44,8 @@ async def update_cart_item(
     db: AsyncSession = Depends(get_write_db)
 ):
     """更新購物車項目數量（檢查商品是否上架、數量是否超過庫存）"""
-    return await cart_service.update_quantity(db, current_user.id, product_id, item_in.quantity)
+    item = await cart_service.update_quantity(db, current_user.id, product_id, item_in.quantity)
+    return Response(content=item.model_dump_json(), media_type="application/json")
 
 
 @router.delete("/items/{product_id}")

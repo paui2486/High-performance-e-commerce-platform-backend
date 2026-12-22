@@ -1,7 +1,7 @@
 from typing import List, Optional, Tuple
+from sqlalchemy.engine import Row
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import and_, bindparam, delete, func, select, text, update
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import joinedload
 from app.models.cart import CartItem
 from app.models.product import Product
@@ -17,7 +17,7 @@ from app.repositories.base import BaseRepository
 #   同一帳號並發新增不同商品時，各交易看不到彼此未 commit 的列，最多超出並發數：軟上限，目的是封住無限成長。
 # - 為什麼寫成 text()：SQLAlchemy 無法快取 PostgreSQL 的 insert().on_conflict_do_update()（NO_CACHE_KEY），
 #   每次執行都重新編譯：原本的 upsert 每次 1.47 ms CPU，加上品項上限的子查詢後 2.44 ms。
-#   text() 可快取，0.44 ms（報告 §7.29）。from_statement 讓結果仍是 CartItem ORM 物件。
+#   text() 可快取，0.44 ms（報告 §7.29）。直接在 session 的連線上執行、回傳 Core row（報告 §7.33）。
 _ADD_QUANTITY_SQL = text("""
 INSERT INTO cart_items (user_id, product_id, quantity)
 SELECT :user_id, :product_id, :quantity
@@ -25,13 +25,21 @@ WHERE (SELECT count(*) FROM cart_items WHERE user_id = :user_id) < :max_items
    OR EXISTS (SELECT 1 FROM cart_items WHERE user_id = :user_id AND product_id = :product_id)
 ON CONFLICT (user_id, product_id)
 DO UPDATE SET quantity = cart_items.quantity + excluded.quantity, updated_at = now()
-RETURNING cart_items.*
+RETURNING id, user_id, product_id, quantity
 """)
-_ADD_QUANTITY_STMT = select(CartItem).from_statement(_ADD_QUANTITY_SQL)
 
 
 # 下單取出購物車（CartRepository.take_cart_items）：Core 敘述，直接在連線上執行
 _CART = CartItem.__table__
+
+# 改數量（CartRepository.set_quantity）：一條 UPDATE … RETURNING，模組層級預先建立。
+# bind 參數不能與欄位同名（UPDATE 的 SET 會自動使用欄位名稱的參數，SQLAlchemy 執行時拋 CompileError），故加 b_ 前綴。
+_SET_QUANTITY_STMT = (
+    update(_CART)
+    .where(_CART.c.user_id == bindparam("b_user_id"), _CART.c.product_id == bindparam("b_product_id"))
+    .values(quantity=bindparam("b_quantity"), updated_at=func.now())
+    .returning(_CART.c.id, _CART.c.user_id, _CART.c.product_id, _CART.c.quantity)
+)
 _TAKE_CART_ITEMS_STMT = (
     delete(_CART)
     .where(
@@ -94,31 +102,27 @@ class CartRepository(BaseRepository[CartItem]):
         product_id: int,
         quantity: int,
         max_items: int,
-    ) -> Optional[CartItem]:
+    ) -> Optional[Row]:
         """
-        原子 upsert：一條 SQL 完成「不存在就新增、存在就累加」，回傳累加後的結果。
+        原子 upsert：一條 SQL 完成「不存在就新增、存在就累加」，回傳累加後的 row（id, user_id, product_id, quantity）。
         購物車已有 max_items 種商品、且這是新的一種時不寫入，回傳 None（品項上限）。
-        SQL 與設計理由見 _ADD_QUANTITY_SQL。
+        SQL 與設計理由見 _ADD_QUANTITY_SQL。在 session 的連線上執行（同一筆交易）。
         """
-        result = await db.execute(
-            _ADD_QUANTITY_STMT,
+        conn = await db.connection()
+        result = await conn.execute(
+            _ADD_QUANTITY_SQL,
             {"user_id": user_id, "product_id": product_id, "quantity": quantity, "max_items": max_items},
-            execution_options={"populate_existing": True},
         )
-        return result.scalar_one_or_none()
+        return result.first()
 
     async def set_quantity(
         self, db: AsyncSession, user_id: int, product_id: int, quantity: int
-    ) -> Optional[CartItem]:
-        """一條 UPDATE … RETURNING 設定數量；購物車沒有這個商品時回傳 None。"""
-        stmt = (
-            update(CartItem)
-            .where(CartItem.user_id == user_id, CartItem.product_id == product_id)
-            .values(quantity=quantity, updated_at=func.now())
-            .returning(CartItem)
-        )
-        result = await db.execute(stmt, execution_options={"populate_existing": True})
-        return result.scalar_one_or_none()
+    ) -> Optional[Row]:
+        """一條 UPDATE … RETURNING 設定數量，回傳 row；購物車沒有這個商品時回傳 None。"""
+        conn = await db.connection()
+        result = await conn.execute(
+            _SET_QUANTITY_STMT, {"b_user_id": user_id, "b_product_id": product_id, "b_quantity": quantity})
+        return result.first()
 
     async def has_items(self, db: AsyncSession, user_id: int) -> bool:
         stmt = select(CartItem.id).where(CartItem.user_id == user_id).limit(1)

@@ -53,6 +53,9 @@ _LOCK_FOR_ORDER_STMT = (
     .with_for_update()
 )
 
+# 加入購物車 / 改數量：依 id 取商品（不論是否上架，由呼叫端以 Product 的可購買判斷決定）
+_BY_ID_STMT = select(*_PUBLIC_COLUMNS).where(Product.id == bindparam("product_id"))
+
 _DETAIL_STMT = select(*_PUBLIC_COLUMNS).where(
     Product.id == bindparam("product_id"), Product.is_active == True  # noqa: E712
 )
@@ -95,6 +98,16 @@ class ProductRepository(BaseRepository[Product]):
     def __init__(self):
         super().__init__(Product)
     
+    async def get_snapshot(self, db: AsyncSession, product_id: int) -> Optional[Product]:
+        """
+        依 id 取商品的公開欄位，建成 transient Product（不加入 session）；不存在回傳 None。
+        供加入購物車 / 改數量做可購買判斷與組回應：只讀、不鎖定，不需要 ORM 查詢與 identity map。
+        經 session 的 ORM 查詢每次 0.65 ms CPU，Core + transient 0.44 ms（報告 §7.33）。
+        """
+        conn = await db.connection()
+        row = (await conn.execute(_BY_ID_STMT, {"product_id": product_id})).first()
+        return None if row is None else Product(**row._mapping)
+
     async def get_active_row(self, conn: AsyncConnection, product_id: int) -> Optional[Row]:
         """商品詳情：上架商品的公開欄位（順序同 PRODUCT_FIELDS），不存在或已下架回傳 None。"""
         return (await conn.execute(_DETAIL_STMT, {"product_id": product_id})).first()

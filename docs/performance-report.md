@@ -2030,6 +2030,64 @@ SQL：6 條 → **4 條**（DB 來回少 2 次）。不論幾個賣家、幾項�
 
 既有測試改為 mock session 的連線（`db.connection()`）。
 
+### 7.33 加入購物車 / 改數量：Core 查商品與寫入、直接序列化
+
+§7.32 之後，下單路徑剩下最大的成本是每次結帳前的 3 次 `POST /cart/items`。
+
+**修正前**：
+- 伺服器端每請求 CPU 3.02 ms。
+- in-process 的 service 部分約 1.2 ms：
+  - 查商品 `product_repo.get`（ORM，經 session）0.65 ms；
+  - upsert（`select(CartItem).from_statement(text)`，經 session）0.59 ms。
+- 其餘是認證、session、commit 與框架的固定成本（`/auth/me` 是 0.57 ms）。
+
+**修正**：
+
+| 項目 | 檔案 | 內容 |
+|---|---|---|
+| 查商品 | `app/repositories/product.py` | `get_snapshot`：模組層級 Core 敘述（依 id，不過濾上架狀態），在 session 的連線上執行，建成 transient `Product`。可購買判斷仍是 `Product.is_purchasable` / `can_fulfill` |
+| upsert | `app/repositories/cart.py` | 同一條 `_ADD_QUANTITY_SQL`（`RETURNING id, user_id, product_id, quantity`），改在連線上執行，回傳 Core row |
+| 改數量 | 同上 | `_SET_QUANTITY_STMT`：模組層級 Core `UPDATE … RETURNING` |
+| 回應 | `app/routers/cart.py` | `POST` / `PUT /cart/items` 與 `GET /cart/` 相同，直接 `model_dump_json()` 回傳 |
+
+> 踩到的坑：`update()` 的 bind 參數不能與欄位同名（`user_id`、`product_id`、`quantity`）。
+> SET 子句會自動使用欄位名稱的參數，SQLAlchemy 在**帶參數執行時**才拋 `CompileError`；只呼叫 `stmt.compile()` 的單元測試不會發現。
+> 這個錯誤由端對端比對抓到（`PUT` 回 500），已改為 `b_` 前綴，測試改以 `compile(column_keys=…)` 依實際參數編譯。
+
+**in-process**：查商品 0.65 → 0.44 ms，upsert 0.59 → 0.43 ms。
+
+**回應相容性**（經 nginx，新舊映像各跑一次同一組情境）：
+- 12 個情境的狀態碼與 body 都相同：
+  - 新增、累加；
+  - 下架、不存在（404）；
+  - 單次超過庫存、累計超過庫存（400）；
+  - 數量 0（422）；
+  - 改數量成功、超過庫存、不在購物車（404）；
+  - 購物車列表。
+- 唯一的差異是重跑時新建列的 id。
+- 單元測試另外確認：直接序列化與 `response_model` + `JSONResponse` 的輸出逐位元組相同（含中文、引號、換行、`0.10`）。
+
+**A/B**（舊 = 上一個 commit 的映像；loadtest 設定）：
+- 加入購物車：200 人、2,000 個帳號，每輪前清空購物車，壓測時品項上限調為 1,000；4 輪，新舊交錯、後兩輪順序對調。
+- 下單：加 3 項 + 結帳，100 人；2 輪，順序對調。
+
+| 量測 | 舊 | 新 |
+|---|---|---|
+| 加入購物車：CPU / 請求 | 2.89–3.00 ms | **2.48–2.55 ms（約 −14%）** |
+| 　同上：rps | 758–785 | 833–868 |
+| 下單（含 3 次加入購物車）：CPU / 訂單 | 14.32–14.54 ms | **12.64–12.99 ms（約 −11%）** |
+| 　同上：訂單 rps | 152–153 | 163 |
+
+- 加入購物車壓測時，app CPU 只有約 215%（滿載 400%），p50 卻約 200 ms。原因是整台機器的 CPU 已接近滿載：測試機只有 4 核，壓測時 PostgreSQL 約 100%、app1 + app2 約 190%，PgBouncer、nginx、副本合計約 40%。
+  上線環境 DB 與 app 分開部署時不會互搶。
+- 本輪下單的舊版數字（14.3–14.5 ms）比 §7.32 量到的新版（14.7–15.9 ms）略低：各輪的 DB 狀態不同，只比較同一輪的新舊。
+
+測試：381 passed。新增：
+- 寫入敘述都可快取；
+- `get_snapshot` 回傳 transient 商品（含下架）或 None；
+- 改數量以實際參數編譯；
+- 回應與 `response_model` 路徑逐位元組相同。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：

@@ -45,7 +45,7 @@ class CartService:
         product_id: int, 
         quantity: int
     ) -> CartItemSchema:
-        product = await product_repo.get(db, id=product_id)
+        product = await product_repo.get_snapshot(db, product_id)
         if not product or not product.is_purchasable:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -58,7 +58,7 @@ class CartService:
                 detail="Insufficient stock"
             )
         
-        # 共 2 條 SQL：查商品 + 原子 upsert（原本 6 條；品項上限也在 upsert 這一條裡）
+        # 共 2 條 SQL：查商品 + 原子 upsert（原本 6 條；品項上限也在 upsert 這一條裡）。兩條都以 Core 執行（報告 §7.33）
         max_items = get_settings().CART_MAX_ITEMS
         item = await cart_repo.add_quantity(db, user_id, product_id, quantity, max_items)
         if item is None:
@@ -100,7 +100,7 @@ class CartService:
         CommitBeforeResponseRoute 不會 commit，get_db 會 rollback 這次 UPDATE。
         庫存檢查只是提早告知：購物車不保留庫存，結帳時會在商品列鎖定後再檢查一次。
         """
-        product = await product_repo.get(db, id=product_id)
+        product = await product_repo.get_snapshot(db, product_id)
         item = await cart_repo.set_quantity(db, user_id, product_id, quantity)
         if item is None:
             raise HTTPException(
