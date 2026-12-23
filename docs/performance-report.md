@@ -2218,8 +2218,8 @@ app 在 `app/redis_sentinel.py` 向 Sentinel 詢問主節點；未設定 `REDIS_
 | 以份數保留完整備份 | 手動多跑兩次備份，可還原範圍就從兩週縮成幾分鐘 | 改以天數保留 |
 | 同步複寫等正式設定會一起還原出來 | 獨立還原的資料庫寫入會卡住（等不存在的副本） | 啟動時覆寫 |
 
-**限制**：S3 以模擬器（moto + nginx TLS）測試，沒有對真實的 AWS S3 測試。測試用的 pgBackRest 是 Ubuntu 套件 2.54.2；
-開發環境連不到 Debian / PostgreSQL 套件庫，Dockerfile 中的 `apt-get install pgbackrest` **沒有實際執行過**，第一次 build 時請確認。
+**限制**：S3 以模擬器（moto + nginx TLS）測試，沒有對真實的 AWS S3 測試。
+上表以 pgBackRest 2.54.2 測得；Dockerfile 實際安裝的是 2.60.2，已用它重跑時間點還原、只剩 S3 的叢集重建（25 秒）與正式資料的還原演練，結果相同。
 
 ## 8. 驗收指標（建議）
 
