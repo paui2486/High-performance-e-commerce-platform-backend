@@ -156,11 +156,87 @@ groups:
 
       - alert: StateRedisEvictionPolicyWrong
         # redis_exporter 以 redis_instance_info 的 maxmemory_policy label 回報淘汰策略
-        expr: absent(redis_instance_info{purpose="state", maxmemory_policy="noeviction"})
+        # 每個節點都要正確：任何一個副本都可能在 failover 後成為主節點
+        expr: count(redis_instance_info{purpose="state", maxmemory_policy!="noeviction"}) > 0 or absent(redis_instance_info{purpose="state", maxmemory_policy="noeviction"})
         for: 5m
         labels: {severity: critical}
         annotations:
           summary: "無法確認狀態 Redis 的 maxmemory-policy 為 noeviction（黑名單可能被淘汰）"
+
+      # ---- 狀態 Redis 高可用（Sentinel，README「狀態 Redis 高可用」）----
+      - alert: StateRedisNoMaster
+        expr: (count(redis_instance_info{purpose="state", role="master"}) or vector(0)) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "狀態 Redis 沒有主節點超過 30 秒：Sentinel 沒有完成 failover，已登入請求、登出、秒殺回 503"
+
+      # 舊主節點剛恢復時會短暫有兩個主節點（數十秒內被 Sentinel 降為副本），持續則為網路分割或 Sentinel 異常
+      - alert: StateRedisMultipleMasters
+        expr: count(redis_instance_info{purpose="state", role="master"}) > 1
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "狀態 Redis 同時有 {{ $value }} 個主節點超過 2 分鐘"
+
+      - alert: StateRedisFailover
+        expr: |
+          (redis_instance_info{purpose="state", role="master"}
+             unless on(instance) redis_instance_info{purpose="state", role="master"} offset 10m)
+          and on() (redis_instance_info{purpose="state", role="master"} offset 10m)
+        labels: {severity: warning}
+        annotations:
+          summary: "狀態 Redis 主節點已切換到 {{ $labels.instance }}；確認舊主節點故障原因並讓它恢復"
+
+      - alert: StateRedisNodeDown
+        expr: redis_up{purpose="state"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "狀態 Redis 節點 {{ $labels.instance }} 停止超過 1 分鐘，備援減少"
+
+      # min-replicas-to-write 1：沒有副本時主節點拒絕所有寫入
+      - alert: StateRedisNoReplica
+        expr: max(redis_connected_slaves{purpose="state"} and on(instance) redis_instance_info{role="master"}) < 1
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "狀態 Redis 主節點沒有任何副本：拒絕寫入（登出 / refresh / 秒殺回 503），且無法 failover"
+
+      - alert: StateRedisReplicaMissing
+        expr: max(redis_connected_slaves{purpose="state"} and on(instance) redis_instance_info{role="master"}) == 1
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "狀態 Redis 主節點只剩 1 個副本連線；再失去 1 個就會停止寫入"
+
+      - alert: StateRedisReplicationLag
+        expr: max by (instance, slave_ip) (redis_connected_slave_lag_seconds{purpose="state"}) > 5
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "狀態 Redis 副本 {{ $labels.slave_ip }} 超過 5 秒沒有回報進度；超過 10 秒不再計入可寫入條件"
+
+      # 3 個 Sentinel 掛 1 個仍可 failover，掛 2 個就不行
+      - alert: RedisSentinelDown
+        expr: redis_up{purpose="sentinel"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "Redis Sentinel {{ $labels.instance }} 停止；再停 1 個就無法自動 failover"
+
+      - alert: RedisSentinelNoQuorum
+        expr: sum(redis_up{purpose="sentinel"}) < 2
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "可用的 Redis Sentinel 不到 2 個：主節點故障時不會自動切換"
+
+      - alert: RedisWriteNotReplicated
+        expr: sum by (operation) (increase(redis_wait_unacknowledged_total[5m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "黑名單寫入（{{ $labels.operation }}）沒有在期限內得到副本確認；revoke 時登出回 503"
 
       - alert: CacheRedisEvictingHeavily
         expr: rate(redis_evicted_keys_total{purpose="cache"}[5m]) > 100

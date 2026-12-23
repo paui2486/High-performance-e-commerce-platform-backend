@@ -191,8 +191,11 @@ _redis_patched = False
 
 
 def _redis_attrs(client) -> dict:
-    kw = client.connection_pool.connection_kwargs
-    return {"db.system.name": "redis", "server.address": kw.get("host", ""), "server.port": kw.get("port", 6379)}
+    pool = client.connection_pool
+    kw = pool.connection_kwargs
+    # Sentinel 模式沒有固定的 host，記錄最近一次查到的主節點
+    host, port = getattr(pool, "master_address", None) or (kw.get("host", ""), kw.get("port", 6379))
+    return {"db.system.name": "redis", "server.address": host, "server.port": port}
 
 
 def instrument_redis(tracer_) -> None:

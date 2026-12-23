@@ -66,7 +66,7 @@ async def lifespan(app: FastAPI):
     await replica_monitor.stop()
     shutdown_tracing()
     await engine.dispose()
-    await redis_client.aclose()
+    await redis_client.aclose(close_connection_pool=True)   # Sentinel 模式的連線池由外部傳入，預設不會關
     if redis_cache_client is not redis_client:
         await redis_cache_client.aclose()
 

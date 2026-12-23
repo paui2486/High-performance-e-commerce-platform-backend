@@ -1,0 +1,92 @@
+# 多主機部署：在 3 台主機各跑一份（每台 = 1 個狀態 Redis + 1 個 Sentinel），任一台主機掛掉都能自動 failover。
+# 步驟與驗證方式見 README「狀態 Redis 高可用 → 分散到 3 台主機」。
+#
+#   NODE_IP=10.0.0.11 MASTER_IP=10.0.0.11 docker compose -p redis-ha -f docker-compose.redis-node.yml up -d
+#
+#   NODE_IP     這台主機的內網 IP（節點、Sentinel、app 都以它連線）
+#   MASTER_IP   最初的主節點 IP，三台填同一個；只在第一次啟動使用
+#
+# - 三台的 secrets/redis_*_password 必須相同（從同一台複製過去）。
+# - 使用 host network：Sentinel 對外宣告的位址必須是別台主機連得到的，經 NAT / port mapping 會宣告錯誤的位址。
+# - ⚠️ REDIS_PORT 與 SENTINEL_PORT 只能開放給這 3 台與 app 主機（防火牆），且流量未加密，請走內網或 VPN。
+services:
+  redis:
+    image: redis:7-alpine
+    network_mode: host
+    command:
+      - sh
+      - /usr/local/bin/start-redis.sh
+      - state
+      - --port
+      - "${REDIS_PORT:-6379}"
+      - --bind
+      - "${NODE_IP:?}"
+      - 127.0.0.1
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+      - --min-replicas-to-write
+      - "1"
+      - --min-replicas-max-lag
+      - "10"
+      - --repl-diskless-sync-delay
+      - "0"
+    environment:
+      - REDIS_ANNOUNCE_HOST=${NODE_IP:?}
+      - REDIS_ANNOUNCE_PORT=${REDIS_PORT:-6379}
+      - NODE_IP=${NODE_IP:?}
+      - NODE_PORT=${REDIS_PORT:-6379}
+      - MASTER_IP=${MASTER_IP:?}
+      - MASTER_PORT=${MASTER_PORT:-6379}
+    volumes:
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
+      - redis_data:/data
+    secrets:
+      - redis_app_password
+      - redis_exporter_password
+      - redis_admin_password
+      - redis_replication_password
+      - redis_sentinel_password
+    stop_grace_period: 20s
+    restart: unless-stopped
+
+  sentinel:
+    image: redis:7-alpine
+    network_mode: host
+    command: ["sh", "/usr/local/bin/start-sentinel.sh"]
+    environment:
+      - SENTINEL_MASTER_HOST=${MASTER_IP:?}
+      - SENTINEL_MASTER_PORT=${MASTER_PORT:-6379}
+      - SENTINEL_ANNOUNCE_HOST=${NODE_IP:?}
+      - SENTINEL_PORT=${SENTINEL_PORT:-26379}
+    volumes:
+      - ./redis/start-sentinel.sh:/usr/local/bin/start-sentinel.sh:ro
+      - ./redis/planned-failover.sh:/usr/local/bin/planned-failover.sh:ro
+      - sentinel_data:/data
+    secrets:
+      - redis_app_password
+      - redis_exporter_password
+      - redis_admin_password
+      - redis_sentinel_password
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+secrets:
+  redis_app_password:
+    file: ./secrets/redis_app_password
+  redis_exporter_password:
+    file: ./secrets/redis_exporter_password
+  redis_admin_password:
+    file: ./secrets/redis_admin_password
+  redis_replication_password:
+    file: ./secrets/redis_replication_password
+  redis_sentinel_password:
+    file: ./secrets/redis_sentinel_password
+
+volumes:
+  redis_data:
+  sentinel_data:

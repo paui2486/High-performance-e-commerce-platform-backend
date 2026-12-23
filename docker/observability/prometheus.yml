@@ -41,10 +41,26 @@ scrape_configs:
 
   - job_name: redis
     static_configs:
-      - targets: ["redis_exporter:9121"]
-        labels: {purpose: state}
       - targets: ["redis_cache_exporter:9121"]
         labels: {purpose: cache}
+
+  # 狀態 Redis 的 3 個節點與 3 個 Sentinel：同一個 redis_exporter 以 /scrape?target= 逐一抓取，instance 為節點名稱。
+  # 誰是主節點由 redis_instance_info 的 role label 判斷（failover 後會變）
+  - job_name: redis_state
+    metrics_path: /scrape
+    static_configs:
+      - targets: ["redis:6379", "redis_replica1:6379", "redis_replica2:6379"]
+        labels: {purpose: state}
+      - targets: ["redis_sentinel1:26379", "redis_sentinel2:26379", "redis_sentinel3:26379"]
+        labels: {purpose: sentinel}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+      - source_labels: [__address__]
+        target_label: __param_target
+        replacement: "redis://$1"
+      - target_label: __address__
+        replacement: redis_exporter:9121
 
   - job_name: nginx
     static_configs:

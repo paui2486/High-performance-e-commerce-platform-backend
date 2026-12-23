@@ -2088,6 +2088,52 @@ SQL：6 條 → **4 條**（DB 來回少 2 次）。不論幾個賣家、幾項�
 - 改數量以實際參數編譯；
 - 回應與 `response_model` 路徑逐位元組相同。
 
+### 7.34 狀態 Redis 高可用（Sentinel）
+
+**問題**：狀態 Redis 只有一台。它停止時，所有已登入請求（黑名單 fail-closed）、登出、refresh、秒殺都回 503，直到有人處理。
+
+**架構**：1 主 2 副本 + 3 個 Sentinel（quorum 2、`down-after` 5 秒）；`min-replicas-to-write 1`；登出 / refresh 的寫入加 `WAIT 1`。
+app 在 `app/redis_sentinel.py` 向 Sentinel 詢問主節點；未設定 `REDIS_SENTINELS` 時維持單機連線。
+
+**測試方法**：持續約 380 req/s（`/auth/me`、登出、refresh、秒殺、商品列表），第 8 秒讓主節點故障。結束後**逐筆核對已回成功的寫入**：
+已登出的 token、用過的 refresh token 再用一次必須是 401；每個 202 的搶購必須有訂單。
+
+最終版本：
+
+| 情境 | 錯誤期間 | 遺失（登出 / refresh / 秒殺） |
+|---|---|---|
+| `docker kill` | 7.0 秒 | 0 / 0 / 0 |
+| 卡住 6.3 秒後恢復（最壞時間點，3 次） | 7.6–7.7 秒 | 0 / 0 / 0 |
+| 計畫性切換（`planned-failover.sh`，正式版 1 次） | 1.8–2.4 秒 | 0 / 0 / 0 |
+
+另外兩個情境在較早的版本測得，最終修正後沒有重跑：卡住且不恢復 7.1 秒、`docker stop` 7.8 秒，都是零遺失。
+商品列表在所有情境都沒有錯誤，秒殺沒有超賣或重複訂單。
+
+中斷時間的組成：約 5 秒確認故障（`down-after`）、約 1 秒選出並升級新主節點、約 1 秒等副本改接與 breaker 探測。
+調低 `down-after` 可以縮短，代價是短暫的網路抖動也會觸發切換。
+
+**測試過程找到的問題**（只看「有沒有恢復」不會發現，要逐筆核對）：
+
+| 問題 | 實測影響 | 修正 |
+|---|---|---|
+| `SENTINEL FAILOVER` 不會先停舊主節點的寫入。`WAIT 1` 也擋不住：確認的可能是另一個稍後會被重新同步的副本 | 遺失 102 筆登出、47 筆 refresh；錯誤 10 秒 | `planned-failover.sh`：暫停寫入 → 副本追上 → 切換 → 立即降級舊主節點 |
+| 主節點卡住又恢復：閒置連線沒有斷，直接沿用、寫進已被取代的主節點 | 遺失 19 筆登出、10 筆 refresh、2 筆秒殺 | 任何連線失敗後，閒置連線下次使用前重新詢問 Sentinel |
+| 舊主節點回 `NOREPLICAS` 時連線沒有更換 | 寫入錯誤持續 16 秒 | 收到 `NOREPLICAS` 就更換連線（不計入 breaker，讀取不受影響） |
+| 切換期間各 Sentinel 的答案不一致，redis-py 採用第一個回答的 | 上面兩項修正後仍遺失 11–34 筆登出 | 同時詢問全部；有人正在切換、其他人仍回報同一台時視為沒有主節點，否則採用 epoch 最新的 |
+| 副本全量同步預設先等 5 秒 | 切換後只有 1 個可用副本的時間變長 | `repl-diskless-sync-delay 0` |
+
+**成本**：登出多 `WAIT` 後 p50 0.15–0.18 → 0.20–0.32 ms；讀取路徑沒有額外成本；詢問 Sentinel 0.8 ms，只發生在建立新連線時。
+每個 Redis 節點約 13 MB、Sentinel 約 4 MB。
+
+**限制**
+
+- Redis 複寫是非同步的，以上「零遺失」是實測結果，不是保證。秒殺與限流沒有 `WAIT`：主節點在複寫前瞬間毀損時，可能有買家收到 202 但沒有訂單。
+- 網路分割時，若 app 與舊主節點在同一側，舊主節點在失去副本後最多 10 秒（`min-replicas-max-lag`）仍會收寫入；登出有 `WAIT`，會回 503。
+- 主 compose 的節點都在同一台主機。跨主機部署用 `docker-compose.redis-node.yml`；本次以一台機器上的 3 組節點（host network、不同 loopback 位址）驗證計畫性切換、整組停止與歸隊，**沒有在 3 台實體主機上測試**。
+
+**測試**（`tests/test_redis_sentinel.py`）：以假的 Sentinel / Redis TCP server 驗證 failover 後重連、READONLY、NOREPLICAS、過期連線、
+各 Sentinel 答案不一致、Sentinel 沒有回應，以及 `WAIT` 與 `SET` 在同一條連線且不在 MULTI 內。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：

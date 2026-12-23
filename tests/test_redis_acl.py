@@ -49,7 +49,7 @@ def _keys(args) -> list:
     if name == "evalsha":
         n = int(args[2])
         return list(args[3:3 + n])
-    if name in ("ping", "script|load", "time"):
+    if name in ("ping", "script|load", "time", "wait"):
         return []
     if name == "xreadgroup":
         streams = [(a.decode() if isinstance(a, bytes) else str(a)).upper() for a in args].index("STREAMS")
@@ -107,6 +107,13 @@ def rec():
 
 
 async def _exercise_every_redis_path():
+    # 高可用部署的設定：黑名單寫入多送 WAIT
+    settings = auth.get_settings().model_copy(update={"REDIS_WAIT_REPLICAS": 1})
+    with patch.object(auth, "get_settings", return_value=settings):
+        await _exercise_auth_and_others()
+
+
+async def _exercise_auth_and_others():
     payload = {"jti": "abc", "exp": time.time() + 600, "sub": "1"}
     await auth.is_token_revoked(payload, "tok")                 # 黑名單查詢
     await auth.revoke_token(payload, "tok")                     # 登出
@@ -185,7 +192,7 @@ async def test_every_command_the_app_sends_is_allowed(rec):
     # 確認真的走過每條路徑（避免 patch 失效時測試空轉通過）
     assert {"exists", "set", "evalsha", "script|load", "get", "ttl", "incrby", "expire", "del", "ping",
             "hset", "xgroup|create", "xreadgroup", "xautoclaim", "xlen", "srem", "decrby", "xack", "xdel",
-            "sadd", "sscan"} <= \
+            "sadd", "sscan", "wait"} <= \
         {cmd for inst, cmd in sent if inst == "state"}
     assert {"get", "set", "del", "ping"} <= {cmd for inst, cmd in sent if inst == "cache"}
     denied = sorted((inst, cmd) for inst, cmd in sent

@@ -27,7 +27,7 @@ from app.config import get_settings
 from app.database import ReadSessionLocal, redis_cache_client, redis_client
 from app.models.user import UserRole
 from app.observability import context as request_context
-from app.observability.metrics import AUTH_USER_LOOKUP, REDIS_ERRORS
+from app.observability.metrics import AUTH_USER_LOOKUP, REDIS_ERRORS, REDIS_WAIT_UNACKED
 from app.repositories.user import user_repo
 from app.schemas.user import User
 from app.utils.security import decode_token
@@ -89,6 +89,29 @@ def _revocation_ttl(payload: dict) -> int:
     return int(payload.get("exp", 0) - time.time())
 
 
+async def _write_blacklist(entries: Sequence[Tuple[str, int]], **options) -> Tuple[list, bool]:
+    """
+    寫入黑名單，回傳（各條 SET 的結果, 是否有足夠的副本確認）。
+
+    WAIT 必須和 SET 在同一條連線上送出（它等的是「這條連線」先前的寫入），所以放在同一個 pipeline；
+    也不能用 MULTI（transaction 內的 WAIT 不會等待，直接回目前的確認數）。
+    """
+    settings = get_settings()
+    replicas = settings.REDIS_WAIT_REPLICAS
+    if not replicas and len(entries) == 1:
+        (key, ttl), = entries
+        return [await redis_client.set(key, "1", ex=ttl, **options)], True
+    pipe = redis_client.pipeline(transaction=False)
+    for key, ttl in entries:
+        pipe.set(key, "1", ex=ttl, **options)
+    if replicas:
+        pipe.wait(replicas, settings.REDIS_WAIT_TIMEOUT_MS)
+    results = await pipe.execute()
+    if not replicas:
+        return results, True
+    return results[:-1], int(results[-1]) >= replicas
+
+
 async def revoke_tokens(tokens: Sequence[Tuple[dict, str]]) -> None:
     """把一或多個 token 列入黑名單，一次 Redis 來回（登出時 access + refresh token 一起註銷）。"""
     entries = [(_BLACKLIST_KEY.format(_token_id(p, t)), _revocation_ttl(p)) for p, t in tokens]
@@ -96,19 +119,18 @@ async def revoke_tokens(tokens: Sequence[Tuple[dict, str]]) -> None:
     if not entries:
         return
     try:
-        if len(entries) == 1:
-            key, ttl = entries[0]
-            await redis_client.set(key, "1", ex=ttl)
-        else:
-            pipe = redis_client.pipeline(transaction=False)
-            for key, ttl in entries:
-                pipe.set(key, "1", ex=ttl)
-            await pipe.execute()   # 任一條失敗即拋出（raise_on_error 預設為 True）
+        # 任一條失敗即拋出
+        acked = (await _write_blacklist(entries))[1]
     except RedisError as exc:
         # 寫不進黑名單 = token 仍然有效。必須讓呼叫端失敗（登出回 503、refresh 不發新 token），
         # 不能回 200 讓使用者以為已經登出。
         REDIS_ERRORS.labels("token_blacklist").inc()
         logger.error("Token revocation failed: %s", exc)
+        raise _auth_unavailable("Authentication service temporarily unavailable, please retry")
+    if not acked:
+        # 主節點此刻掛掉的話這次登出會遺失。登出是冪等的，請使用者重試，不回報尚未確實生效的登出
+        REDIS_WAIT_UNACKED.labels("revoke").inc()
+        logger.error("Token revocation not acknowledged by enough replicas")
         raise _auth_unavailable("Authentication service temporarily unavailable, please retry")
 
 
@@ -128,11 +150,18 @@ async def consume_token(payload: dict, token: str) -> bool:
     if ttl <= 0:
         return False
     try:
-        return bool(await redis_client.set(_BLACKLIST_KEY.format(_token_id(payload, token)), "1", ex=ttl, nx=True))
+        key = _BLACKLIST_KEY.format(_token_id(payload, token))
+        (first_use,), acked = await _write_blacklist([(key, ttl)], nx=True)
     except RedisError as exc:
         REDIS_ERRORS.labels("token_blacklist").inc()
         logger.error("Token revocation failed: %s", exc)
         raise _auth_unavailable("Authentication service temporarily unavailable, please retry")
+    if first_use and not acked:
+        # 與登出不同，這裡只記錄、照常發新 token：舊 token 已在主節點註銷，回 503 的話重試必定得到 401、
+        # 使用者被迫重新登入。風險只剩「主節點在複寫完成前掛掉」時舊 token 能再用一次
+        REDIS_WAIT_UNACKED.labels("consume").inc()
+        logger.warning("Refresh token consumption not acknowledged by enough replicas")
+    return bool(first_use)
 
 
 async def _read_user_cache(key: str) -> Optional[str]:

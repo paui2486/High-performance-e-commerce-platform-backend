@@ -117,6 +117,7 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
+  # 狀態 Redis 的所有節點與 Sentinel（要抓哪些由 prometheus.yml 的 redis_state job 決定）
   redis_exporter:
     image: oliver006/redis_exporter:v1.62.0
     environment:

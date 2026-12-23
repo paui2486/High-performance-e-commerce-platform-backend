@@ -16,6 +16,7 @@ SECRET_FIELDS = (
     "DATABASE_REPLICA_PASSWORD",
     "REDIS_PASSWORD",
     "REDIS_CACHE_PASSWORD",
+    "REDIS_SENTINEL_PASSWORD",
 )
 
 
@@ -77,6 +78,16 @@ class Settings(BaseSettings):
     REDIS_USERNAME: Optional[str] = None
     REDIS_PASSWORD: Optional[str] = None
     REDIS_DB: int = 0
+    # 狀態 Redis 高可用（app/redis_sentinel.py）：Sentinel 位址「host:port,host:port」。
+    # 設定後由 Sentinel 告知目前的主節點，不使用 REDIS_HOST / REDIS_PORT；未設定 = 單機模式
+    REDIS_SENTINELS: Optional[str] = None
+    REDIS_SENTINEL_MASTER: str = "state"
+    REDIS_SENTINEL_USERNAME: Optional[str] = None
+    REDIS_SENTINEL_PASSWORD: Optional[str] = None
+    # 黑名單寫入（登出 / refresh）要等幾個副本確認，以及最多等多久（ms，須小於 REDIS_SOCKET_TIMEOUT）。
+    # 複寫是非同步的：不等的話，主節點在複寫前掛掉，已登出的 token 會在新主節點上重新生效。0 = 不等（單機模式）
+    REDIS_WAIT_REPLICAS: int = Field(default=0, ge=0)
+    REDIS_WAIT_TIMEOUT_MS: int = Field(default=300, ge=1)
     # 快取用 Redis（使用者快取，未來的商品快取）。與上面的「狀態 Redis」分開：
     # - 狀態 Redis（token 黑名單、限流計數）必須設 maxmemory-policy noeviction，絕不能被淘汰，
     #   否則記憶體壓力下黑名單被 LRU 淘汰，已登出的 token 會重新生效

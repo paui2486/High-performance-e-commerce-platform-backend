@@ -29,6 +29,7 @@ from app.config import get_settings
 from app.database import SessionLocal, engine
 from app.observability.log import setup_logging
 from app.observability.tracing import get_tracer, links_from_traceparents, setup_tracing, shutdown_tracing
+from app.redis_sentinel import state_redis_kwargs
 from app.services.flash_sale import GROUP, STREAM, process_entries
 
 log = logging.getLogger("app.jobs.flash_sale_worker")
@@ -47,14 +48,13 @@ LAST_LOOP = Gauge("flash_worker_last_loop_timestamp_seconds", "Unix time of the 
 
 def make_redis(settings) -> aioredis.Redis:
     """worker 專用連線：XREADGROUP BLOCK 會等待最多 FLASH_WORKER_BLOCK_MS，socket timeout 必須比它長。"""
-    return aioredis.Redis(
-        host=settings.REDIS_HOST, port=settings.REDIS_PORT, db=settings.REDIS_DB,
-        username=settings.REDIS_USERNAME or None, password=settings.REDIS_PASSWORD or None,
+    return aioredis.Redis(**state_redis_kwargs(
+        settings,
         decode_responses=True,
         socket_timeout=settings.FLASH_WORKER_BLOCK_MS / 1000 + 5,
         socket_connect_timeout=2,
         health_check_interval=30,
-    )
+    ))
 
 
 async def ensure_group(r: aioredis.Redis) -> None:
@@ -125,14 +125,15 @@ async def run(stop: asyncio.Event) -> None:
             except Exception:
                 BATCHES.labels("error").inc()
                 log.exception("flash sale batch failed, retrying in %.1fs", backoff)
+                group_ready = False            # 換了主節點時 group 可能還沒複寫過去；重建是冪等的
                 state["own_pending"] = True    # 沒 ack 的留在自己的 pending，下一輪先重新處理
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=backoff)
                 except asyncio.TimeoutError:
                     pass
-                backoff = min(backoff * 2, 10.0)
+                backoff = min(backoff * 2, 2.0)   # failover 期間排隊的搶購等 worker 恢復才成單，間隔不宜太長
     finally:
-        await r.aclose()
+        await r.aclose(close_connection_pool=True)
 
 
 async def main() -> None:

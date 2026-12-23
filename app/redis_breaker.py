@@ -41,11 +41,12 @@ class CircuitOpenError(RedisConnectionError):
 
 class CircuitBreaker:
     def __init__(self, name: str, failure_threshold: int, reset_timeout: float,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, on_failure: Callable[[], None] = lambda: None):
         self.name = name
         self.failure_threshold = failure_threshold
         self.reset_timeout = reset_timeout
         self._clock = clock
+        self.on_failure = on_failure    # 每次連線失敗 / 逾時時呼叫
         self.state = CLOSED
         self.failures = 0
         self.opened_at = 0.0
@@ -85,6 +86,7 @@ class CircuitBreaker:
         # OPEN 期間才完成的舊呼叫成功不關閉 breaker：交給探測決定，避免 Redis 時好時壞時反覆開關
 
     def _on_failure(self, probe: bool, exc: BaseException) -> None:
+        self.on_failure()
         if probe:
             self._probing = False
             self._open(f"probe failed: {type(exc).__name__}")

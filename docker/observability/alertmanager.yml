@@ -36,6 +36,11 @@ inhibit_rules:
   # Redis 斷路器開啟時，各元件的 Redis 錯誤計數必然增加
   - source_matchers: ['alertname="RedisCircuitOpen"']
     target_matchers: ['alertname="RedisErrors"']
+  # 狀態 Redis 沒有主節點時，節點停止、斷路器開啟都是同一件事
+  - source_matchers: ['alertname="StateRedisNoMaster"']
+    target_matchers: ['alertname=~"RedisCircuitOpen|RedisErrors|StateRedisNodeDown"']
+  - source_matchers: ['alertname="StateRedisNoReplica"']
+    target_matchers: ['alertname=~"RedisWriteNotReplicated|StateRedisNodeDown"']
   # PgBouncer 掛掉時，所有 DB 存取都會失敗或變慢
   - source_matchers: ['alertname="PgBouncerDown"']
     target_matchers: ['alertname=~"DbPoolTimeouts|DbPoolNearlyExhausted|High5xxRate|HighLatencyP95|PgBouncerClientsWaiting"']

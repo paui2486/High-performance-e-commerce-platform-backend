@@ -57,6 +57,8 @@ secret grafana_admin_password GRAFANA_ADMIN_PASSWORD
 secret redis_app_password
 secret redis_exporter_password
 secret redis_admin_password
+secret redis_replication_password
+secret redis_sentinel_password
 secret pgbouncer_stats_password
 secret replication_password
 
@@ -74,7 +76,12 @@ fi
 # redis_exporter（scratch image，沒有 shell）只接受 JSON 格式的密碼檔：{"<redis URI>": "<password>"}
 exporter_pw=$(cat "$DIR/redis_exporter_password")
 map="$DIR/redis_exporter_password_map"
-want=$(printf '{"redis://redis:6379":"%s","redis://redis_cache:6379":"%s"}' "$exporter_pw" "$exporter_pw")
+want=""
+for target in redis:6379 redis_replica1:6379 redis_replica2:6379 redis_cache:6379 \
+              redis_sentinel1:26379 redis_sentinel2:26379 redis_sentinel3:26379; do
+    want="$want${want:+,}\"redis://$target\":\"$exporter_pw\""
+done
+want="{$want}"
 if [ ! -s "$map" ] || [ "$(cat "$map")" != "$want" ]; then
     rm -f "$map"
     write_secret redis_exporter_password_map "$want" "由 redis_exporter_password 產生"

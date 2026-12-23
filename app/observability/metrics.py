@@ -83,6 +83,9 @@ REDIS_CIRCUIT_OPENED = Counter(
 REDIS_CIRCUIT_REJECTED = Counter(
     "redis_circuit_rejected_total", "Redis calls failed fast because the circuit was open", ["redis"]
 )
+REDIS_WAIT_UNACKED = Counter(
+    "redis_wait_unacknowledged_total", "Blacklist writes not acknowledged by enough replicas in time", ["operation"]
+)
 RATE_LIMITED = Counter(
     "rate_limit_rejections_total", "Requests rejected by the application rate limiter", ["limit"]
 )

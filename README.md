@@ -59,6 +59,7 @@ docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXT
 | `SLOW_REQUEST_MS` | `500` | 慢請求門檻 |
 | `REDIS_SOCKET_TIMEOUT` | `0.5` | Redis 指令逾時（秒） |
 | `REDIS_HOST` | `localhost` | **狀態 Redis**（token 黑名單、限流）。必須設 `maxmemory-policy noeviction` |
+| `REDIS_SENTINELS` | 空 | 狀態 Redis 高可用：Sentinel 位址 `host:port,host:port`。設定後不使用 `REDIS_HOST`（見「狀態 Redis 高可用」）；docker compose 預設已啟用 |
 | `REDIS_CACHE_HOST` | 同 `REDIS_HOST` | **快取 Redis**（使用者快取）。可設 `allkeys-lru`；docker compose 預設為 `redis_cache` |
 | `USER_LOCAL_CACHE_TTL` | `5` | 已登入請求的使用者資料在每個 worker 記憶體快取的秒數（0 = 停用）。命中時每個請求只剩一條 Redis 指令（黑名單）。停用帳號 / 改角色後，其他 worker 最多再接受這麼久；token 黑名單（登出）不受影響、立即生效 |
 | `USER_LOCAL_CACHE_MAX` | `10000` | 每個 worker 最多快取幾個使用者，滿了先淘汰最舊的 |
@@ -132,6 +133,67 @@ Redis「卡住」（不回應而不是拒絕連線）時，每條指令都要等
 
 指標：`redis_circuit_state{redis}`（0 關、1 半開、2 開）、`redis_circuit_opened_total`、`redis_circuit_rejected_total`；告警 `RedisCircuitOpen`。
 breaker 開啟期間，各元件「Redis 不可用」的 warning 不再每個請求輸出一筆，只記錄 breaker 的開啟與恢復。
+
+### 狀態 Redis 高可用（Sentinel）
+
+狀態 Redis 停止時，所有已登入請求、登出、refresh、秒殺都會回 503，所以部署為 1 主 2 副本 + 3 個 Sentinel，主節點故障時自動切換。
+快取 Redis 不需要：掛掉時自動改查 DB。
+
+| 情境 | 結果（實測，持續流量約 380 req/s，報告 §7.34） |
+|---|---|
+| 主節點被殺 / 主機停止 / 卡住不回應 | 約 7–8 秒 503 後自動恢復，已回成功的登出、refresh、秒殺零遺失 |
+| 計畫性切換（`planned-failover.sh`） | 約 2 秒，零遺失 |
+| 故障的舊主節點回來 | 約 10 秒內自動變成副本；這段時間它拒絕寫入 |
+| 少 1 個副本，或少 1 個 Sentinel | 服務不受影響，仍可自動切換 |
+| 2 個副本都沒了 | 主節點拒絕寫入：登出、refresh、秒殺回 503；已登入請求正常 |
+| 少 2 個 Sentinel | 服務不受影響，但主節點再故障時**不會**自動切換 |
+
+- **維護主節點前先做計畫性切換**（重啟、升級、`docker compose up -d` 會重建 redis 時）：
+
+  ```bash
+  cd docker
+  docker compose exec redis_sentinel1 sh /usr/local/bin/planned-failover.sh
+  ```
+
+  不要直接下 `SENTINEL FAILOVER`：舊主節點會繼續收寫入約 1 秒，之後全部丟棄（實測遺失 102 筆已回 200 的登出）。
+- **查目前主節點**：`docker compose exec redis_sentinel1 sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_admin_password)" redis-cli -p 26379 sentinel get-master-addr-by-name state'`。
+  切換後主節點不一定是名為 `redis` 的容器。
+- **登出 / refresh 的寫入等 1 個副本確認**（`WAIT 1`，約多 0.1 ms）。登出等不到確認回 503（可重試）；refresh 只記錄，因為舊 token 已註銷，回 503 會讓使用者被迫重新登入。
+- **角色存在各節點的 volume**（`/data/redis-state.conf`、`/data/sentinel.conf`，含密碼明文、權限 0600），重啟不會退回最初的主從關係。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `REDIS_SENTINEL_MASTER` | `state` | 主節點群組名稱，與 `docker/redis/start-sentinel.sh` 相同 |
+| `REDIS_SENTINEL_USERNAME` / `REDIS_SENTINEL_PASSWORD` | 空 | Sentinel 的帳號；compose 使用 `app`，只能查詢主節點，不能更改 |
+| `REDIS_WAIT_REPLICAS` | `0`（compose 為 `1`） | 黑名單寫入等幾個副本確認；單機模式必須為 0 |
+| `REDIS_WAIT_TIMEOUT_MS` | `300` | 最多等多久，須小於 `REDIS_SOCKET_TIMEOUT` |
+
+告警：`StateRedisFailover`（已切換）、`StateRedisNoMaster`、`StateRedisMultipleMasters`、`StateRedisNodeDown`、`StateRedisNoReplica`、`StateRedisReplicaMissing`、`StateRedisReplicationLag`、`RedisSentinelDown`、`RedisSentinelNoQuorum`、`RedisWriteNotReplicated`。
+
+**從單機版升級**：`./generate_secrets.sh`（新增 2 個密碼）→ `docker compose up -d`。原本的 `redis` 成為最初的主節點，資料保留。
+
+#### 分散到 3 台主機
+
+主 compose 把所有節點放在同一台主機，只能容忍單一容器故障，**主機故障時仍會全部停止**。正式環境用 `docker-compose.redis-node.yml`，每台主機跑 1 個 Redis + 1 個 Sentinel：
+
+1. 把 `docker/redis/`、`docker/docker-compose.redis-node.yml` 與 `docker/secrets/redis_*_password` 複製到 3 台主機（密碼必須相同）。
+2. 防火牆：6379、26379 只開放給這 3 台與 app 主機。流量未加密，請走內網或 VPN。
+3. 先在最初的主節點、再到另外兩台執行（`MASTER_IP` 三台相同，`NODE_IP` 為各自的內網 IP）：
+
+   ```bash
+   NODE_IP=10.0.0.11 MASTER_IP=10.0.0.11 docker compose -p redis-ha -f docker-compose.redis-node.yml up -d
+   ```
+
+4. app 主機的 `.env` 設定 `REDIS_SENTINELS=10.0.0.11:26379,10.0.0.12:26379,10.0.0.13:26379`，並且不啟動本機的節點：
+
+   ```bash
+   docker compose up -d --scale redis=0 --scale redis_replica1=0 --scale redis_replica2=0 \
+     --scale redis_sentinel1=0 --scale redis_sentinel2=0 --scale redis_sentinel3=0
+   ```
+
+   這是新的空 Redis：切換時已登出的 token 會重新生效，請同時更換 `JWT_SECRET_KEY`（所有人重新登入），並避開進行中的秒殺。
+5. 監控：修改 `docker/observability/prometheus.yml` 的 `redis_state` targets，並在 `generate_secrets.sh` 的 exporter 位址清單加入這些 IP。
+6. 計畫性切換：`docker compose -p redis-ha -f docker-compose.redis-node.yml exec sentinel sh /usr/local/bin/planned-failover.sh`（同樣要帶 `NODE_IP`、`MASTER_IP`）。
 
 ### 告警通知（Alertmanager）
 
@@ -305,13 +367,15 @@ app / flash_sale_worker / order_expirer ─OTLP gRPC→ Alloy（tail sampling）
 |---|---|---|
 | `app` | API、order_expirer | 只開放程式用到的指令；狀態 Redis 只能存取 `bl:*`、`rl:*`，快取 Redis 只能存取 `user:*`、`product:*`、`plist:*`。不能執行 `CONFIG`、`FLUSHALL`、`KEYS`、`DEBUG`… |
 | `exporter` | redis_exporter | 只能讀取狀態資訊（`INFO`、`CONFIG GET`…），不能讀寫任何 key |
+| `replica` | 狀態 Redis 的副本 | 只能複寫（`PSYNC`、`REPLCONF`） |
+| `sentinel` | Sentinel | 監控與切換主從，不能讀寫任何 key |
 | `default` | 維運人員 | 全部權限，以 `redis_admin_password` 保護：`docker-compose exec redis sh -c 'REDISCLI_AUTH="$(cat /run/secrets/redis_admin_password)" redis-cli'`。不停用它是因為 Redis 重播 AOF 時以 `default` 的權限執行 `MULTI/EXEC` 區塊，停用會讓多寫入的 Lua script 資料在重啟後遺失 |
 
 新增 Redis 操作（新指令或新的 key 前綴）時，要同步更新 `start-redis.sh` 的白名單；`tests/test_redis_acl.py` 會比對 app 實際送出的指令與白名單，漏開時測試失敗。
 正式環境若仍有漏網之魚，Redis 會記錄 NOPERM，`RedisAclDenied` 告警觸發（`ACL LOG` 可看到被拒絕的指令與使用者）。
 
 換密碼：刪除 `docker/secrets/` 中對應的檔案 → 重跑 `./generate_secrets.sh` → 重啟用到它的服務
-（Redis 密碼：`redis`、`redis_cache` 與 app / exporter；PostgreSQL 密碼要先在 DB 內 `ALTER USER`）。
+（Redis 密碼：`redis`、`redis_cache` 與 app / exporter；狀態 Redis 的 3 個節點與 3 個 Sentinel 要一起重啟，期間服務中斷；PostgreSQL 密碼要先在 DB 內 `ALTER USER`）。
 
 ### 方式二：本地開發
 

@@ -794,8 +794,8 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "rate(redis_commands_processed_total[1m])",
-          "legendFormat": "{{purpose}} ops/s"
+          "expr": "rate(redis_commands_processed_total{purpose!=\"sentinel\"}[1m])",
+          "legendFormat": "{{purpose}} {{instance}} ops/s"
         },
         {
           "datasource": {
@@ -803,8 +803,8 @@
             "uid": "prometheus"
           },
           "refId": "B",
-          "expr": "redis_memory_used_bytes / 1e6",
-          "legendFormat": "{{purpose}} memory MB"
+          "expr": "redis_memory_used_bytes{purpose!=\"sentinel\"} / 1e6",
+          "legendFormat": "{{purpose}} {{instance}} memory MB"
         },
         {
           "datasource": {
@@ -812,8 +812,8 @@
             "uid": "prometheus"
           },
           "refId": "C",
-          "expr": "rate(redis_evicted_keys_total[1m])",
-          "legendFormat": "{{purpose}} evicted/s"
+          "expr": "rate(redis_evicted_keys_total{purpose!=\"sentinel\"}[1m])",
+          "legendFormat": "{{purpose}} {{instance}} evicted/s"
         }
       ]
     },
@@ -858,8 +858,136 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum by (component) (increase(redis_errors_total[1m]))",
+          "expr": "sum by (component) (increase(redis_errors_total{component!=\"\"}[1m]))",
           "legendFormat": "{{component}}"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "State Redis HA: master / replicas / lag",
+      "description": "role=master 的節點為 1。主節點的副本數應為 2，低於 1 時拒絕寫入。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 67,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "max by (instance) (redis_instance_info{purpose=\"state\",role=\"master\"})",
+          "legendFormat": "master: {{instance}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "redis_connected_slaves{purpose=\"state\"} and on(instance) redis_instance_info{role=\"master\"}",
+          "legendFormat": "replicas of {{instance}}"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "max by (slave_ip) (redis_connected_slave_lag_seconds{purpose=\"state\"})",
+          "legendFormat": "lag (s) {{slave_ip}}"
+        }
+      ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "State Redis HA: Sentinels up / circuit / unacked writes",
+      "description": "Sentinel 應為 3，低於 2 無法自動 failover。circuit：0 關、1 半開、2 開。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 67,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(redis_up{purpose=\"sentinel\"})",
+          "legendFormat": "sentinels up"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "max(redis_circuit_state{redis=\"state\"})",
+          "legendFormat": "circuit state (state Redis)"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "sum by (operation) (increase(redis_wait_unacknowledged_total[1m]))",
+          "legendFormat": "not replicated: {{operation}}"
         }
       ]
     },
@@ -874,7 +1002,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 67,
+        "y": 75,
         "w": 12,
         "h": 8
       },
@@ -920,7 +1048,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 67,
+        "y": 75,
         "w": 12,
         "h": 8
       },

@@ -50,6 +50,14 @@ services:
       # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
       - REDIS_USERNAME=app
       - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 狀態 Redis 由 Sentinel 決定目前的主節點（有設定 REDIS_SENTINELS 時不使用 REDIS_HOST），見 README「狀態 Redis 高可用」
+      - REDIS_SENTINELS=${REDIS_SENTINELS:-redis_sentinel1:26379,redis_sentinel2:26379,redis_sentinel3:26379}
+      - REDIS_SENTINEL_USERNAME=app
+      - REDIS_SENTINEL_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 登出 / refresh 的黑名單寫入，等至少 1 個副本確認
+      - REDIS_WAIT_REPLICAS=1
+      # failover 期間 breaker 會開啟；縮短探測間隔，新主節點就緒後才能儘快恢復
+      - REDIS_BREAKER_RESET_SECONDS=1
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
@@ -62,6 +70,9 @@ services:
     depends_on:
       - pgbouncer
       - redis
+      - redis_sentinel1
+      - redis_sentinel2
+      - redis_sentinel3
       - redis_cache
     networks:
       - ecommerce_network
@@ -93,6 +104,14 @@ services:
       # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
       - REDIS_USERNAME=app
       - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 狀態 Redis 由 Sentinel 決定目前的主節點（有設定 REDIS_SENTINELS 時不使用 REDIS_HOST），見 README「狀態 Redis 高可用」
+      - REDIS_SENTINELS=${REDIS_SENTINELS:-redis_sentinel1:26379,redis_sentinel2:26379,redis_sentinel3:26379}
+      - REDIS_SENTINEL_USERNAME=app
+      - REDIS_SENTINEL_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 登出 / refresh 的黑名單寫入，等至少 1 個副本確認
+      - REDIS_WAIT_REPLICAS=1
+      # failover 期間 breaker 會開啟；縮短探測間隔，新主節點就緒後才能儘快恢復
+      - REDIS_BREAKER_RESET_SECONDS=1
       - DEBUG=false
       - RATE_LIMIT_EXEMPT_CIDRS=${RATE_LIMIT_EXEMPT_CIDRS:-}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
@@ -105,6 +124,9 @@ services:
     depends_on:
       - pgbouncer
       - redis
+      - redis_sentinel1
+      - redis_sentinel2
+      - redis_sentinel3
       - redis_cache
     networks:
       - ecommerce_network
@@ -136,6 +158,14 @@ services:
       # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
       - REDIS_USERNAME=app
       - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 狀態 Redis 由 Sentinel 決定目前的主節點（有設定 REDIS_SENTINELS 時不使用 REDIS_HOST），見 README「狀態 Redis 高可用」
+      - REDIS_SENTINELS=${REDIS_SENTINELS:-redis_sentinel1:26379,redis_sentinel2:26379,redis_sentinel3:26379}
+      - REDIS_SENTINEL_USERNAME=app
+      - REDIS_SENTINEL_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 登出 / refresh 的黑名單寫入，等至少 1 個副本確認
+      - REDIS_WAIT_REPLICAS=1
+      # failover 期間 breaker 會開啟；縮短探測間隔，新主節點就緒後才能儘快恢復
+      - REDIS_BREAKER_RESET_SECONDS=1
       - DEBUG=false
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
@@ -150,6 +180,9 @@ services:
     depends_on:
       - pgbouncer
       - redis   # 秒殺結算前確認沒有處理中的搶購
+      - redis_sentinel1
+      - redis_sentinel2
+      - redis_sentinel3
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -179,6 +212,14 @@ services:
       # Redis ACL 使用者 app：只能用程式需要的指令、只能存取自己的 key 前綴（docker/redis/start-redis.sh）
       - REDIS_USERNAME=app
       - REDIS_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 狀態 Redis 由 Sentinel 決定目前的主節點（有設定 REDIS_SENTINELS 時不使用 REDIS_HOST），見 README「狀態 Redis 高可用」
+      - REDIS_SENTINELS=${REDIS_SENTINELS:-redis_sentinel1:26379,redis_sentinel2:26379,redis_sentinel3:26379}
+      - REDIS_SENTINEL_USERNAME=app
+      - REDIS_SENTINEL_PASSWORD_FILE=/run/secrets/redis_app_password
+      # 登出 / refresh 的黑名單寫入，等至少 1 個副本確認
+      - REDIS_WAIT_REPLICAS=1
+      # failover 期間 breaker 會開啟；縮短探測間隔，新主節點就緒後才能儘快恢復
+      - REDIS_BREAKER_RESET_SECONDS=1
       - DEBUG=false
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - ORDER_PAYMENT_TIMEOUT_MINUTES=${ORDER_PAYMENT_TIMEOUT_MINUTES:-30}
@@ -193,6 +234,9 @@ services:
     depends_on:
       - pgbouncer
       - redis
+      - redis_sentinel1
+      - redis_sentinel2
+      - redis_sentinel3
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -305,21 +349,99 @@ services:
   # start-redis.sh 以 exec 讓 redis-server 成為 PID 1，docker stop 時能收到 SIGTERM 正常寫完 AOF。
   # 不發布 port（原本 0.0.0.0:6379 對外且無密碼：可清空黑名單、改設定，或以 CONFIG SET dir 寫檔取得執行權限）。
   # 維運：docker compose exec redis sh -c 'REDISCLI_AUTH="$$(cat /run/secrets/redis_admin_password)" redis-cli'
-  redis:
+  #
+  # 高可用：1 主 2 副本 + 3 個 Sentinel。下面的 redis 只是「最初的」主節點，failover 後主節點會是別台；
+  # app 一律向 Sentinel 詢問目前的主節點。角色存在各自的 volume，重啟不會退回最初的主從關係。
+  # repl-diskless-sync-delay 0：副本需要全量同步時立即開始（預設等 5 秒），縮短只剩 1 個可用副本的時間。
+  # min-replicas-to-write 1：主節點連不到任何副本時拒絕寫入，網路分割時舊主節點不會繼續收下之後會遺失的資料。
+  # ⚠️ 本檔把所有節點放在同一台主機，只能容忍單一容器故障；正式環境要分散到 3 台主機（docker-compose.redis-node.yml）。
+  redis: &redis_state
     image: redis:7-alpine
-    command: ["sh", "/usr/local/bin/start-redis.sh", "state",
-              "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    command:
+      ["sh", "/usr/local/bin/start-redis.sh", "state",
+       "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction",
+       "--min-replicas-to-write", "1", "--min-replicas-max-lag", "10",
+       "--repl-diskless-sync-delay", "0"]
+    environment:
+      - REDIS_ANNOUNCE_HOST=redis
     volumes:
       - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
       - redis_data:/data
-    secrets: &redis_secrets
+    secrets:
       - redis_app_password
       - redis_exporter_password
       - redis_admin_password
+      - redis_replication_password
+      - redis_sentinel_password
+    # SIGTERM 時主節點會先等副本追上（最多 10 秒）再結束
+    stop_grace_period: 20s
     networks:
       - ecommerce_network
     restart: unless-stopped
     logging: *default-logging
+
+  redis_replica1:
+    <<: *redis_state
+    environment:
+      - REDIS_ANNOUNCE_HOST=redis_replica1
+      - REDIS_REPLICAOF=redis 6379
+    volumes:
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
+      - redis_replica1_data:/data
+
+  redis_replica2:
+    <<: *redis_state
+    environment:
+      - REDIS_ANNOUNCE_HOST=redis_replica2
+      - REDIS_REPLICAOF=redis 6379
+    volumes:
+      - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
+      - redis_replica2_data:/data
+
+  # Sentinel：3 個中有 2 個（quorum）認定主節點下線才切換，且要過半數同意才能執行，所以可容忍掛掉 1 個。
+  redis_sentinel1: &redis_sentinel
+    image: redis:7-alpine
+    command: ["sh", "/usr/local/bin/start-sentinel.sh"]
+    environment:
+      - SENTINEL_MASTER_HOST=redis
+      - SENTINEL_ANNOUNCE_HOST=redis_sentinel1
+    volumes:
+      - ./redis/start-sentinel.sh:/usr/local/bin/start-sentinel.sh:ro
+      - ./redis/planned-failover.sh:/usr/local/bin/planned-failover.sh:ro
+      - redis_sentinel1_data:/data
+    secrets:
+      - redis_app_password
+      - redis_exporter_password
+      - redis_admin_password
+      - redis_sentinel_password
+    depends_on:
+      - redis
+      - redis_replica1
+      - redis_replica2
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  redis_sentinel2:
+    <<: *redis_sentinel
+    environment:
+      - SENTINEL_MASTER_HOST=redis
+      - SENTINEL_ANNOUNCE_HOST=redis_sentinel2
+    volumes:
+      - ./redis/start-sentinel.sh:/usr/local/bin/start-sentinel.sh:ro
+      - ./redis/planned-failover.sh:/usr/local/bin/planned-failover.sh:ro
+      - redis_sentinel2_data:/data
+
+  redis_sentinel3:
+    <<: *redis_sentinel
+    environment:
+      - SENTINEL_MASTER_HOST=redis
+      - SENTINEL_ANNOUNCE_HOST=redis_sentinel3
+    volumes:
+      - ./redis/start-sentinel.sh:/usr/local/bin/start-sentinel.sh:ro
+      - ./redis/planned-failover.sh:/usr/local/bin/planned-failover.sh:ro
+      - redis_sentinel3_data:/data
 
   # 快取 Redis：使用者快取等可重建的資料。allkeys-lru，滿了淘汰最久未用的 key；不持久化。
   redis_cache:
@@ -328,7 +450,10 @@ services:
               "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     volumes:
       - ./redis/start-redis.sh:/usr/local/bin/start-redis.sh:ro
-    secrets: *redis_secrets
+    secrets:
+      - redis_app_password
+      - redis_exporter_password
+      - redis_admin_password
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -351,6 +476,10 @@ secrets:
     file: ./secrets/pgbouncer_stats_password
   redis_admin_password:
     file: ./secrets/redis_admin_password
+  redis_replication_password:
+    file: ./secrets/redis_replication_password
+  redis_sentinel_password:
+    file: ./secrets/redis_sentinel_password
   replication_password:
     file: ./secrets/replication_password
 
@@ -358,6 +487,11 @@ volumes:
   postgres_data:
   postgres_replica_data:
   redis_data:
+  redis_replica1_data:
+  redis_replica2_data:
+  redis_sentinel1_data:
+  redis_sentinel2_data:
+  redis_sentinel3_data:
 
 networks:
   ecommerce_network:

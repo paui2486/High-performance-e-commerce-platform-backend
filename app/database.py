@@ -9,6 +9,7 @@ from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
 from app.config import get_settings
 from app.redis_breaker import BreakerRedis, CircuitBreaker
+from app.redis_sentinel import mark_idle_stale, state_redis_kwargs
 
 settings = get_settings()
 
@@ -108,19 +109,18 @@ _redis_common = dict(
 def _redis(name: str, **kwargs) -> redis.Redis:
     """REDIS_BREAKER_ENABLED 時每條指令都經過 circuit breaker（Redis 卡住時快速失敗，見 app/redis_breaker.py）。"""
     if not settings.REDIS_BREAKER_ENABLED:
-        return redis.Redis(**kwargs, **_redis_common)
+        return redis.Redis(**kwargs)
     breaker = CircuitBreaker(name, settings.REDIS_BREAKER_FAILURE_THRESHOLD, settings.REDIS_BREAKER_RESET_SECONDS)
-    return BreakerRedis(breaker=breaker, **kwargs, **_redis_common)
+    client = BreakerRedis(breaker=breaker, **kwargs)
+    breaker.on_failure = lambda: mark_idle_stale(client.connection_pool)
+    return client
 
 
 # 狀態 Redis：token 黑名單、限流計數。資料不可遺失，部署時須設 maxmemory-policy noeviction。
 # 認證：設定 REDIS_USERNAME 時以 ACL 使用者登入（AUTH <user> <pass>），權限只限 app 用到的指令與 key 前綴；
 # 未設定時為 default 使用者 + requirepass（本機開發）。
-redis_client = _redis(
-    "state",
-    host=settings.REDIS_HOST, port=settings.REDIS_PORT, db=settings.REDIS_DB,
-    username=settings.REDIS_USERNAME or None, password=settings.REDIS_PASSWORD or None,
-)
+# 高可用：設定 REDIS_SENTINELS 時由 Sentinel 決定連到哪一台（app/redis_sentinel.py）。
+redis_client = _redis("state", **state_redis_kwargs(settings, **_redis_common))
 
 # 快取 Redis：可被淘汰的資料（使用者快取）。未另外設定時與狀態 Redis 相同。
 if settings.REDIS_CACHE_HOST:
@@ -131,6 +131,7 @@ if settings.REDIS_CACHE_HOST:
         db=settings.REDIS_CACHE_DB,
         username=(settings.REDIS_CACHE_USERNAME or settings.REDIS_USERNAME) or None,
         password=(settings.REDIS_CACHE_PASSWORD or settings.REDIS_PASSWORD) or None,
+        **_redis_common,
     )
 else:
     redis_cache_client = redis_client
