@@ -54,9 +54,14 @@ inhibit_rules:
   # worker 停擺時 backlog 必然累積
   - source_matchers: ['alertname="FlashSaleWorkerDown"']
     target_matchers: ['alertname="FlashSaleBacklog"']
-  # 副本掛掉時，app 判定不可用、slot 失去連線都是同一件事
-  - source_matchers: ['alertname="PostgresReplicaDown"']
-    target_matchers: ['alertname=~"PostgresReplicaNotServing|ReplicationSlotInactive"']
+  # 沒有主庫 / HAProxy 停止時，寫入失敗、PgBouncer 排隊、副本被判為不可用都是同一件事
+  - source_matchers: ['alertname=~"PostgresNoPrimary|HAProxyDown"']
+    target_matchers: ['alertname=~"HAProxyNoPrimary|PostgresNodeDown|PostgresNoSyncStandby|DbPoolTimeouts|DbPoolNearlyExhausted|High5xxRate|HighLatencyP95|PgBouncerClientsWaiting|PostgresReplicaNotServing|PostgresErrorLogs|AppErrorLogs"']
+  - source_matchers: ['alertname="EtcdNoQuorum"']
+    target_matchers: ['alertname=~"EtcdMemberDown|PostgresErrorLogs"']
+  # 節點停止時，slot 失去連線、app 判定副本不可用是同一件事
+  - source_matchers: ['alertname=~"PostgresNodeDown|PostgresNoSyncStandby"']
+    target_matchers: ['alertname=~"PostgresReplicaNotServing|ReplicationSlotInactive|PostgresReplicaNotStreaming"']
   # Loki 或 Alloy 掛掉時，log 遺失 / 停止送出是同一件事
   - source_matchers: ['alertname="LogPipelineDown"']
     target_matchers: ['alertname=~"LogsDropped|LogIngestionStalled|LokiRuleEvaluationFailing"']

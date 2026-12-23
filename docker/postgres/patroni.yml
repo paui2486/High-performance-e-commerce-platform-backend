@@ -1,0 +1,61 @@
+# Patroni 設定範本。節點名稱、位址與密碼由 configure.py 在啟動時填入，結果寫到容器內的 /tmp/patroni/patroni.yml（0600）。
+scope: ecommerce
+
+restapi:
+  listen: 0.0.0.0:8008      # HAProxy 健康檢查、Prometheus；會改變狀態的端點（重啟、切換）需要密碼
+
+bootstrap:
+  # 叢集層級的設定，只在叢集第一次建立時寫入 etcd。之後修改請用：
+  #   docker compose exec -u postgres postgres_master patronictl edit-config
+  dcs:
+    # 主庫要每 loop_wait 秒向 etcd 續約；ttl 秒沒續約（主機當機、卡住）才會選出新主庫。
+    # 20 是 Patroni 允許的最小值；必須滿足 ttl ≥ loop_wait + 2 × retry_timeout
+    ttl: 20
+    loop_wait: 5
+    retry_timeout: 5
+    # 至少 1 個副本把交易落盤後才回覆 commit 成功，而且只有這樣的副本能升為主庫：切換不遺失已成功的交易。
+    # quorum：任一副本確認即可（較快的那個）。所有副本都停止時自動退回非同步，主庫仍可寫入
+    synchronous_mode: quorum
+    synchronous_node_count: 1
+    # etcd 整個停止時，主庫只要還聯絡得到所有副本就繼續服務，不會因為無法續約而降級
+    failsafe_mode: true
+    # 主庫程序當掉時不等它重啟，直接切換（副本資料是完整的）
+    primary_start_timeout: 0
+    # 降級時最多等這麼久讓 PostgreSQL 正常關閉
+    primary_stop_timeout: 10
+    postgresql:
+      use_pg_rewind: true   # 舊主庫回來時只回退分歧的部分，不必整個重新複製
+      use_slots: true       # 每個副本一個複寫 slot，短暫停機後能接續
+      parameters:
+        max_connections: 100
+        # 複寫 slot 最多保留 2 GB WAL，超過就放棄（副本需重建），而不是塞滿主庫的磁碟
+        max_slot_wal_keep_size: 2GB
+        # 副本把正在讀的列回報給主庫，避免副本上的查詢因 recovery 衝突被取消
+        hot_standby_feedback: "on"
+        shared_preload_libraries: pg_stat_statements
+        pg_stat_statements.track: top
+        log_min_duration_statement: 200
+        track_io_timing: "on"
+  initdb:
+    - encoding: UTF8
+    - locale: en_US.utf8
+    - data-checksums
+  post_init: sh /etc/patroni/post-init.sh
+
+postgresql:
+  data_dir: /var/lib/postgresql/data
+  bin_dir: /usr/lib/postgresql/15/bin
+  pgpass: /tmp/patroni/pgpass
+  use_unix_socket: true
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+    # 認證規則用版本控制中的檔案
+    hba_file: /etc/postgresql/pg_hba.conf
+  basebackup:
+    - checkpoint: fast    # 立即開始複製；預設會等主庫的慢速 checkpoint，最長數分鐘
+  # pg_rewind 無法修復時，刪除本節點資料並從主庫重新複製（只有在主庫存在時才會這樣做）
+  remove_data_directory_on_rewind_failure: true
+  remove_data_directory_on_diverged_timelines: true
+
+tags:
+  clonefrom: true

@@ -344,7 +344,7 @@
       "type": "loki",
       "uid": "loki"
      },
-     "expr": "{service=\"postgres_master\"} |~ \"duration:|ERROR|FATAL\"",
+     "expr": "{service=~\"postgres_(master|replica|replica2)\"} |~ \"duration:|ERROR|FATAL\"",
      "queryType": "range"
     }
    ],

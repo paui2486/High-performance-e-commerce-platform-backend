@@ -20,6 +20,9 @@
   b. 本 worker 連續觀察到「沒追上」的時間 + 一個探測間隔：持續大量寫入時副本每一瞬間都差一點點，
      這個值會一直累積而高估，但那時 a 很小。
   真的卡住（重播暫停、副本 I/O 跟不上）時兩者都會增加，才判定落後。
+主庫中斷時（自動切換期間約 2–21 秒）副本會因為斷線而被判為不可用，但它的資料只是停在中斷的那一刻。
+主庫也查不到時仍由副本回應（stale_read），讓商品瀏覽不中斷。
+
 任一不符、探測失敗或逾時 → 不可用，直到下一次探測正常。請求在副本上失敗（連線中斷、逾時、
 與 recovery 衝突被取消）時當場改查主庫並標記不可用，不等下一次探測。
 """
@@ -34,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.config import get_settings
 from app.database import read_connection, replica_connection, replica_engine
+from app.db_errors import PrimaryDown, is_db_unavailable
 from app.observability.metrics import DB_REPLICA_HEALTHY, DB_REPLICA_LAG, DB_REPLICA_READS
 
 logger = logging.getLogger(__name__)
@@ -152,6 +156,41 @@ replica_monitor = ReplicaMonitor(
 )
 
 
+# 主庫剛失敗過：這段時間內的瀏覽查詢不再等主庫（PgBouncer 最多排隊 query_wait_timeout 秒），直接由副本回應
+PRIMARY_RETRY_SECONDS = 1.0
+_primary_down_until = 0.0
+
+
+async def stale_read(fn: Callable[[AsyncConnection], Awaitable[T]], cause: BaseException) -> T:
+    """
+    主庫無法服務（cause）時由副本回應，不管副本是否落後。只給瀏覽型查詢使用，不可用於寫入前的判斷，
+    呼叫端也不可把結果寫進「靠主動失效」的快取。沒有副本或副本也失敗時拋出 cause。
+    """
+    if replica_engine is None:
+        raise cause
+    try:
+        async with replica_connection() as conn:
+            result = await fn(conn)
+    except _FALLBACK_ERRORS:
+        raise cause
+    DB_REPLICA_READS.labels("replica_stale").inc()
+    return result
+
+
+async def primary_read(fn: Callable[[AsyncConnection], Awaitable[T]]) -> T:
+    """在主庫執行瀏覽型查詢。主庫剛失敗過時立即拋出例外，讓呼叫端改用 stale_read。"""
+    global _primary_down_until
+    if time.monotonic() < _primary_down_until:
+        raise PrimaryDown("primary failed less than %.0fs ago" % PRIMARY_RETRY_SECONDS)
+    try:
+        async with read_connection() as conn:
+            return await fn(conn)
+    except Exception as exc:
+        if replica_engine is not None and is_db_unavailable(exc):
+            _primary_down_until = time.monotonic() + PRIMARY_RETRY_SECONDS
+        raise
+
+
 async def replica_read(fn: Callable[[AsyncConnection], Awaitable[T]], *, monitor: ReplicaMonitor = None) -> T:
     """
     在副本上執行 fn(conn)；副本不可用或執行失敗時改在主庫（唯讀 AUTOCOMMIT 連線）執行。
@@ -174,5 +213,9 @@ async def replica_read(fn: Callable[[AsyncConnection], Awaitable[T]], *, monitor
             return result
     elif monitor.enabled:
         DB_REPLICA_READS.labels("primary_unhealthy").inc()
-    async with read_connection() as conn:
-        return await fn(conn)
+    try:
+        return await primary_read(fn)
+    except Exception as exc:
+        if not is_db_unavailable(exc):
+            raise
+        return await stale_read(fn, exc)

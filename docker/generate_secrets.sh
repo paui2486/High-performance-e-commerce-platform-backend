@@ -61,6 +61,7 @@ secret redis_replication_password
 secret redis_sentinel_password
 secret pgbouncer_stats_password
 secret replication_password
+secret patroni_api_password
 
 # pgbouncer_exporter（沒有 shell）用 libpq 格式的 pgpass 檔讀密碼，連線字串裡就不必出現密碼
 stats_pw=$(cat "$DIR/pgbouncer_stats_password")

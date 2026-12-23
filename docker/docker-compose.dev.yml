@@ -5,9 +5,11 @@
 #   REDISCLI_AUTH="$(cat secrets/redis_admin_password)" redis-cli -p 6379
 # 本機直接跑 uvicorn 時：REDIS_USERNAME=app REDIS_PASSWORD_FILE=docker/secrets/redis_app_password
 services:
-  postgres_master:
+  # 經 HAProxy 連到目前的主庫；唯讀副本為 5433
+  haproxy:
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:5432:5000"
+      - "127.0.0.1:5433:5001"
   redis:
     ports:
       - "127.0.0.1:6379:6379"

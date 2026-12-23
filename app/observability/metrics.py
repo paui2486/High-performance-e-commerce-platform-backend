@@ -59,9 +59,13 @@ DB_REPLICA_HEALTHY = Gauge(
 DB_REPLICA_LAG = Gauge(
     "db_replica_lag_seconds", "Replica replay lag seen by the last successful probe", multiprocess_mode="livemax"
 )
-# target：replica = 由副本回應；primary_unhealthy = 副本不可用，直接查主庫；primary_error = 副本查詢失敗後改查主庫
+# target：replica = 由副本回應；primary_unhealthy = 副本不可用，直接查主庫；primary_error = 副本查詢失敗後改查主庫；
+# replica_stale = 主庫中斷，由（可能落後的）副本回應
 DB_REPLICA_READS = Counter(
     "db_replica_reads_total", "Lag-tolerant reads, by where they were served", ["target"]
+)
+DB_UNAVAILABLE = Counter(
+    "db_unavailable_responses_total", "Requests answered 503 because the database was unavailable (failover, restart)"
 )
 DB_POOL_TIMEOUTS = Counter(
     "db_pool_timeouts_total", "Requests that could not get a DB connection within DB_POOL_TIMEOUT"

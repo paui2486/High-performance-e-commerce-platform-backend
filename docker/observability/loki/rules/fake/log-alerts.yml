@@ -19,20 +19,20 @@ groups:
       # PostgreSQL 的 ERROR / FATAL：deadlock、unique violation 以外的約束錯誤、認證失敗、連線數用盡等。
       # 這些不會出現在 app 的 HTTP 指標（例如被重試吃掉的 deadlock），只有 DB log 看得到。
       - alert: PostgresErrorLogs
-        expr: sum(count_over_time({service="postgres_master", level="ERROR"}[5m])) > 5
+        expr: sum(count_over_time({service=~"postgres_(master|replica|replica2)", level="ERROR"}[5m])) > 5
         for: 2m
         labels:
           severity: warning
         annotations:
           summary: "PostgreSQL 5 分鐘內 {{ $value }} 筆 ERROR / FATAL log"
-          description: '查詢：{service="postgres_master", level="ERROR"}（含 DETAIL / STATEMENT 行）'
+          description: '查詢：{service=~"postgres_(master|replica|replica2)", level="ERROR"}（含 DETAIL / STATEMENT 行）'
 
       # 超過 log_min_duration_statement（200 ms）的慢 SQL 持續出現
       - alert: PostgresSlowQueries
-        expr: sum(count_over_time({service="postgres_master"} |= "duration:" [10m])) > 50
+        expr: sum(count_over_time({service=~"postgres_(master|replica|replica2)"} |= "duration:" [10m])) > 50
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "PostgreSQL 10 分鐘內 {{ $value }} 筆超過 200 ms 的 SQL"
-          description: '查詢：{service="postgres_master"} |= "duration:"；彙總排行看 pg_stat_statements。'
+          description: '查詢：{service=~"postgres_(master|replica|replica2)"} |= "duration:"；彙總排行看 pg_stat_statements。'

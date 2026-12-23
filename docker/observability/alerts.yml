@@ -92,21 +92,95 @@ groups:
   - name: ecommerce-infra
     rules:
       - alert: PostgresConnectionsHigh
-        expr: sum by (role) (pg_stat_activity_count) / max by (role) (pg_settings_max_connections) > 0.85
+        expr: sum by (node) (pg_stat_activity_count) / max by (node) (pg_settings_max_connections) > 0.85
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "PostgreSQL（{{ $labels.role }}）連線數超過 max_connections 的 85%"
+          summary: "PostgreSQL（{{ $labels.node }}）連線數超過 max_connections 的 85%"
 
-      # ---- 唯讀副本（docker/postgres/start-replica.sh、app/db_replica.py）----
-      # 副本掛掉不影響正確性（app 改查主庫），但主庫要多扛列表 / 搜尋的負載，而且複寫 slot 會開始累積 WAL
-      - alert: PostgresReplicaDown
-        expr: up{job="postgres", role="replica"} == 0 or pg_up{role="replica"} == 0
+      # ---- PostgreSQL 高可用（Patroni，README「PostgreSQL 高可用」）----
+      # 自動切換約需 20 秒，超過 30 秒代表沒有完成
+      - alert: PostgresNoPrimary
+        expr: (sum(patroni_primary) or vector(0)) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "PostgreSQL 沒有主庫超過 30 秒：自動切換沒有完成，所有寫入回 503（patronictl list、etcd 狀態）"
+
+      - alert: PostgresMultiplePrimaries
+        expr: sum(patroni_primary) > 1
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "同時有 {{ $value }} 個 PostgreSQL 節點自認為主庫超過 1 分鐘"
+
+      - alert: PostgresFailover
+        expr: |
+          (patroni_primary == 1 unless on(name) patroni_primary offset 10m == 1)
+          and on() (patroni_primary offset 10m == 1)
+        labels: {severity: warning}
+        annotations:
+          summary: "PostgreSQL 主庫已切換到 {{ $labels.name }}；若不是計畫性切換，請確認舊主庫的故障原因"
+
+      - alert: PostgresNodeDown
+        expr: up{job="patroni"} == 0 or on(instance) patroni_postgres_running == 0
         for: 1m
         labels: {severity: warning}
         annotations:
-          summary: "PostgreSQL 唯讀副本無法連線：列表 / 搜尋改由主庫處理，複寫 slot 開始累積 WAL"
+          summary: "PostgreSQL 節點 {{ $labels.instance }} 停止超過 1 分鐘，備援減少"
 
+      # 主庫自動退回非同步：仍可寫入，但此時主庫故障會遺失資料，而且沒有副本可以接手
+      - alert: PostgresNoSyncStandby
+        expr: (sum(patroni_sync_standby) + sum(patroni_quorum_standby) or vector(0)) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "PostgreSQL 沒有任何同步副本：主庫故障時無法自動切換，且可能遺失資料"
+
+      - alert: PostgresReplicaNotStreaming
+        expr: patroni_replica == 1 and on(instance) patroni_postgres_streaming == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "PostgreSQL 副本 {{ $labels.name }} 超過 5 分鐘沒有串流複寫；可用 patronictl reinit 重建"
+
+      - alert: PatroniPaused
+        expr: max(patroni_is_paused) == 1
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "Patroni 自動切換已暫停超過 30 分鐘（patronictl pause），維護結束後請執行 patronictl resume"
+
+      - alert: EtcdMemberDown
+        expr: up{job="etcd"} == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "etcd 節點 {{ $labels.instance }} 停止超過 1 分鐘；再失去 1 個就無法自動切換主庫"
+
+      # failsafe_mode：主庫仍聯絡得到所有副本時繼續服務，但這段期間任何一個節點故障都會中斷寫入
+      - alert: EtcdNoQuorum
+        expr: (sum(etcd_server_has_leader) or vector(0)) < 2
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "etcd 失去多數：PostgreSQL 無法自動切換主庫"
+
+      - alert: HAProxyDown
+        expr: up{job="haproxy"} == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: "HAProxy 無法連線（PgBouncer 經它連到主庫，所有 DB 存取都經過它）"
+
+      - alert: HAProxyNoPrimary
+        expr: haproxy_backend_active_servers{proxy="primary"} == 0
+        for: 45s
+        labels: {severity: critical}
+        annotations:
+          summary: "HAProxy 找不到 PostgreSQL 主庫超過 45 秒"
+
+      # ---- 副本的讀取分流（app/db_replica.py）----
       # app 判定副本不可用（未在串流、落後超過 REPLICA_MAX_LAG_SECONDS、探測失敗）；原因見 app 的 WARNING log。
       # job="app"：order_expirer 也載入 metrics 模組（單程序模式下未設值的 Gauge 輸出 0），只看 API 的判定
       - alert: PostgresReplicaNotServing
@@ -116,16 +190,16 @@ groups:
         annotations:
           summary: "唯讀副本不可用或落後過多，列表 / 搜尋改由主庫處理（app log: Replica unavailable）"
 
-      # slot 沒有連線中的副本：主庫會一直保留 WAL，直到 max_slot_wal_keep_size（2 GB）後放棄 slot、副本需重建
+      # 這兩個指標只有主庫回報。slot 沒有連線中的副本：主庫會一直保留 WAL，直到 max_slot_wal_keep_size（2 GB）後放棄 slot、副本需重建
       - alert: ReplicationSlotInactive
-        expr: pg_replication_slots_active{role="primary"} == 0
+        expr: pg_replication_slots_active == 0
         for: 5m
         labels: {severity: warning}
         annotations:
           summary: "複寫 slot {{ $labels.slot_name }} 沒有副本連線，主庫持續累積 WAL"
 
       - alert: ReplicationSlotWalRetainedHigh
-        expr: pg_replication_slots_pg_wal_lsn_diff{role="primary"} > 1e9
+        expr: pg_replication_slots_pg_wal_lsn_diff > 1e9
         for: 5m
         labels: {severity: warning}
         annotations:

@@ -237,8 +237,7 @@ async def _fake_connection():
 async def api(redis):
     app = FastAPI()
     app.include_router(products_router.router, prefix="/api/v1")
-    with patch.object(products_router, "read_connection", _fake_connection), \
-         patch("app.db_replica.read_connection", _fake_connection):
+    with patch("app.db_replica.read_connection", _fake_connection):
         async with AsyncClient(app=app, base_url="http://test") as c:
             yield c
 

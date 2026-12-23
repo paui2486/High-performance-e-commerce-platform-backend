@@ -1,0 +1,74 @@
+# 多主機部署：在 3 台主機各跑一份（每台 = 1 個 PostgreSQL + Patroni、1 個 etcd），任一台主機掛掉都能自動切換主庫。
+# 步驟與驗證方式見 README「PostgreSQL 高可用 → 分散到 3 台主機」。
+#
+#   NODE_NAME=pg1 NODE_IP=10.0.0.21 PG1_HOST=10.0.0.21 PG2_HOST=10.0.0.22 PG3_HOST=10.0.0.23 \
+#     docker compose -p postgres-ha -f docker-compose.postgres-node.yml up -d
+#
+#   NODE_NAME         這台是 pg1、pg2 或 pg3（與 PGn_HOST 對應，三台不可重複）
+#   NODE_IP           這台主機的內網 IP，等於對應的 PGn_HOST
+#   PG1_HOST…PG3_HOST 三台填一樣；app 主機的 .env 也填這三個（HAProxy 使用）
+#
+# - 第一次啟動由 pg1 建立叢集，之後誰是主庫由 Patroni 決定。
+# - 三台的 secrets/{postgres_password,replication_password,patroni_api_password} 必須相同（從同一台複製）。
+# - ⚠️ etcd（2379、2380）沒有密碼，能寫入 etcd 就能指定主庫：防火牆只能開放給這 3 台。
+#   PostgreSQL（5432）與 Patroni（8008）只開放給這 3 台與 app 主機。流量未加密，請走內網或 VPN。
+services:
+  etcd:
+    image: gcr.io/etcd-development/etcd:v3.5.21
+    network_mode: host
+    command:
+      - etcd
+      - --name=${NODE_NAME:?}
+      - --initial-advertise-peer-urls=http://${NODE_IP:?}:${ETCD_PEER_PORT:-2380}
+      - --advertise-client-urls=http://${NODE_IP:?}:${ETCD_PORT:-2379}
+      - --data-dir=/etcd-data
+      - --listen-peer-urls=http://${NODE_IP:?}:${ETCD_PEER_PORT:-2380}
+      - --listen-client-urls=http://${NODE_IP:?}:${ETCD_PORT:-2379}
+      # 只提供 metrics 與 health，不能讀寫資料：可以開放給 Prometheus
+      - --listen-metrics-urls=http://${NODE_IP:?}:${ETCD_METRICS_PORT:-2381}
+      - --initial-cluster=pg1=http://${PG1_HOST:?}:${ETCD_PEER_PORT:-2380},pg2=http://${PG2_HOST:?}:${ETCD_PEER_PORT:-2380},pg3=http://${PG3_HOST:?}:${ETCD_PEER_PORT:-2380}
+      - --initial-cluster-token=ecommerce
+      - --initial-cluster-state=new
+      - --heartbeat-interval=250
+      - --election-timeout=2500
+      - --auto-compaction-retention=1h
+      - --log-level=warn
+    volumes:
+      - etcd_data:/etcd-data
+    restart: unless-stopped
+
+  postgres:
+    build: ./postgres
+    image: ecom-postgres-patroni:15
+    network_mode: host
+    environment:
+      - NODE_NAME=${NODE_NAME:?}
+      - NODE_HOST=${NODE_IP:?}
+      - LISTEN_HOST=${NODE_IP:?}
+      - PG_PORT=${PG_PORT:-5432}
+      - PATRONI_API_PORT=${PATRONI_API_PORT:-8008}
+      - ETCD_HOSTS=${PG1_HOST:?}:${ETCD_PORT:-2379},${PG2_HOST:?}:${ETCD_PORT:-2379},${PG3_HOST:?}:${ETCD_PORT:-2379}
+      - INITIAL_PRIMARY=pg1
+    secrets:
+      - postgres_password
+      - replication_password
+      - patroni_api_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+    depends_on:
+      - etcd
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres_password
+  replication_password:
+    file: ./secrets/replication_password
+  patroni_api_password:
+    file: ./secrets/patroni_api_password
+
+volumes:
+  postgres_data:
+  etcd_data:

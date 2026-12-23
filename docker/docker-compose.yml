@@ -33,10 +33,11 @@ services:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
       - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
-      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 不經 PgBouncer（DATABASE_MIGRATION_HOST）
       - DATABASE_WRITE_HOST=pgbouncer
       - DATABASE_WRITE_PORT=6432
-      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_MIGRATION_HOST=haproxy
+      - DATABASE_MIGRATION_PORT=5000
       - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
       - DATABASE_READ_HOST=pgbouncer
       - DATABASE_READ_PORT=6432
@@ -87,10 +88,11 @@ services:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
       - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
-      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 不經 PgBouncer（DATABASE_MIGRATION_HOST）
       - DATABASE_WRITE_HOST=pgbouncer
       - DATABASE_WRITE_PORT=6432
-      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_MIGRATION_HOST=haproxy
+      - DATABASE_MIGRATION_PORT=5000
       - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
       - DATABASE_READ_HOST=pgbouncer
       - DATABASE_READ_PORT=6432
@@ -145,10 +147,11 @@ services:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
       - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
-      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 不經 PgBouncer（DATABASE_MIGRATION_HOST）
       - DATABASE_WRITE_HOST=pgbouncer
       - DATABASE_WRITE_PORT=6432
-      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_MIGRATION_HOST=haproxy
+      - DATABASE_MIGRATION_PORT=5000
       - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
       - DATABASE_READ_HOST=pgbouncer
       - DATABASE_READ_PORT=6432
@@ -199,10 +202,11 @@ services:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
       - JWT_SECRET_KEY_FILE=/run/secrets/jwt_secret_key
-      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 直連（DATABASE_MIGRATION_HOST）
+      # 經 PgBouncer（transaction pooling）連 PostgreSQL；migration 不經 PgBouncer（DATABASE_MIGRATION_HOST）
       - DATABASE_WRITE_HOST=pgbouncer
       - DATABASE_WRITE_PORT=6432
-      - DATABASE_MIGRATION_HOST=postgres_master
+      - DATABASE_MIGRATION_HOST=haproxy
+      - DATABASE_MIGRATION_PORT=5000
       - DATABASE_WRITE_PASSWORD_FILE=/run/secrets/postgres_password
       - DATABASE_READ_HOST=pgbouncer
       - DATABASE_READ_PORT=6432
@@ -242,7 +246,7 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
-  # 連線池：app（每個 worker 一個 SQLAlchemy pool）→ PgBouncer → PostgreSQL 固定約 20 條連線（主庫與副本各自一組）。
+  # 連線池：app（每個 worker 一個 SQLAlchemy pool）→ PgBouncer → HAProxy → PostgreSQL 固定約 20 條連線（主庫與副本各自一組）。
   # 擴充 app 容器 / worker 不再受 PostgreSQL max_connections 限制（docker/pgbouncer/pgbouncer.ini）。
   pgbouncer:
     image: edoburu/pgbouncer:v1.26.1-p0
@@ -254,88 +258,149 @@ services:
       - postgres_password
       - pgbouncer_stats_password
     depends_on:
-      - postgres_master
-      - postgres_replica
+      - haproxy
     networks:
       - ecommerce_network
     restart: unless-stopped
     logging: *default-logging
 
-  postgres_master:
-    image: postgres:15
-    # pg_stat_statements：彙總每種 SQL 的呼叫次數與耗時，找出最耗資源的查詢
-    # log_min_duration_statement：超過 200 ms 的 SQL 寫進 log
-    command:
-      - postgres
-      - -c
-      - shared_preload_libraries=pg_stat_statements
-      - -c
-      - pg_stat_statements.track=top
-      - -c
-      - log_min_duration_statement=200
-      - -c
-      - track_io_timing=on
-      # 連線認證改用版本控制中的檔案（含 replicator 的串流複寫規則），見 postgres/pg_hba.conf
-      - -c
-      - hba_file=/etc/postgresql/pg_hba.conf
-      # 複寫 slot 讓主庫保留副本還沒收到的 WAL；副本長時間停機時最多保留 2 GB，
-      # 超過就放棄該 slot（副本需重建），而不是塞滿主庫的磁碟
-      - -c
-      - max_slot_wal_keep_size=2GB
-    environment:
-      - POSTGRES_DB=ecommerce
-      - POSTGRES_USER=postgres
-      # 只在資料目錄第一次初始化時使用；之後改密碼要在 DB 內 ALTER USER，再更新 secrets/postgres_password
-      - POSTGRES_PASSWORD_FILE=/run/secrets/postgres_password
+  # PostgreSQL 高可用：3 個節點由 Patroni 管理，1 主 2 副本；主庫故障時自動切換（README「PostgreSQL 高可用」）。
+  # ⚠️ 容器名稱只代表「最初的」角色：切換後主庫會是別台。查目前的主庫：
+  #   docker compose exec -u postgres postgres_master patronictl list
+  # 不改名稱是刻意的：改名後舊容器不會被取代，新舊兩個 PostgreSQL 會同時開啟同一份資料目錄而毀損資料。
+  # ⚠️ 本檔把所有節點放在同一台主機，只能容忍單一容器故障；正式環境用 docker-compose.postgres-node.yml 分散到 3 台。
+  postgres_master: &postgres_node
+    build: ./postgres
+    image: ecom-postgres-patroni:15
+    environment: &postgres_env
+      NODE_NAME: postgres_master
+      NODE_HOST: postgres_master
+      ETCD_HOSTS: etcd1:2379,etcd2:2379,etcd3:2379
+      INITIAL_PRIMARY: postgres_master
     secrets:
       - postgres_password
+      - replication_password
+      - patroni_api_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
-    # 不發布 port：只有 ecommerce_network 內的服務（app、exporter）連得到。
+    depends_on:
+      - etcd1
+      - etcd2
+      - etcd3
+    # 主庫收到 SIGTERM 時先正常關閉 PostgreSQL、把主庫角色交出去再結束
+    stop_grace_period: 60s
+    # 不發布 port：只有 ecommerce_network 內的服務（HAProxy、exporter）連得到。
     # 本機開發需要直連時疊加 docker-compose.dev.yml（只綁 127.0.0.1）。
     networks:
       - ecommerce_network
+      - etcd_network
     restart: unless-stopped
     logging: *default-logging
 
-  # 串流複寫的唯讀副本（hot standby）。第一次啟動時從主庫 pg_basebackup，之後以實體複寫 slot 持續串流
-  # （postgres/start-replica.sh）。app 只把能容忍落後的讀取（商品列表 / 搜尋）經 PgBouncer 的
-  # ecommerce_replica 送來這裡；副本停機或落後超過 REPLICA_MAX_LAG_SECONDS 時自動改查主庫（app/db_replica.py）。
+  # 副本：第一次啟動時從主庫複製資料，之後持續串流。app 把能容忍落後的讀取（商品列表 / 搜尋）
+  # 送來副本，落後或故障時自動改查主庫（app/db_replica.py）。
   postgres_replica:
-    image: postgres:15
-    entrypoint: ["sh", "/usr/local/bin/start-replica.sh"]
-    # 與主庫相同的 extension 與記錄設定；standby 的 max_connections 等不得小於主庫
-    command:
-      - -c
-      - shared_preload_libraries=pg_stat_statements
-      - -c
-      - pg_stat_statements.track=top
-      - -c
-      - log_min_duration_statement=200
-      - -c
-      - track_io_timing=on
-      - -c
-      - hba_file=/etc/postgresql/pg_hba.conf
-      - -c
-      - hot_standby=on
-      # 副本把「正在讀的列」回報給主庫，主庫的 VACUUM 不會清掉它們：
-      # 避免副本上的查詢因 recovery 衝突被取消（代價是長查詢會延後主庫清理；列表查詢都是毫秒級）
-      - -c
-      - hot_standby_feedback=on
+    <<: *postgres_node
     environment:
-      - PRIMARY_HOST=postgres_master
-      - REPLICATION_SLOT=replica1
-    secrets:
-      # postgres_password：啟動時以超級使用者確保主庫上的 replicator 帳號與 slot
-      - postgres_password
-      - replication_password
+      <<: *postgres_env
+      NODE_NAME: postgres_replica
+      NODE_HOST: postgres_replica
     volumes:
       - postgres_replica_data:/var/lib/postgresql/data
       - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
-      - ./postgres/start-replica.sh:/usr/local/bin/start-replica.sh:ro
+
+  postgres_replica2:
+    <<: *postgres_node
+    environment:
+      <<: *postgres_env
+      NODE_NAME: postgres_replica2
+      NODE_HOST: postgres_replica2
+    volumes:
+      - postgres_replica2_data:/var/lib/postgresql/data
+      - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+
+  # etcd：記錄誰是主庫，3 個中要有 2 個存活才能切換。沒有設密碼，能寫入 etcd 就能指定主庫，
+  # 所以放在獨立網路，只有 PostgreSQL 節點連得到。
+  etcd1: &etcd
+    image: gcr.io/etcd-development/etcd:v3.5.21
+    command:
+      - etcd
+      - --name=etcd1
+      - --initial-advertise-peer-urls=http://etcd1:2380
+      - --advertise-client-urls=http://etcd1:2379
+      - --data-dir=/etcd-data
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-token=ecommerce
+      - --initial-cluster-state=new
+      # 主機繁忙時延遲會變大；預設 100 / 1000 ms 容易誤觸發 etcd 自己的重新選舉
+      - --heartbeat-interval=250
+      - --election-timeout=2500
+      - --auto-compaction-retention=1h
+      - --log-level=warn
+    volumes:
+      - etcd1_data:/etcd-data
+    networks:
+      - etcd_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  etcd2:
+    <<: *etcd
+    command:
+      - etcd
+      - --name=etcd2
+      - --initial-advertise-peer-urls=http://etcd2:2380
+      - --advertise-client-urls=http://etcd2:2379
+      - --data-dir=/etcd-data
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-token=ecommerce
+      - --initial-cluster-state=new
+      - --heartbeat-interval=250
+      - --election-timeout=2500
+      - --auto-compaction-retention=1h
+      - --log-level=warn
+    volumes:
+      - etcd2_data:/etcd-data
+
+  etcd3:
+    <<: *etcd
+    command:
+      - etcd
+      - --name=etcd3
+      - --initial-advertise-peer-urls=http://etcd3:2380
+      - --advertise-client-urls=http://etcd3:2379
+      - --data-dir=/etcd-data
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-token=ecommerce
+      - --initial-cluster-state=new
+      - --heartbeat-interval=250
+      - --election-timeout=2500
+      - --auto-compaction-retention=1h
+      - --log-level=warn
+    volumes:
+      - etcd3_data:/etcd-data
+
+  # 資料庫連線入口：依 Patroni 回報的角色，把 :5000 導向主庫、:5001 導向副本（docker/haproxy/haproxy.cfg）
+  haproxy:
+    image: haproxy:3.0-alpine
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    environment:
+      # 多主機部署時在 .env 設定各節點 IP；未設定時使用本檔的容器
+      - PG1_HOST=${PG1_HOST:-postgres_master}
+      - PG2_HOST=${PG2_HOST:-postgres_replica}
+      - PG3_HOST=${PG3_HOST:-postgres_replica2}
     depends_on:
       - postgres_master
+      - postgres_replica
+      - postgres_replica2
     networks:
       - ecommerce_network
     restart: unless-stopped
@@ -482,10 +547,16 @@ secrets:
     file: ./secrets/redis_sentinel_password
   replication_password:
     file: ./secrets/replication_password
+  patroni_api_password:
+    file: ./secrets/patroni_api_password
 
 volumes:
   postgres_data:
   postgres_replica_data:
+  postgres_replica2_data:
+  etcd1_data:
+  etcd2_data:
+  etcd3_data:
   redis_data:
   redis_replica1_data:
   redis_replica2_data:
@@ -496,3 +567,7 @@ volumes:
 networks:
   ecommerce_network:
     driver: bridge
+  # etcd 專用；internal = 不能連外
+  etcd_network:
+    driver: bridge
+    internal: true

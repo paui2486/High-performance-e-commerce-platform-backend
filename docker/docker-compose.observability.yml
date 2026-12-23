@@ -27,6 +27,7 @@ services:
       - "127.0.0.1:9090:9090"
     networks:
       - ecommerce_network
+      - etcd_network   # 抓取 etcd 的 metrics
     restart: unless-stopped
     logging: *default-logging
 
@@ -74,6 +75,7 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
+  # 每個 PostgreSQL 節點一個。誰是主庫會變，查詢與告警以 node label 區分，角色看 patroni_primary
   postgres_exporter:
     image: prometheuscommunity/postgres-exporter:v0.15.0
     environment:
@@ -87,11 +89,23 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
-  # 唯讀副本（pg_up、連線數、pg_stat_statements…）。複寫 slot 與 WAL 保留量由主庫的 postgres_exporter 提供
   postgres_replica_exporter:
     image: prometheuscommunity/postgres-exporter:v0.15.0
     environment:
       - DATA_SOURCE_URI=postgres_replica:5432/ecommerce?sslmode=disable
+      - DATA_SOURCE_USER=postgres
+      - DATA_SOURCE_PASS_FILE=/run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
+
+  postgres_replica2_exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      - DATA_SOURCE_URI=postgres_replica2:5432/ecommerce?sslmode=disable
       - DATA_SOURCE_USER=postgres
       - DATA_SOURCE_PASS_FILE=/run/secrets/postgres_password
     secrets:

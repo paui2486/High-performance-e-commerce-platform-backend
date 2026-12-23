@@ -21,11 +21,13 @@ from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
+from app.db_errors import is_db_unavailable
 from app.observability import context
 from app.observability.tracing import tracer as _default_tracer
 from app.observability.metrics import (
     DB_QUERIES,
     DB_QUERY_SECONDS,
+    DB_UNAVAILABLE,
     HTTP_IN_PROGRESS,
     HTTP_LATENCY,
     HTTP_REQUESTS,
@@ -129,19 +131,29 @@ class ObservabilityMiddleware:
             # 在這裡（request context 仍有效）處理未捕捉的例外：堆疊寫進帶 request_id 的 log，
             # 並回傳帶 X-Request-ID 的 500。若交給外層的 ServerErrorMiddleware，
             # log 與回應都會失去 request_id，最需要追查的錯誤反而無法對照。
-            status_code = 500
-            error_logger.error("Unhandled exception", exc_info=exc)
+            unavailable = is_db_unavailable(exc)
+            status_code = 503 if unavailable else 500
+            if unavailable:
+                # 主庫切換期間每個請求都會失敗，不逐筆記錄堆疊
+                DB_UNAVAILABLE.inc()
+                error_logger.warning("Database unavailable: %s: %s", type(exc).__name__, str(exc).split("\n")[0][:200])
+            else:
+                error_logger.error("Unhandled exception", exc_info=exc)
             if recording:
                 span.record_exception(exc)
                 span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
             if response_started:
                 raise  # 回應已開始送出，無法改寫，只能中斷連線
-            body = {"detail": "Internal server error",
-                    "error": str(exc) if self.debug else "Something went wrong",
-                    "request_id": request_id}
+            if unavailable:
+                body = {"detail": "Service temporarily unavailable, please retry", "request_id": request_id}
+                extra_headers.append((b"retry-after", b"1"))
+            else:
+                body = {"detail": "Internal server error",
+                        "error": str(exc) if self.debug else "Something went wrong",
+                        "request_id": request_id}
             await send({
                 "type": "http.response.start",
-                "status": 500,
+                "status": status_code,
                 "headers": [(b"content-type", b"application/json"), *extra_headers],
             })
             await send({"type": "http.response.body", "body": json.dumps(body).encode()})

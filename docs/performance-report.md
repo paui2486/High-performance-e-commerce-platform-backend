@@ -2134,6 +2134,57 @@ app 在 `app/redis_sentinel.py` 向 Sentinel 詢問主節點；未設定 `REDIS_
 **測試**（`tests/test_redis_sentinel.py`）：以假的 Sentinel / Redis TCP server 驗證 failover 後重連、READONLY、NOREPLICAS、過期連線、
 各 Sentinel 答案不一致、Sentinel 沒有回應，以及 `WAIT` 與 `SET` 在同一條連線且不在 MULTI 內。
 
+### 7.35 PostgreSQL 主庫自動切換（Patroni）
+
+**問題**：主庫故障時副本不會自動升級，寫入中斷到有人手動處理為止。
+
+**作法**：3 個 PostgreSQL 節點由 Patroni 管理、3 個 etcd 記錄誰是主庫，HAProxy 每秒詢問各節點的角色並導流，PgBouncer 改連 HAProxy。
+同步複寫（`synchronous_mode: quorum`）：任一副本落盤後才回覆 commit 成功，且只有確認完整的副本能升為主庫。操作說明見 README「PostgreSQL 高可用」。
+
+**故障測試**：4 核心單機，持續約 60–100 單/秒加上讀取，結束後逐筆核對 DB。下單失敗時以同一個 `Idempotency-Key` 重試。
+
+| 情境 | 下單中斷 | 商品列表 | 回成功的訂單數 | 遺失 / 重複 / 庫存差異 |
+|---|---|---|---|---|
+| 計畫性切換（app 修正前） | 2.3 秒 | 3 個錯誤 | 1,762 | 0 / 0 / 0 |
+| `docker kill` 主庫（app 修正前） | 20.8 秒 | **中斷 18.2 秒** | 2,424 | 0 / 0 / 0 |
+| `docker kill` 主庫 | 22.1 秒 | 無錯誤，開頭 4.9 秒沒有回應 | 1,750 | 0 / 0 / 0 |
+| 主庫卡住 24 秒後恢復 | 21.9 秒 | 無錯誤 | 1,536 | 0 / 0 / 0 |
+| `docker stop` 主庫 | 4.2 秒 | 無錯誤 | 1,232 | 0 / 0 / 0 |
+| 秒殺進行中 `docker kill` 主庫 | 20.3 秒 | 無錯誤 | 1,244（秒殺） | 0 / 0 / 未超賣 |
+
+單一連線連續寫入的測試：
+
+| 情境 | 結果 |
+|---|---|
+| PostgreSQL 主程序 `kill -9`（Patroni 還在） | 最長間隔 2.1 秒 |
+| 1 個 etcd 停止 / 3 個全停 28 秒 | 0 失敗，無停頓 |
+| 1 個副本停止 | 0 失敗，無停頓 |
+| 2 個副本都停止 | 卡 3.3 秒後改為非同步，0 失敗 |
+| 3 組節點模擬 3 台主機，主庫與 etcd 一起停止（3 次） | 19–26 秒恢復，資料完整 |
+
+主庫突然消失時的 21–22 秒幾乎都是 `ttl`：主庫失聯 20 秒後才會選新主庫，而 20 秒是 Patroni 允許的最小值。
+
+**過程中找到的問題**
+
+| 問題 | 影響 | 修正 |
+|---|---|---|
+| 切換期間 app 回 500 | client 無法分辨是程式錯誤還是可以重試 | `app/db_errors.py` 分類，回 503 + `Retry-After` |
+| 主庫中斷時副本也被判為不可用（不再串流） | 副本明明活著，商品列表仍中斷 18.2 秒 | 主庫查不到時改由副本回應；主庫失敗後 1 秒內不再等它 |
+| PgBouncer 登入失敗後預設等 15 秒才重試 | 新主庫就緒後仍要多等 | `server_login_retry = 1`、`query_wait_timeout` 10 → 5 秒 |
+| 建立副本時等待主庫的慢速 checkpoint | 全新安裝的副本遲遲無法就緒 | `basebackup: checkpoint: fast`，全新安裝 14 秒、重建副本 4 秒 |
+| 新叢集剛建立幾秒就停掉主庫，沒有切換 | 寫入中斷到舊主庫恢復 | 不修：當時沒有任何副本被確認是完整的，切換可能遺失資料 |
+
+**成本**：同步複寫開 / 關交替各測 2 次。單一併發下單 p50 19.5、18.9 ms（開）對 18.7、17.8 ms（關），約多 1 ms；
+8 併發 138、152 單/秒（開）對 148、149（關），差異在雜訊內。這是同一台主機的數字，跨主機時每次 commit 會多一次網路來回。
+閒置時記憶體：副本各約 170 MB、etcd 各約 36 MB、HAProxy 約 9 MB。
+
+**限制**
+
+- 主 compose 的節點都在同一台主機；跨主機部署用 `docker-compose.postgres-node.yml`，**沒有在 3 台實體主機上測試**，也沒有測試網路分割。
+- HAProxy 與 PgBouncer 仍是單點。
+- 兩個副本都不在時退回非同步，此時主庫毀損會遺失資料。選擇可用性優先；若寧可停止寫入，設 `synchronous_mode_strict: true`。
+- 自動切換不能取代備份。
+
 ## 8. 驗收指標（建議）
 
 修正後以相同腳本（`loadtest/`）重跑，目標：
@@ -2171,7 +2222,7 @@ for u in 100 300 500 800 1000; do ../loadtest/run.sh mix_$u Browse $u http://loc
 
 # 觀測性堆疊（Grafana http://localhost:3000、Prometheus http://localhost:9090、Loki http://localhost:3100）
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
-docker compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+docker compose exec postgres_master sh -c 'PGPASSWORD="$(cat /run/secrets/postgres_password)" psql -h haproxy -p 5000 -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"'
 
 # 壓測結束：不帶 loadtest 檔重新 up，恢復限流（有啟動觀測性堆疊時要一起帶，否則 app 的 tracing 會被關閉）
 docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d app1 app2 nginx

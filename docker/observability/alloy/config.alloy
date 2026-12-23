@@ -91,20 +91,26 @@ loki.process "pipeline" {
 
   // ---- PostgreSQL：一筆錯誤會跨多行（ERROR / DETAIL / STATEMENT），先合併成一筆 ----
   stage.match {
-    selector = "{service=\"postgres_master\"}"
+    selector = "{service=~\"postgres_(master|replica|replica2)\"}"
 
     // PostgreSQL 每一行都帶時間前綴（log_line_prefix），因此以「時間 + 主等級」判斷新紀錄的開頭，
     // DETAIL / HINT / CONTEXT / STATEMENT / QUERY 行併入前一筆，查詢時錯誤與觸發它的 SQL 在同一筆。
+    // 同一個容器還有 Patroni 的 log，格式是「時間,毫秒 等級: 」。
     stage.multiline {
-      firstline     = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}\\.\\d+ \\S+ \\[\\d+\\] (?:LOG|ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DEBUG\\d?):"
+      firstline     = "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}(?:\\.\\d+ \\S+ \\[\\d+\\] (?:LOG|ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DEBUG\\d?)|,\\d+ (?:INFO|WARNING|ERROR|CRITICAL)):"
       max_wait_time = "3s"
     }
+    // postgres_exporter 的 slot 查詢在副本上一定失敗（只有主庫能執行），每 15 秒一筆，沒有參考價值
+    stage.drop {
+      expression          = "ERROR:  recovery is in progress"
+      drop_counter_reason = "exporter_on_replica"
+    }
     stage.regex {
-      expression = "^\\S+ \\S+ \\S+ \\[\\d+\\] (?P<pg_level>[A-Z]+):"
+      expression = "^\\S+ \\S+(?: \\S+ \\[\\d+\\])? (?P<pg_level>[A-Z]+):"
     }
     stage.template {
       source   = "level"
-      template = "{{ if regexMatch \"^(ERROR|FATAL|PANIC)$\" .pg_level }}ERROR{{ else if eq .pg_level \"WARNING\" }}WARNING{{ else if .pg_level }}INFO{{ end }}"
+      template = "{{ if regexMatch \"^(ERROR|FATAL|PANIC|CRITICAL)$\" .pg_level }}ERROR{{ else if eq .pg_level \"WARNING\" }}WARNING{{ else if .pg_level }}INFO{{ end }}"
     }
     stage.labels {
       values = { level = "" }

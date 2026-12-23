@@ -5,8 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 from app.dependencies.auth import get_current_user, require_seller
 from app.routing import CommitBeforeResponseRoute
-from app.database import get_write_db, read_connection
-from app.db_replica import replica_read
+from app.database import get_write_db
+from app.db_errors import is_db_unavailable
+from app.db_replica import primary_read, replica_read, stale_read
 from app.repositories.product import product_repo
 from app.schemas.product import Product, ProductCreate, ProductUpdate, product_json, products_json
 from app.schemas.user import User
@@ -103,12 +104,17 @@ async def get_product(product_id: int = Path(ge=1, le=2**63 - 1)):
     只在快取未命中時才取 DB 連線（不再以 dependency 為每個請求建立 session），
     以 Core 取 row 直接產生 JSON，輸出與 Product schema 序列化逐位元組相同（報告 §7.31）。
     """
-    async def load():
-        async with read_connection() as conn:
-            row = await product_repo.get_active_row(conn, product_id)
+    async def query(conn):
+        row = await product_repo.get_active_row(conn, product_id)
         return product_json(row) if row is not None else None
 
-    body, cache_status = await get_product_json(product_id, load)
+    try:
+        body, cache_status = await get_product_json(product_id, lambda: primary_read(query))
+    except Exception as exc:
+        if not is_db_unavailable(exc):
+            raise
+        # 主庫中斷：由副本回應，但不寫入快取（理由同上）
+        body, cache_status = await stale_read(query, exc), "STALE"
     if body is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

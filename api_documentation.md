@@ -23,7 +23,7 @@
 | 建立訂單（每位使用者） | 10 次 / 分鐘（可瞬間 5） |
 | 訂單付款（每位使用者） | 20 次 / 分鐘（可瞬間 10） |
 
-**503 Service Unavailable**：服務暫時過載（DB 連線池耗盡）或認證服務暫時無法使用，會帶 `Retry-After`，可稍後重試。
+**503 Service Unavailable**：服務暫時過載（DB 連線池耗盡）、資料庫正在切換主庫，或認證服務暫時無法使用，會帶 `Retry-After`，可稍後重試。
 
 **健康檢查**：`GET /health`（process 存活）、`GET /health/ready`（DB 與 Redis 皆可用才回 200，否則 503）。
 
@@ -161,6 +161,7 @@
 *   **Endpoint:** `GET /products/`
 *   **說明:** 取得所有上架的商品，依 `id` 遞增排序，支援分頁、分類過濾和關鍵字搜尋。
     資料可能落後數秒（快取最多 10 秒，加上唯讀副本最多 5 秒）；剛修改的商品請以 `GET /products/{id}` 或購物車為準。
+    資料庫切換期間（通常數秒，最長約 20 多秒）`GET /products/{id}` 也可能由副本回應，此時帶 `X-Cache: STALE`。
 *   **查詢參數 (Query Parameters):**
     *   `cursor` (string, optional): **keyset 分頁（建議）**。第一頁不帶；之後帶入上一頁回應的 `X-Next-Cursor`。
         cursor 是不透明字串，請原樣帶回、不要自行解析或組合。不論翻到第幾頁，成本都相同。

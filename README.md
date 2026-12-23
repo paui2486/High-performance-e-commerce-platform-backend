@@ -23,7 +23,7 @@ docker-compose up -d
 ```bash
 docker-compose exec app1 alembic upgrade head
 ```
-app 經 PgBouncer 連資料庫，migration 則以 `DATABASE_MIGRATION_HOST` 直連 PostgreSQL。
+app 經 PgBouncer 連資料庫，migration 則以 `DATABASE_MIGRATION_HOST` 經 HAProxy 連主庫（不經 PgBouncer）。
 **從舊版升級**：先跑 `alembic upgrade head`（0006 把 `plan_cache_mode`、0007 把 `jit = off` 改設在資料庫層），再 `docker-compose restart pgbouncer`，讓既有的 server 連線重建後套用。
 `ALTER DATABASE` 只對之後新建的連線生效；PgBouncer 若在 migration 之前就連上，它的連線仍是舊設定。
 啟動時 app 會抽查一條連線，設定不對就在 log 留 warning。
@@ -38,7 +38,7 @@ client 需同步更新。0008 為每筆既有訂單建立一筆對應的結帳�
 5.（選用）啟動監控堆疊：Prometheus + Grafana + exporters + 集中式 log（Loki + Alloy）
 ```bash
 docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d
-docker-compose exec postgres_master psql -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"
+docker-compose exec postgres_master sh -c 'PGPASSWORD="$(cat /run/secrets/postgres_password)" psql -h haproxy -p 5000 -U postgres -d ecommerce -c "CREATE EXTENSION IF NOT EXISTS pg_stat_statements"'
 ```
 - Grafana: http://localhost:3000（admin / `docker/secrets/grafana_admin_password`），內建「E-commerce Backend Overview」dashboard
   （密碼只在 Grafana 第一次初始化時套用；既有部署改密碼：`docker-compose exec grafana grafana cli admin reset-admin-password "$(cat secrets/grafana_admin_password)"`）
@@ -233,26 +233,95 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 - 不送 resolved：Prometheus 停機後 Alertmanager 會把 Watchdog 標成 resolved，若也送出，外部服務會誤以為還活著。
 - Watchdog 永遠顯示在 Alertmanager / Prometheus 的 Alerts 頁面，屬正常現象。不要靜音它（靜音 = 外部服務會告警）。
 
-### 唯讀副本（read replica）
+### PostgreSQL 高可用（Patroni 自動切換主庫）
 
-`postgres_replica` 是主庫的串流複寫副本（hot standby），分擔「能容忍落後」的讀取：
+3 個 PostgreSQL 節點（1 主庫 + 2 副本）由 Patroni 管理，誰是主庫記錄在 3 個 etcd。主庫故障時自動由副本接手，不需要人工處理：
 
 ```
-商品列表 / 搜尋 → PgBouncer（ecommerce_replica）→ postgres_replica ←串流複寫（slot replica1）← postgres_master
-其他所有讀寫   → PgBouncer（ecommerce）        → postgres_master
+app → PgBouncer → HAProxy :5000 → 目前的主庫 ──同步複寫（任一副本落盤才算成功）──→ 2 個副本
+                          :5001 → 副本（商品列表 / 搜尋）
 ```
 
-- **第一次啟動**由 `docker/postgres/start-replica.sh` 自動完成：在主庫建立複寫帳號 `replicator`（密碼 `docker/secrets/replication_password`，`./generate_secrets.sh` 產生）
-  與複寫 slot，再以 `pg_basebackup` 複製資料（實測約 3 秒）。主庫改用版本控制中的 `docker/postgres/pg_hba.conf`。
-  **從舊版升級**：`./generate_secrets.sh` → `docker-compose up -d`（主庫會重建以套用 `hba_file`）→ `docker-compose restart pgbouncer`（載入新的 `ecommerce_replica`）。
+⚠️ `postgres_master`、`postgres_replica`、`postgres_replica2` 只是節點名稱，**不代表目前的角色**。要連主庫請經 `haproxy:5000`。
+
+實測寫入中斷時間（持續下單流量，逐筆核對訂單與庫存，全部零遺失、零重複）：
+
+| 情境 | 寫入中斷 |
+|---|---|
+| 計畫性切換（`patronictl switchover`） | 2.3 秒 |
+| 主庫正常停止（`docker stop`） | 4.2 秒 |
+| PostgreSQL 程序當掉（容器還在） | 2.1 秒 |
+| 主庫容器突然消失 / 卡住 | 21–22 秒（Patroni 的 ttl 20 秒是允許的最小值） |
+
+中斷期間：商品瀏覽由副本繼續回應；需要寫入的請求回 503 + `Retry-After: 1`，client 以同一個 `Idempotency-Key` 重試即可，不會重複下單。
+
+**日常操作**（任一節點都能執行）：
+
+```bash
+docker-compose exec postgres_master patronictl list                                   # 目前狀態
+docker-compose exec postgres_master patronictl switchover ecommerce                   # 計畫性切換（維護主機前）
+docker-compose exec postgres_master patronictl reinit ecommerce postgres_replica      # 刪除並重建該副本
+docker-compose exec postgres_master patronictl edit-config -p log_min_duration_statement=500   # 改 PostgreSQL 參數（-s 改 Patroni 設定）
+docker-compose exec postgres_master patronictl pause                                  # 維護期間暫停自動切換，結束後 resume
+```
+
+- 改設定請用 `edit-config`：`docker/postgres/patroni.yml` 的 `bootstrap` 區塊只在叢集第一次建立時使用。
+- 舊主庫恢復後自動成為副本（`pg_rewind`），不需要處理。
+- 兩個副本都停止時，主庫自動改為非同步並繼續接受寫入（實測卡 3.3 秒）；此時主庫若也故障會遺失資料，且無法切換（告警 `PostgresNoSyncStandby`）。
+- 同步複寫剛恢復的幾秒內主庫又故障，Patroni 不會切換，而是等舊主庫回來：它無法確認副本的資料是完整的。
+- etcd 全部停止時主庫繼續服務（`failsafe_mode`，實測 28 秒 0 失敗），但這段期間不會自動切換。
+
+**從舊版升級**（建議先備份；停機約 10 秒，不含 build image）：
+
+```bash
+cd docker
+docker-compose exec -T postgres_master pg_dump -U postgres -Fc ecommerce > backup.dump
+./generate_secrets.sh                 # 新增 patroni_api_password
+docker-compose build
+docker-compose up -d                  # 沿用原本的資料；postgres_replica2 自動複製一份
+docker-compose restart pgbouncer      # 改連 HAProxy
+```
+
+**監控**：dashboard「PostgreSQL HA」兩格；告警 `PostgresNoPrimary`、`PostgresMultiplePrimaries`、`PostgresFailover`、`PostgresNodeDown`、
+`PostgresNoSyncStandby`、`PostgresReplicaNotStreaming`、`PatroniPaused`、`EtcdMemberDown`、`EtcdNoQuorum`、`HAProxyDown`、`HAProxyNoPrimary`。
+
+#### 分散到 3 台主機（PostgreSQL）
+
+主 compose 把所有節點放在同一台主機，只能容忍單一容器故障，**主機故障時仍會全部停止**。正式環境用 `docker-compose.postgres-node.yml`，每台主機跑 1 個 PostgreSQL + 1 個 etcd：
+
+1. 把 `docker/postgres/`、`docker/docker-compose.postgres-node.yml` 與 `docker/secrets/{postgres_password,replication_password,patroni_api_password}` 複製到 3 台主機（密碼必須相同）。
+2. 防火牆：etcd 的 2379、2380 **只開放給這 3 台**（沒有密碼，能寫入就能指定主庫）；5432、8008 另開放給 app 主機，2381（只有 metrics）給 Prometheus。流量未加密，請走內網或 VPN。
+3. 3 台各自執行（`PGn_HOST` 三台相同）：
+
+   ```bash
+   NODE_NAME=pg1 NODE_IP=10.0.0.21 PG1_HOST=10.0.0.21 PG2_HOST=10.0.0.22 PG3_HOST=10.0.0.23 \
+     docker compose -p postgres-ha -f docker-compose.postgres-node.yml up -d --build
+   ```
+
+4. 這是新的空叢集：停止 app 後，以 `pg_dump` / `pg_restore` 把資料搬到新主庫。
+5. app 主機的 `.env` 設定 `PG1_HOST`、`PG2_HOST`、`PG3_HOST`，並且不啟動本機的節點：
+
+   ```bash
+   docker compose up -d --scale postgres_master=0 --scale postgres_replica=0 --scale postgres_replica2=0 \
+     --scale etcd1=0 --scale etcd2=0 --scale etcd3=0
+   ```
+
+6. 監控：修改 `docker/observability/prometheus.yml` 的 `patroni`、`etcd`（port 2381）targets，以及 `docker-compose.observability.yml` 三個 exporter 的 `DATA_SOURCE_URI`。
+
+以一台機器上的 3 組節點模擬，整台主機（主庫 + etcd）停止後 19–26 秒恢復寫入（3 次）；**沒有在 3 台實體主機上測試**。
+
+限制：HAProxy 與 PgBouncer 各只有一個，停止時 DB 存取會中斷，直到容器自動重啟。自動切換不能取代備份：誤刪的資料會立刻同步到所有副本。
+
+### 副本的讀取分流
+
 - **哪些讀取走副本**：只有商品列表 / 搜尋（`app/db_replica.py` 的 `replica_read`）。購物車、訂單、登入、商品詳情一律走主庫：
   剛寫入就讀的資料（read-your-writes）在副本上可能還沒有；商品詳情的快取在寫入後主動失效，若從落後的副本回填，舊資料會留在快取中。
 - **自動降級**：每個 worker 每秒探測副本。副本不在串流、落後超過 `REPLICA_MAX_LAG_SECONDS`、探測失敗，或查詢在副本上失敗時，
-  改查主庫（失敗的那次查詢當場改到主庫重跑），恢復後自動切回。實測 kill 副本：17,654 個請求 0 失敗，52 ms 內切到主庫。
-- **監控**：`/health/ready` 的 `replica` 欄位（不影響 readiness）；指標 `db_replica_healthy`、`db_replica_lag_seconds`、`db_replica_reads_total{target}`；
-  告警 `PostgresReplicaDown`、`PostgresReplicaNotServing`、`ReplicationSlotInactive`、`ReplicationSlotWalRetainedHigh`。
-- **副本長時間停機**：主庫會為 slot 保留 WAL，上限 `max_slot_wal_keep_size=2GB`，超過後放棄 slot、副本需重建：
-  `docker-compose rm -sf postgres_replica && docker volume rm <project>_postgres_replica_data && docker-compose up -d postgres_replica`。
+  改查主庫（失敗的那次查詢當場改到主庫重跑），恢復後自動切回。
+- **主庫中斷時**：列表、搜尋、商品詳情由副本回應，內容可能略舊；詳情帶 `X-Cache: STALE` 且不寫入快取。
+- **監控**：`/health/ready` 的 `replica` 欄位（不影響 readiness）；指標 `db_replica_healthy`、`db_replica_lag_seconds`、`db_replica_reads_total{target}`、`db_unavailable_responses_total`；
+  告警 `PostgresReplicaNotServing`、`ReplicationSlotInactive`、`ReplicationSlotWalRetainedHigh`。
+- **副本長時間停機**：主庫最多保留 2 GB WAL（`max_slot_wal_keep_size`），超過後以 `patronictl reinit` 重建該副本。
 - 未設定 `DATABASE_REPLICA_HOST`（例如本機開發）時不使用副本，所有讀取走主庫。
 
 | 環境變數 | 預設 | 說明 |
@@ -261,9 +330,6 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 | `REPLICA_MAX_LAG_SECONDS` | `5` | 落後超過此秒數改查主庫。列表另有 10 秒快取，使用者看到的列表最多舊兩者相加 |
 | `REPLICA_CHECK_INTERVAL_SECONDS` | `1` | 探測間隔 |
 | `REPLICA_QUERY_TIMEOUT_SECONDS` | `2` | 副本上建立連線 / 單一查詢的上限，超過即改查主庫 |
-
-限制：單一副本、無自動 failover（主庫故障時副本不會自動升級為主庫，寫入中斷；需手動 `pg_ctl promote` 並改 PgBouncer 設定）。
-與主庫在同一台主機時只分攤 CPU / I/O，正式環境應放在另一台主機。
 
 ### 集中式 log（Loki）
 
@@ -275,7 +341,7 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 
 - **查詢**：Grafana →「E-commerce Logs」dashboard，或 Explore 選 Loki。常用 LogQL：
   - 某個請求從 nginx 到 app 的所有 log：`{service=~".+"} |= "<X-Request-ID>"`
-  - app 錯誤：`{service=~"app.*", level="ERROR"}`；PostgreSQL 錯誤（ERROR 與 DETAIL / STATEMENT 合併成一筆）：`{service="postgres_master", level="ERROR"}`
+  - app 錯誤：`{service=~"app.*", level="ERROR"}`；PostgreSQL 錯誤（ERROR 與 DETAIL / STATEMENT 合併成一筆）：`{service=~"postgres_(master|replica|replica2)", level="ERROR"}`
   - 各服務錯誤量：`sum by (service) (count_over_time({service=~".+"} | detected_level="error" [5m]))`
 - **Label**：`service`（compose 服務名）、`container`、`stream`、`level`（app / PostgreSQL）。`request_id` 這類每個請求都不同的值放在 structured metadata 或用 `|=` 搜尋，不能當 label（每個值會變成一條 stream，Loki 索引會爆掉）。
 - **log 告警**（Loki ruler，`docker/observability/loki/rules/`，送到同一個 Alertmanager）：`AppErrorLogs`（app ERROR log 增加，但 5xx 告警未觸發時）、`PostgresErrorLogs`、`PostgresSlowQueries`。

@@ -572,8 +572,8 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum by (state) (pg_stat_activity_count)",
-          "legendFormat": "{{state}}"
+          "expr": "sum by (node, state) (pg_stat_activity_count)",
+          "legendFormat": "{{node}} {{state}}"
         },
         {
           "datasource": {
@@ -627,8 +627,8 @@
             "uid": "prometheus"
           },
           "refId": "A",
-          "expr": "sum(rate(pg_stat_database_xact_commit{datname=\"ecommerce\"}[1m]))",
-          "legendFormat": "commit"
+          "expr": "sum by (node) (rate(pg_stat_database_xact_commit{datname=\"ecommerce\"}[1m]))",
+          "legendFormat": "{{node}} commit"
         },
         {
           "datasource": {
@@ -636,8 +636,8 @@
             "uid": "prometheus"
           },
           "refId": "B",
-          "expr": "sum(rate(pg_stat_database_xact_rollback{datname=\"ecommerce\"}[1m]))",
-          "legendFormat": "rollback"
+          "expr": "sum by (node) (rate(pg_stat_database_xact_rollback{datname=\"ecommerce\"}[1m]))",
+          "legendFormat": "{{node}} rollback"
         }
       ]
     },
@@ -741,13 +741,150 @@
       ]
     },
     {
+      "id": 24,
+      "type": "timeseries",
+      "title": "PostgreSQL HA: primary / sync standbys / timeline",
+      "description": "role=master 的節點為 1。主節點的副本數應為 2，低於 1 時拒絕寫入。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 58,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "max by (name) (patroni_primary)",
+          "legendFormat": "{{name}} primary"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(patroni_sync_standby) + sum(patroni_quorum_standby)",
+          "legendFormat": "sync standbys"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "max(patroni_postgres_timeline)",
+          "legendFormat": "timeline (+1 per failover)"
+        }
+      ]
+    },
+    {
+      "id": 25,
+      "type": "timeseries",
+      "title": "PostgreSQL HA: etcd members / HAProxy / 503 during failover",
+      "description": "role=master 的節點為 1。主節點的副本數應為 2，低於 1 時拒絕寫入。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 58,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(etcd_server_has_leader)",
+          "legendFormat": "etcd members with leader"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "haproxy_backend_active_servers",
+          "legendFormat": "HAProxy {{proxy}} servers"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "sum(rate(db_unavailable_responses_total[1m]))",
+          "legendFormat": "503 db unavailable/s"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "D",
+          "expr": "sum(rate(db_replica_reads_total{target=\"replica_stale\"}[1m]))",
+          "legendFormat": "stale replica reads/s"
+        }
+      ]
+    },
+    {
       "id": 15,
       "type": "row",
       "title": "Redis / Business",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 58,
+        "y": 66,
         "w": 24,
         "h": 1
       },
@@ -764,7 +901,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 59,
+        "y": 67,
         "w": 12,
         "h": 8
       },
@@ -828,7 +965,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 59,
+        "y": 67,
         "w": 12,
         "h": 8
       },
@@ -874,7 +1011,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 67,
+        "y": 75,
         "w": 12,
         "h": 8
       },
@@ -938,7 +1075,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 67,
+        "y": 75,
         "w": 12,
         "h": 8
       },
@@ -1002,7 +1139,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 75,
+        "y": 83,
         "w": 12,
         "h": 8
       },
@@ -1048,7 +1185,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 75,
+        "y": 83,
         "w": 12,
         "h": 8
       },
