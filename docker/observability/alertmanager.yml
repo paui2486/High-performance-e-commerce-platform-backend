@@ -59,6 +59,12 @@ inhibit_rules:
     target_matchers: ['alertname=~"HAProxyNoPrimary|PostgresNodeDown|PostgresNoSyncStandby|DbPoolTimeouts|DbPoolNearlyExhausted|High5xxRate|HighLatencyP95|PgBouncerClientsWaiting|PostgresReplicaNotServing|PostgresErrorLogs|AppErrorLogs"']
   - source_matchers: ['alertname="EtcdNoQuorum"']
     target_matchers: ['alertname=~"EtcdMemberDown|PostgresErrorLogs"']
+  # 備份庫無法存取時，備份失敗、WAL 送不出去是同一件事（WalArchiveStalled 仍會送出：有遺失資料的風險）
+  - source_matchers: ['alertname="BackupRepoDown"']
+    target_matchers: ['alertname="BackupFailed"']
+    equal: [repo]
+  - source_matchers: ['alertname="PostgresNodeDown"']
+    target_matchers: ['alertname="BackupSchedulerDown"']
   # 節點停止時，slot 失去連線、app 判定副本不可用是同一件事
   - source_matchers: ['alertname=~"PostgresNodeDown|PostgresNoSyncStandby"']
     target_matchers: ['alertname=~"PostgresReplicaNotServing|ReplicationSlotInactive|PostgresReplicaNotStreaming"']

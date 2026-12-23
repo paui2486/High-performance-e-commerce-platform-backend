@@ -38,6 +38,15 @@ scrape_configs:
     static_configs:
       - targets: ["postgres_master:8008", "postgres_replica:8008", "postgres_replica2:8008"]
 
+  # 備份排程（docker/postgres/backup.py）與還原演練（restore.py）
+  - job_name: pg_backup
+    static_configs:
+      - targets: ["postgres_master:9854", "postgres_replica:9854", "postgres_replica2:9854"]
+
+  - job_name: pg_restore_drill
+    static_configs:
+      - targets: ["pg_restore_drill:9855"]
+
   - job_name: etcd
     static_configs:
       - targets: ["etcd1:2379", "etcd2:2379", "etcd3:2379"]

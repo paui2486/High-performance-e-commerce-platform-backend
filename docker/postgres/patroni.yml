@@ -51,6 +51,10 @@ postgresql:
     unix_socket_directories: /var/run/postgresql
     # 認證規則用版本控制中的檔案
     hba_file: /etc/postgresql/pg_hba.conf
+    # 每段 WAL 寫滿就送到備份庫；有寫入但沒寫滿時最多 60 秒也會送出一次（= 主機全毀時最多遺失約 1 分鐘的資料）
+    archive_mode: "on"
+    archive_command: pgbackrest --stanza=ecommerce archive-push %p
+    archive_timeout: 60
   basebackup:
     - checkpoint: fast    # 立即開始複製；預設會等主庫的慢速 checkpoint，最長數分鐘
   # pg_rewind 無法修復時，刪除本節點資料並從主庫重新複製（只有在主庫存在時才會這樣做）

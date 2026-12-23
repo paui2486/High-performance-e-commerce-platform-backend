@@ -1,15 +1,16 @@
 # 多主機部署：在 3 台主機各跑一份（每台 = 1 個 PostgreSQL + Patroni、1 個 etcd），任一台主機掛掉都能自動切換主庫。
 # 步驟與驗證方式見 README「PostgreSQL 高可用 → 分散到 3 台主機」。
 #
-#   NODE_NAME=pg1 NODE_IP=10.0.0.21 PG1_HOST=10.0.0.21 PG2_HOST=10.0.0.22 PG3_HOST=10.0.0.23 \
+#   BACKUP_S3_BUCKET=my-backup NODE_NAME=pg1 NODE_IP=10.0.0.21 PG1_HOST=10.0.0.21 PG2_HOST=10.0.0.22 PG3_HOST=10.0.0.23 \
 #     docker compose -p postgres-ha -f docker-compose.postgres-node.yml up -d
 #
 #   NODE_NAME         這台是 pg1、pg2 或 pg3（與 PGn_HOST 對應，三台不可重複）
 #   NODE_IP           這台主機的內網 IP，等於對應的 PGn_HOST
 #   PG1_HOST…PG3_HOST 三台填一樣；app 主機的 .env 也填這三個（HAProxy 使用）
+#   BACKUP_S3_BUCKET  備份的 S3 bucket（必填），三台填一樣
 #
 # - 第一次啟動由 pg1 建立叢集，之後誰是主庫由 Patroni 決定。
-# - 三台的 secrets/{postgres_password,replication_password,patroni_api_password} 必須相同（從同一台複製）。
+# - 三台的 secrets/{postgres_password,replication_password,patroni_api_password,backup_encryption_key,backup_s3_key,backup_s3_key_secret} 必須相同（從同一台複製）。
 # - ⚠️ etcd（2379、2380）沒有密碼，能寫入 etcd 就能指定主庫：防火牆只能開放給這 3 台。
 #   PostgreSQL（5432）與 Patroni（8008）只開放給這 3 台與 app 主機。流量未加密，請走內網或 VPN。
 services:
@@ -49,10 +50,27 @@ services:
       - PATRONI_API_PORT=${PATRONI_API_PORT:-8008}
       - ETCD_HOSTS=${PG1_HOST:?}:${ETCD_PORT:-2379},${PG2_HOST:?}:${ETCD_PORT:-2379},${PG3_HOST:?}:${ETCD_PORT:-2379}
       - INITIAL_PRIMARY=pg1
+      # 備份只存 S3：主庫會換主機，存在各主機本機的備份會散落在不同機器上，也擋不住主機故障
+      - BACKUP_LOCAL=false
+      - BACKUP_S3_BUCKET=${BACKUP_S3_BUCKET:?}
+      - BACKUP_S3_ENDPOINT=${BACKUP_S3_ENDPOINT:-}
+      - BACKUP_S3_REGION=${BACKUP_S3_REGION:-}
+      - BACKUP_S3_PATH=${BACKUP_S3_PATH:-}
+      - BACKUP_S3_URI_STYLE=${BACKUP_S3_URI_STYLE:-}
+      - BACKUP_S3_VERIFY_TLS=${BACKUP_S3_VERIFY_TLS:-}
+      - BACKUP_HOUR_UTC=${BACKUP_HOUR_UTC:-19}
+      - BACKUP_FULL_INTERVAL_DAYS=${BACKUP_FULL_INTERVAL_DAYS:-7}
+      - BACKUP_RETENTION_DAYS=${BACKUP_RETENTION_DAYS:-14}
+      - BACKUP_METRICS_PORT=${BACKUP_METRICS_PORT:-9854}
+      # 只在災難復原時設定（latest 或時間點），平常必須是空的
+      - RESTORE_TARGET=${RESTORE_TARGET:-}
     secrets:
       - postgres_password
       - replication_password
       - patroni_api_password
+      - backup_encryption_key
+      - backup_s3_key
+      - backup_s3_key_secret
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
@@ -68,6 +86,12 @@ secrets:
     file: ./secrets/replication_password
   patroni_api_password:
     file: ./secrets/patroni_api_password
+  backup_encryption_key:
+    file: ./secrets/backup_encryption_key
+  backup_s3_key:
+    file: ./secrets/backup_s3_key
+  backup_s3_key_secret:
+    file: ./secrets/backup_s3_key_secret
 
 volumes:
   postgres_data:

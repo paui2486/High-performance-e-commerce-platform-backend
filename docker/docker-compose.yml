@@ -277,11 +277,29 @@ services:
       NODE_HOST: postgres_master
       ETCD_HOSTS: etcd1:2379,etcd2:2379,etcd3:2379
       INITIAL_PRIMARY: postgres_master
+      # 備份（docker/postgres/backup.py，README「PostgreSQL 備份與還原」）
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-19}
+      BACKUP_FULL_INTERVAL_DAYS: ${BACKUP_FULL_INTERVAL_DAYS:-7}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      <<: &backup_env
+        BACKUP_LOCAL: ${BACKUP_LOCAL:-true}
+        BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+        BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+        BACKUP_S3_REGION: ${BACKUP_S3_REGION:-}
+        BACKUP_S3_PATH: ${BACKUP_S3_PATH:-}
+        BACKUP_S3_URI_STYLE: ${BACKUP_S3_URI_STYLE:-}
+        BACKUP_S3_VERIFY_TLS: ${BACKUP_S3_VERIFY_TLS:-}
+      # 只在災難復原時設定（latest 或時間點），平常必須是空的
+      RESTORE_TARGET: ${RESTORE_TARGET:-}
     secrets:
       - postgres_password
       - replication_password
       - patroni_api_password
+      - backup_encryption_key
+      - backup_s3_key
+      - backup_s3_key_secret
     volumes:
+      - pg_backup_repo:/var/lib/pgbackrest
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
     depends_on:
@@ -307,6 +325,7 @@ services:
       NODE_NAME: postgres_replica
       NODE_HOST: postgres_replica
     volumes:
+      - pg_backup_repo:/var/lib/pgbackrest
       - postgres_replica_data:/var/lib/postgresql/data
       - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
 
@@ -317,8 +336,32 @@ services:
       NODE_NAME: postgres_replica2
       NODE_HOST: postgres_replica2
     volumes:
+      - pg_backup_repo:/var/lib/pgbackrest
       - postgres_replica2_data:/var/lib/postgresql/data
       - ./postgres/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+
+  # 還原演練：每 7 天把最新的備份還原出來、檢查資料，再刪除（docker/postgres/restore.py）。
+  # 也用來把資料還原到某個時間點，救回誤刪的資料。備份庫唯讀，不連線到正式的資料庫。
+  pg_restore_drill:
+    build: ./postgres
+    image: ecom-postgres-patroni:15
+    entrypoint: ["sh", "/etc/patroni/start-restore-drill.sh"]
+    init: true
+    environment:
+      <<: *backup_env
+      RESTORE_DRILL_INTERVAL_DAYS: ${RESTORE_DRILL_INTERVAL_DAYS:-7}
+    secrets:
+      - backup_encryption_key
+      - backup_s3_key
+      - backup_s3_key_secret
+    volumes:
+      - pg_backup_repo:/var/lib/pgbackrest:ro
+      - pg_restore_drill_data:/var/lib/restore-drill   # 演練時暫時需要與正式資料庫相同大小的空間
+    cpus: 1
+    networks:
+      - ecommerce_network
+    restart: unless-stopped
+    logging: *default-logging
 
   # etcd：記錄誰是主庫，3 個中要有 2 個存活才能切換。沒有設密碼，能寫入 etcd 就能指定主庫，
   # 所以放在獨立網路，只有 PostgreSQL 節點連得到。
@@ -549,11 +592,20 @@ secrets:
     file: ./secrets/replication_password
   patroni_api_password:
     file: ./secrets/patroni_api_password
+  backup_encryption_key:
+    file: ./secrets/backup_encryption_key
+  backup_s3_key:
+    file: ./secrets/backup_s3_key
+  backup_s3_key_secret:
+    file: ./secrets/backup_s3_key_secret
 
 volumes:
   postgres_data:
   postgres_replica_data:
   postgres_replica2_data:
+  # 備份庫。與資料庫在同一台主機，擋不住主機或磁碟故障：正式環境請另外設定 BACKUP_S3_BUCKET
+  pg_backup_repo:
+  pg_restore_drill_data:
   etcd1_data:
   etcd2_data:
   etcd3_data:

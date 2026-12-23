@@ -289,28 +289,106 @@ docker-compose restart pgbouncer      # 改連 HAProxy
 
 主 compose 把所有節點放在同一台主機，只能容忍單一容器故障，**主機故障時仍會全部停止**。正式環境用 `docker-compose.postgres-node.yml`，每台主機跑 1 個 PostgreSQL + 1 個 etcd：
 
-1. 把 `docker/postgres/`、`docker/docker-compose.postgres-node.yml` 與 `docker/secrets/{postgres_password,replication_password,patroni_api_password}` 複製到 3 台主機（密碼必須相同）。
-2. 防火牆：etcd 的 2379、2380 **只開放給這 3 台**（沒有密碼，能寫入就能指定主庫）；5432、8008 另開放給 app 主機，2381（只有 metrics）給 Prometheus。流量未加密，請走內網或 VPN。
+1. 把 `docker/postgres/`、`docker/docker-compose.postgres-node.yml` 與 `docker/secrets/{postgres_password,replication_password,patroni_api_password,backup_encryption_key,backup_s3_key,backup_s3_key_secret}` 複製到 3 台主機（密碼必須相同）。
+2. 防火牆：etcd 的 2379、2380 **只開放給這 3 台**（沒有密碼，能寫入就能指定主庫）；5432、8008 另開放給 app 主機，2381、9854（只有 metrics）給 Prometheus。流量未加密，請走內網或 VPN。
 3. 3 台各自執行（`PGn_HOST` 三台相同）：
 
    ```bash
-   NODE_NAME=pg1 NODE_IP=10.0.0.21 PG1_HOST=10.0.0.21 PG2_HOST=10.0.0.22 PG3_HOST=10.0.0.23 \
+   BACKUP_S3_BUCKET=<bucket> NODE_NAME=pg1 NODE_IP=10.0.0.21 PG1_HOST=10.0.0.21 PG2_HOST=10.0.0.22 PG3_HOST=10.0.0.23 \
      docker compose -p postgres-ha -f docker-compose.postgres-node.yml up -d --build
    ```
 
 4. 這是新的空叢集：停止 app 後，以 `pg_dump` / `pg_restore` 把資料搬到新主庫。
-5. app 主機的 `.env` 設定 `PG1_HOST`、`PG2_HOST`、`PG3_HOST`，並且不啟動本機的節點：
+5. app 主機的 `.env` 設定 `PG1_HOST`、`PG2_HOST`、`PG3_HOST`、`BACKUP_LOCAL=false` 與相同的 `BACKUP_S3_*`（還原演練在這台執行），並且不啟動本機的節點：
 
    ```bash
    docker compose up -d --scale postgres_master=0 --scale postgres_replica=0 --scale postgres_replica2=0 \
      --scale etcd1=0 --scale etcd2=0 --scale etcd3=0
    ```
 
-6. 監控：修改 `docker/observability/prometheus.yml` 的 `patroni`、`etcd`（port 2381）targets，以及 `docker-compose.observability.yml` 三個 exporter 的 `DATA_SOURCE_URI`。
+6. 監控：修改 `docker/observability/prometheus.yml` 的 `patroni`、`pg_backup`、`etcd`（port 2381）targets，以及 `docker-compose.observability.yml` 三個 exporter 的 `DATA_SOURCE_URI`。
 
 以一台機器上的 3 組節點模擬，整台主機（主庫 + etcd）停止後 19–26 秒恢復寫入（3 次）；**沒有在 3 台實體主機上測試**。
 
-限制：HAProxy 與 PgBouncer 各只有一個，停止時 DB 存取會中斷，直到容器自動重啟。自動切換不能取代備份：誤刪的資料會立刻同步到所有副本。
+限制：HAProxy 與 PgBouncer 各只有一個，停止時 DB 存取會中斷，直到容器自動重啟。自動切換不能取代備份：誤刪的資料會立刻同步到所有副本，見下一節。
+
+### PostgreSQL 備份與還原
+
+以 pgBackRest 持續備份，可以還原到最近 14 天內的**任一時間點**：
+
+- **WAL 連續歸檔**：每段寫滿就送到備份庫，沒寫滿最多等 60 秒。主機全毀時最多遺失約 1 分鐘的資料。
+- **每日備份**：台灣時間 03:00（`BACKUP_HOUR_UTC=19`）差異備份，每 7 天一次完整備份；主庫切換後立即補一次增量備份。
+  由目前的主庫執行，不需要 cron；第一次啟動時立即做完整備份。
+- **每 7 天自動還原演練**：`pg_restore_drill` 把最新的備份還原出來，檢查所有資料頁、索引與訂單金額，再刪除。失敗會告警。
+- 備份以 AES-256 加密。
+
+**上線前必做的兩件事**
+
+1. ⚠️ **另外保存 `docker/secrets/backup_encryption_key`**（例如密碼管理器）。遺失就無法還原任何備份，也不要和備份放在一起。
+2. ⚠️ **設定異地備份**。預設只存在本機的 `pg_backup_repo` volume，主機或磁碟故障時會和資料庫一起消失：
+
+   ```bash
+   cd docker
+   printf '%s' '<access key>' > secrets/backup_s3_key && printf '%s' '<secret key>' > secrets/backup_s3_key_secret
+   echo 'BACKUP_S3_BUCKET=<bucket>' >> .env && echo 'BACKUP_S3_REGION=ap-northeast-1' >> .env    # 非 AWS 另設 BACKUP_S3_ENDPOINT
+   docker-compose up -d
+   ```
+
+   bucket 只給這組金鑰讀寫權限，並建議開啟 versioning，避免主機被入侵時備份一併被刪除。
+
+**查看與手動備份**
+
+```bash
+docker-compose exec -u postgres postgres_master pgbackrest info                              # 備份清單與可還原範圍
+docker-compose exec -u postgres postgres_master python3 /etc/patroni/backup.py run full      # 立即備份（在目前的主庫執行）
+docker-compose exec -u postgres pg_restore_drill python3 /etc/patroni/restore.py drill       # 立即演練一次
+```
+
+#### 救回誤刪的資料
+
+還原到誤刪之前的時間點，放在獨立的資料庫，正式環境不受影響：
+
+```bash
+docker-compose exec -u postgres pg_restore_drill python3 /etc/patroni/restore.py at '2026-12-23 14:30:00+08'
+docker-compose exec pg_restore_drill psql -h /tmp -U postgres ecommerce                      # 查詢
+docker-compose exec -T pg_restore_drill pg_dump -h /tmp -U postgres -a -t <table> ecommerce > rows.sql   # 匯出，挑出需要的列寫回正式環境
+docker-compose exec -u postgres pg_restore_drill python3 /etc/patroni/restore.py stop        # 用完刪除
+```
+
+#### 災難復原（資料庫全部損毀）
+
+⚠️ 會刪除現有的資料庫。只要還有一個節點能啟動，就不要用這個方法。
+
+```bash
+docker-compose stop app1 app2 order_expirer flash_sale_worker
+docker-compose rm -sf postgres_master postgres_replica postgres_replica2 etcd1 etcd2 etcd3
+docker volume rm <project>_{postgres_data,postgres_replica_data,postgres_replica2_data,etcd1_data,etcd2_data,etcd3_data}   # 不要刪 pg_backup_repo
+RESTORE_TARGET=latest docker-compose up -d        # 或指定時間點
+docker-compose exec postgres_master patronictl list        # 等到 1 個 Leader、2 個 streaming
+docker-compose up -d                              # 拿掉 RESTORE_TARGET
+```
+
+- 換到新主機：先把 `docker/secrets/` 與 `.env` 放回去，備份從 S3 讀取，其餘步驟相同。
+- 還原失敗時，刪除上述 volume 後再試。
+- 秒殺名額在 Redis：還原後請結束進行中的秒殺並重新建立。
+
+| 環境變數 | 預設 | 說明 |
+|---|---|---|
+| `BACKUP_HOUR_UTC` | `19` | 每日備份時間 |
+| `BACKUP_FULL_INTERVAL_DAYS` | `7` | 完整備份間隔 |
+| `BACKUP_RETENTION_DAYS` | `14` | 可還原的天數 |
+| `RESTORE_DRILL_INTERVAL_DAYS` | `7` | 還原演練間隔（告警門檻為 8 天，調大時一併修改 `alerts.yml`） |
+
+**監控**：dashboard「PostgreSQL backup」兩格；告警 `BackupTooOld`、`BackupMissing`、`BackupFailed`、`BackupRepoDown`、`WalArchiveStalled`、
+`BackupPageErrors`、`BackupSchedulerDown`、`BackupDiskLow`、`RestoreDrillFailed`、`RestoreDrillTooOld`。
+
+**限制**
+
+- 只備份 PostgreSQL。`docker/secrets/`、`.env` 要自行保存；Redis（登出黑名單、限流、秒殺名額）不備份。
+- S3 故障時，本機備份庫的 WAL 會延遲約 2 分鐘；S3 恢復後自動補齊。備份庫全部無法寫入且累積超過 5 GB 時會放棄這些 WAL，避免塞滿主庫磁碟。
+- 從舊版升級的資料庫沒有啟用 data checksums，`BackupPageErrors` 對它沒有作用，毀損要靠每週的演練發現。
+
+**升級**：`./generate_secrets.sh` → `docker-compose build` → `docker-compose up -d`（資料庫重啟約 10 秒）。要避免中斷，先逐一更新副本，`patronictl switchover` 後再更新舊主庫（實測寫入停頓 2.1 秒）。
 
 ### 副本的讀取分流
 

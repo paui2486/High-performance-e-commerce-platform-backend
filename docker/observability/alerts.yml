@@ -180,6 +180,77 @@ groups:
         annotations:
           summary: "HAProxy 找不到 PostgreSQL 主庫超過 45 秒"
 
+      # ---- 備份與還原演練（README「PostgreSQL 備份與還原」）----
+      - alert: BackupTooOld
+        expr: time() - max by (repo) (pg_backup_last_success_timestamp_seconds{type="any"}) > 26 * 3600
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "備份庫 repo{{ $labels.repo }} 超過 26 小時沒有新的備份（每天應有一份）"
+
+      - alert: BackupMissing
+        expr: absent(pg_backup_last_success_timestamp_seconds{type="any"})
+        for: 1h
+        labels: {severity: critical}
+        annotations:
+          summary: "PostgreSQL 沒有任何備份"
+
+      - alert: BackupFailed
+        expr: sum by (repo) (increase(pg_backup_failures_total[1h])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "repo{{ $labels.repo }} 備份失敗，10 分鐘後自動重試（主庫的 log 有原因）"
+
+      - alert: BackupRepoDown
+        expr: min by (repo) (pg_backup_repo_up) == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "備份庫 repo{{ $labels.repo }} 超過 10 分鐘無法存取"
+
+      # WAL 送不進備份庫：最近的資料還沒有備份，而且主庫磁碟持續累積（超過 5 GB 會放棄，無法還原到那段時間）
+      - alert: WalArchiveStalled
+        expr: max(pg_backup_wal_pending_seconds) > 300
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "WAL 已超過 {{ $value | humanizeDuration }} 沒有送進備份庫，這段時間的資料無法還原"
+
+      - alert: BackupPageErrors
+        expr: max by (repo) (pg_backup_page_errors) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "repo{{ $labels.repo }} 最近的備份含有毀損的資料頁：正式資料庫的檔案可能已毀損"
+
+      - alert: BackupSchedulerDown
+        expr: up{job=~"pg_backup|pg_restore_drill"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} 的備份排程 / 還原演練沒有在執行"
+
+      - alert: BackupDiskLow
+        expr: min(pg_backup_local_free_ratio) < 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "本機備份庫所在的磁碟只剩 {{ $value | humanizePercentage }}"
+
+      # 失敗後每小時重試一次；全新安裝、還沒執行 migration 時的第一次演練會失敗，下一次就會通過
+      - alert: RestoreDrillFailed
+        expr: pg_restore_drill_ok == 0
+        for: 90m
+        labels: {severity: critical}
+        annotations:
+          summary: "備份還原演練失敗（repo{{ $labels.repo }}）：目前的備份可能無法使用，見 pg_restore_drill 的 log"
+
+      - alert: RestoreDrillTooOld
+        expr: time() - pg_restore_drill_last_success_timestamp_seconds > 8 * 86400
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "超過 8 天沒有成功的還原演練（repo{{ $labels.repo }}）"
+
       # ---- 副本的讀取分流（app/db_replica.py）----
       # app 判定副本不可用（未在串流、落後超過 REPLICA_MAX_LAG_SECONDS、探測失敗）；原因見 app 的 WARNING log。
       # job="app"：order_expirer 也載入 metrics 模組（單程序模式下未設值的 Gauge 輸出 0），只看 API 的判定

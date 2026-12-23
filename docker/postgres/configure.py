@@ -31,4 +31,9 @@ cfg["postgresql"].update(
         "superuser": {"username": "postgres", "password": secret("postgres_password")},
         "replication": {"username": "replicator", "password": secret("replication_password")},
     })
+if env.get("RESTORE_TARGET"):
+    # 災難復原：叢集還不存在時，從備份建立而不是 initdb（README「災難復原」）
+    cfg["bootstrap"]["method"] = "pgbackrest"
+    cfg["bootstrap"]["pgbackrest"] = {"command": "python3 /etc/patroni/restore.py bootstrap",
+                                      "keep_existing_recovery_conf": True}
 yaml.safe_dump(cfg, sys.stdout, sort_keys=False, allow_unicode=True)

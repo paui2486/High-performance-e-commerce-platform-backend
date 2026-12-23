@@ -744,7 +744,7 @@
       "id": 24,
       "type": "timeseries",
       "title": "PostgreSQL HA: primary / sync standbys / timeline",
-      "description": "role=master 的節點為 1。主節點的副本數應為 2，低於 1 時拒絕寫入。",
+      "description": "primary 為 1 的節點是目前的主庫；正常有 2 個同步副本。timeline 每次切換加 1。",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -808,7 +808,7 @@
       "id": 25,
       "type": "timeseries",
       "title": "PostgreSQL HA: etcd members / HAProxy / 503 during failover",
-      "description": "role=master 的節點為 1。主節點的副本數應為 2，低於 1 時拒絕寫入。",
+      "description": "etcd 少於 2 個時無法自動切換。HAProxy：primary 應為 1、replica 應為 2。",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -878,13 +878,123 @@
       ]
     },
     {
+      "id": 26,
+      "type": "timeseries",
+      "title": "PostgreSQL backup: age / WAL waiting to be archived",
+      "description": "最近一次備份應在 26 小時內、還原演練應在 8 天內；WAL 等待歸檔平常接近 0。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 66,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "time() - max by (repo, type) (pg_backup_last_success_timestamp_seconds)",
+          "legendFormat": "repo{{repo}} last backup ({{type}})"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "time() - pg_restore_drill_last_success_timestamp_seconds",
+          "legendFormat": "repo{{repo}} last restore drill"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "C",
+          "expr": "max(pg_backup_wal_pending_seconds)",
+          "legendFormat": "oldest WAL not archived"
+        }
+      ]
+    },
+    {
+      "id": 27,
+      "type": "timeseries",
+      "title": "PostgreSQL backup: stored size of last backup",
+      "description": "每次備份實際寫入備份庫的大小（壓縮後）。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 66,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "max by (repo, type) (pg_backup_last_stored_bytes)",
+          "legendFormat": "repo{{repo}} {{type}}"
+        }
+      ]
+    },
+    {
       "id": 15,
       "type": "row",
       "title": "Redis / Business",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 66,
+        "y": 74,
         "w": 24,
         "h": 1
       },
@@ -901,7 +1011,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 67,
+        "y": 75,
         "w": 12,
         "h": 8
       },
@@ -965,7 +1075,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 67,
+        "y": 75,
         "w": 12,
         "h": 8
       },
@@ -1011,7 +1121,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 75,
+        "y": 83,
         "w": 12,
         "h": 8
       },
@@ -1075,7 +1185,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 75,
+        "y": 83,
         "w": 12,
         "h": 8
       },
@@ -1139,7 +1249,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 83,
+        "y": 91,
         "w": 12,
         "h": 8
       },
@@ -1185,7 +1295,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 83,
+        "y": 91,
         "w": 12,
         "h": 8
       },

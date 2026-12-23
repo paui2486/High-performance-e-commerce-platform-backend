@@ -62,6 +62,17 @@ secret redis_sentinel_password
 secret pgbouncer_stats_password
 secret replication_password
 secret patroni_api_password
+# ⚠️ 備份的加密金鑰：遺失就無法還原任何備份，請另外保存一份在這台主機以外的地方
+secret backup_encryption_key
+
+# 異地備份（S3 相容儲存）的存取金鑰，由外部提供。空檔 = 不使用（未設定 BACKUP_S3_BUCKET 時不會讀取）
+for name in backup_s3_key backup_s3_key_secret; do
+    if [ ! -e "$DIR/$name" ]; then
+        ( umask 077 && : > "$DIR/$name" )
+        chmod 444 "$DIR/$name"
+        echo "  建立   $name（空白：啟用 S3 異地備份時才需要填入）"
+    fi
+done
 
 # pgbouncer_exporter（沒有 shell）用 libpq 格式的 pgpass 檔讀密碼，連線字串裡就不必出現密碼
 stats_pw=$(cat "$DIR/pgbouncer_stats_password")
