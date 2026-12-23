@@ -32,12 +32,19 @@ def _read_secret_file(name: str, path: str) -> str:
     return value
 
 
+def _first_host(value: Optional[str]) -> str:
+    """URL 只放得下一個 host；多個 host 時由 app/db_endpoints.py 在建立連線時決定。"""
+    return (value or "").split(",")[0].strip().partition(":")[0]
+
+
 class Settings(BaseSettings):
     APP_NAME: str = "E-commerce Platform"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = False
     SECRET_KEY: str
     
+    # 可用逗號列出多個 PgBouncer（host 或 host:port）：平均分擔，任一個故障時自動改走其他的（app/db_endpoints.py）。
+    # DATABASE_REPLICA_HOST、DATABASE_MIGRATION_HOST 相同
     DATABASE_WRITE_HOST: str = "localhost"
     DATABASE_WRITE_PORT: int = 5432
     # Alembic migration 直連 PostgreSQL 用（經 PgBouncer transaction pooling 時，長時間持有鎖的
@@ -56,10 +63,14 @@ class Settings(BaseSettings):
     DATABASE_READ_NAME: str = "ecommerce"
     DATABASE_READ_URI: Optional[str] = None
 
-    # 串流複寫的唯讀副本（docker/postgres/start-replica.sh）。未設定 DATABASE_REPLICA_HOST = 不使用副本，
+    # 串流複寫的唯讀副本（docker/postgres/patroni.yml）。未設定 DATABASE_REPLICA_HOST = 不使用副本，
     # 所有讀取走主庫。只有能容忍落後的讀取（商品列表 / 搜尋）走副本，見 app/db_replica.py；
     # 帳號密碼未設定時沿用 DATABASE_READ_*（副本是主庫的實體複本，帳號密碼相同）。
     DATABASE_REPLICA_HOST: Optional[str] = None
+    # 多個 host 時：每隔幾秒探測每條路徑、單次探測上限、連續失敗幾次判定故障（卡住時約 3 秒內發現）
+    DATABASE_ENDPOINT_CHECK_INTERVAL: float = Field(default=0.5, gt=0)
+    DATABASE_ENDPOINT_TIMEOUT: float = Field(default=1.0, gt=0)
+    DATABASE_ENDPOINT_FAILURES: int = Field(default=2, ge=1)
     DATABASE_REPLICA_PORT: int = 5432
     DATABASE_REPLICA_USER: Optional[str] = None
     DATABASE_REPLICA_PASSWORD: Optional[str] = None
@@ -227,7 +238,7 @@ class Settings(BaseSettings):
         if isinstance(v, str) and v:
             return v
         values = info.data
-        return f"postgresql+asyncpg://{values.get('DATABASE_WRITE_USER')}:{values.get('DATABASE_WRITE_PASSWORD')}@{values.get('DATABASE_WRITE_HOST')}:{values.get('DATABASE_WRITE_PORT')}/{values.get('DATABASE_WRITE_NAME')}"
+        return f"postgresql+asyncpg://{values.get('DATABASE_WRITE_USER')}:{values.get('DATABASE_WRITE_PASSWORD')}@{_first_host(values.get('DATABASE_WRITE_HOST'))}:{values.get('DATABASE_WRITE_PORT')}/{values.get('DATABASE_WRITE_NAME')}"
     
     @field_validator("DATABASE_READ_URI", mode="before")
     @classmethod
@@ -235,7 +246,7 @@ class Settings(BaseSettings):
         if isinstance(v, str) and v:
             return v
         values = info.data
-        return f"postgresql+asyncpg://{values.get('DATABASE_READ_USER')}:{values.get('DATABASE_READ_PASSWORD')}@{values.get('DATABASE_READ_HOST')}:{values.get('DATABASE_READ_PORT')}/{values.get('DATABASE_READ_NAME')}"
+        return f"postgresql+asyncpg://{values.get('DATABASE_READ_USER')}:{values.get('DATABASE_READ_PASSWORD')}@{_first_host(values.get('DATABASE_READ_HOST'))}:{values.get('DATABASE_READ_PORT')}/{values.get('DATABASE_READ_NAME')}"
     
     class Config:
         env_file = ".env"

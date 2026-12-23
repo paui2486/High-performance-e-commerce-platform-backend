@@ -93,8 +93,9 @@ class ReplicaMonitor:
 
     async def check_once(self) -> None:
         try:
-            # command_timeout 已限制查詢；wait_for 兜底（例如卡在建立連線）
-            in_recovery, status, caught_up, replay_age = await asyncio.wait_for(self._probe(), self.timeout + 1)
+            # command_timeout 已限制查詢；timeout 兜底（例如卡在建立連線）
+            async with asyncio.timeout(self.timeout + 1):    # 不用 wait_for，原因見 app/db_endpoints.py
+                in_recovery, status, caught_up, replay_age = await self._probe()
         except Exception as exc:
             self._behind_since = None
             self._set(False, self.lag, f"probe failed: {type(exc).__name__}: {exc}")

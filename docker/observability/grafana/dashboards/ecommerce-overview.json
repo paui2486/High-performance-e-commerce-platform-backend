@@ -855,7 +855,7 @@
           },
           "refId": "B",
           "expr": "haproxy_backend_active_servers",
-          "legendFormat": "HAProxy {{proxy}} servers"
+          "legendFormat": "{{instance}} {{proxy}} servers"
         },
         {
           "datasource": {
@@ -1354,6 +1354,61 @@
           "refId": "D",
           "expr": "increase(order_expiry_runs_total{result=\"error\"}[5m])",
           "legendFormat": "failed sweeps / 5m"
+        }
+      ]
+    },
+    {
+      "id": 28,
+      "type": "timeseries",
+      "title": "Database paths: connections per PgBouncer / path in use by app",
+      "description": "兩個 PgBouncer 平常各分擔約一半連線。app 判定某條路徑故障時 in use = 0，連線全部移到另一條；恢復後逐步移回。",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 99,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (instance) (pgbouncer_pools_client_active_connections{database!=\"pgbouncer\"})",
+          "legendFormat": "{{instance}} clients"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "refId": "B",
+          "expr": "min by (pool, endpoint) (db_endpoint_up)",
+          "legendFormat": "{{pool}} via {{endpoint}} in use"
         }
       ]
     }

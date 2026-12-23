@@ -11,7 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from app.config import get_settings
-from app.database import ReadSessionLocal, engine, redis_cache_client, redis_client, replica_engine
+from app.database import ReadSessionLocal, engine, redis_cache_client, redis_client, replica_engine, start_endpoint_monitors, stop_endpoint_monitors
 from app.db_replica import replica_monitor
 from app.observability.db import instrument_engine
 from app.observability.log import setup_logging
@@ -51,7 +51,7 @@ async def _check_database_settings() -> None:
         if actual[name] != expected:
             logger.warning(
                 "%s is %r, expected %r (migration %s): run `alembic upgrade head`, "
-                "then restart pgbouncer so its server connections pick up the database setting",
+                "then restart pgbouncer and pgbouncer2 so their server connections pick up the database setting",
                 name, actual[name], expected, migration)
 
 
@@ -59,11 +59,13 @@ async def _check_database_settings() -> None:
 async def lifespan(app: FastAPI):
     """應用程式生命週期管理"""
     logger.info("Starting %s %s", settings.APP_NAME, settings.APP_VERSION)
+    start_endpoint_monitors()
     await _check_database_settings()
     replica_monitor.start()
     yield
     logger.info("Shutting down")
     await replica_monitor.stop()
+    await stop_endpoint_monitors()
     shutdown_tracing()
     await engine.dispose()
     await redis_client.aclose(close_connection_pool=True)   # Sentinel 模式的連線池由外部傳入，預設不會關

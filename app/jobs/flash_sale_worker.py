@@ -26,7 +26,7 @@ from opentelemetry.trace import SpanKind
 from redis.exceptions import ResponseError
 
 from app.config import get_settings
-from app.database import SessionLocal, engine
+from app.database import SessionLocal, engine, start_endpoint_monitors, stop_endpoint_monitors
 from app.observability.log import setup_logging
 from app.observability.tracing import get_tracer, links_from_traceparents, setup_tracing, shutdown_tracing
 from app.redis_sentinel import state_redis_kwargs
@@ -147,10 +147,12 @@ async def main() -> None:
         loop.add_signal_handler(sig, stop.set)
     log.info("flash sale worker started", extra={"fields": {
         "batch_size": settings.FLASH_WORKER_BATCH_SIZE, "block_ms": settings.FLASH_WORKER_BLOCK_MS}})
+    start_endpoint_monitors()
     try:
         await run(stop)
     finally:
         shutdown_tracing()
+        await stop_endpoint_monitors()
         await engine.dispose()
         log.info("flash sale worker stopped")
 

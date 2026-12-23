@@ -77,7 +77,8 @@ done
 # pgbouncer_exporter（沒有 shell）用 libpq 格式的 pgpass 檔讀密碼，連線字串裡就不必出現密碼
 stats_pw=$(cat "$DIR/pgbouncer_stats_password")
 pgpass="$DIR/pgbouncer_exporter_pgpass"
-want="pgbouncer:6432:pgbouncer:pgbouncer_stats:$stats_pw"
+want="pgbouncer:6432:pgbouncer:pgbouncer_stats:$stats_pw
+pgbouncer2:6432:pgbouncer:pgbouncer_stats:$stats_pw"
 if [ ! -s "$pgpass" ] || [ "$(cat "$pgpass")" != "$want" ]; then
     rm -f "$pgpass"
     write_secret pgbouncer_exporter_pgpass "$want" "由 pgbouncer_stats_password 產生"

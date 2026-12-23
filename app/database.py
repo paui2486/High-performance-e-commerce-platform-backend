@@ -8,10 +8,25 @@ from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
 from app.config import get_settings
+from app.db_endpoints import EndpointSet, parse_hosts
 from app.redis_breaker import BreakerRedis, CircuitBreaker
 from app.redis_sentinel import mark_idle_stale, state_redis_kwargs
 
 settings = get_settings()
+
+
+def make_endpoints(name: str, hosts: Optional[str], port: int) -> EndpointSet:
+    """連線路徑（可多個 PgBouncer）。"""
+    return EndpointSet(name, parse_hosts(hosts or "", port), interval=settings.DATABASE_ENDPOINT_CHECK_INTERVAL,
+                       timeout=settings.DATABASE_ENDPOINT_TIMEOUT, failures=settings.DATABASE_ENDPOINT_FAILURES)
+
+
+def endpoint_connect_args(endpoints: EndpointSet) -> dict:
+    return {"async_creator_fn": endpoints.connect} if endpoints.multiple else {}
+
+
+primary_endpoints = make_endpoints("primary", settings.DATABASE_WRITE_HOST, settings.DATABASE_WRITE_PORT)
+replica_endpoints = make_endpoints("replica", settings.DATABASE_REPLICA_HOST, settings.DATABASE_REPLICA_PORT)
 
 # 主庫：所有寫入，以及需要讀到自己剛寫入資料的讀取（購物車、訂單、登入）。
 # 能容忍落後的讀取另走唯讀副本（replica_engine，見 app/db_replica.py）。
@@ -25,7 +40,9 @@ engine = create_async_engine(
     echo=settings.DEBUG,
     # plan_cache_mode = force_custom_plan 設在資料庫層（migration 0006），不再由 startup packet 帶入：
     # 經 PgBouncer 時未知的 startup 參數會被拒絕連線。
+    connect_args=endpoint_connect_args(primary_endpoints),
 )
+primary_endpoints.attach(engine)
 
 # 唯讀用：與 engine 共用同一個連線池，但以 AUTOCOMMIT 模式取用連線。
 # asyncpg 在 autocommit 下不會送 BEGIN / COMMIT，唯讀請求的 DB 來回由 3 次降為 1 次。
@@ -58,7 +75,7 @@ def _replica_url() -> Optional[URL]:
         "postgresql+asyncpg",
         username=settings.DATABASE_REPLICA_USER or settings.DATABASE_READ_USER,
         password=settings.DATABASE_REPLICA_PASSWORD or settings.DATABASE_READ_PASSWORD,
-        host=settings.DATABASE_REPLICA_HOST,
+        host=parse_hosts(settings.DATABASE_REPLICA_HOST, settings.DATABASE_REPLICA_PORT)[0][0],
         port=settings.DATABASE_REPLICA_PORT,
         database=settings.DATABASE_REPLICA_NAME,
     )
@@ -68,7 +85,7 @@ def _make_replica_engine() -> Optional[AsyncEngine]:
     url = _replica_url()
     if url is None:
         return None
-    return create_async_engine(
+    replica = create_async_engine(
         url,
         # 副本只讀：AUTOCOMMIT 不送 BEGIN / COMMIT
         isolation_level="AUTOCOMMIT",
@@ -83,8 +100,23 @@ def _make_replica_engine() -> Optional[AsyncEngine]:
         connect_args={
             "timeout": settings.REPLICA_QUERY_TIMEOUT_SECONDS,
             "command_timeout": settings.REPLICA_QUERY_TIMEOUT_SECONDS,
+            **endpoint_connect_args(replica_endpoints),
         },
     )
+    replica_endpoints.attach(replica)
+    return replica
+
+
+def start_endpoint_monitors() -> None:
+    """開始探測各連線路徑（API 與背景 job 啟動時呼叫；只有一條路徑時不做任何事）。"""
+    primary_endpoints.start(engine.url)
+    if replica_engine is not None:
+        replica_endpoints.start(replica_engine.url)
+
+
+async def stop_endpoint_monitors() -> None:
+    await primary_endpoints.stop()
+    await replica_endpoints.stop()
 
 
 # 唯讀副本（未設定 DATABASE_REPLICA_HOST 時為 None）。不要直接使用：經 app.db_replica.replica_read，

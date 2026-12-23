@@ -23,7 +23,7 @@ from datetime import timedelta
 from prometheus_client import Counter, Gauge, start_http_server
 
 from app.config import get_settings
-from app.database import SessionLocal, engine, redis_client
+from app.database import SessionLocal, engine, redis_client, start_endpoint_monitors, stop_endpoint_monitors
 from app.models.order import OrderStatus
 from app.observability.log import setup_logging
 from app.observability.tracing import get_tracer, setup_tracing, shutdown_tracing
@@ -136,6 +136,7 @@ async def main(once: bool = False) -> None:
         "interval_seconds": settings.ORDER_EXPIRY_INTERVAL_SECONDS,
         "batch_size": settings.ORDER_EXPIRY_BATCH_SIZE,
         "once": once}})
+    start_endpoint_monitors()
     try:
         while not stop.is_set():
             started = time.monotonic()
@@ -172,6 +173,7 @@ async def main(once: bool = False) -> None:
                 pass
     finally:
         shutdown_tracing()
+        await stop_endpoint_monitors()
         await engine.dispose()
         log.info("order expirer stopped")
 

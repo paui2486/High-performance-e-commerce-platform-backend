@@ -169,12 +169,30 @@ groups:
       - alert: HAProxyDown
         expr: up{job="haproxy"} == 0
         for: 30s
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} 無法連線：資料庫只剩另一條路徑可用"
+
+      # 兩條路徑各至少有一個元件故障
+      - alert: DatabaseAllPathsDown
+        expr: |
+          count(count by (path) (up{job=~"haproxy|pgbouncer"} == 0 or pgbouncer_up == 0))
+            == count(count by (path) (up{job="haproxy",path!=""}))
+        for: 30s
         labels: {severity: critical}
         annotations:
-          summary: "HAProxy 無法連線（PgBouncer 經它連到主庫，所有 DB 存取都經過它）"
+          summary: "所有 PgBouncer / HAProxy 路徑都故障，app 無法存取資料庫"
+
+      # app 實際走完整條路徑的探測結果；也涵蓋元件本身正常、但彼此連不到的情況
+      - alert: DatabasePathFailed
+        expr: min by (pool, endpoint) (db_endpoint_up) == 0
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "app 已停用資料庫路徑 {{ $labels.endpoint }}（{{ $labels.pool }}），流量改走另一條"
 
       - alert: HAProxyNoPrimary
-        expr: haproxy_backend_active_servers{proxy="primary"} == 0
+        expr: max(haproxy_backend_active_servers{proxy="primary"}) == 0
         for: 45s
         labels: {severity: critical}
         annotations:
@@ -279,9 +297,9 @@ groups:
       - alert: PgBouncerDown
         expr: up{job="pgbouncer"} == 0 or pgbouncer_up == 0
         for: 1m
-        labels: {severity: critical}
+        labels: {severity: warning}
         annotations:
-          summary: "PgBouncer 無法連線（app 的所有 DB 存取都經過它）"
+          summary: "PgBouncer 無法連線（{{ $labels.instance }}）：資料庫只剩另一條路徑可用"
 
       # client 在 PgBouncer 排隊等 server 連線：default_pool_size 不夠或有長交易佔住連線
       - alert: PgBouncerClientsWaiting

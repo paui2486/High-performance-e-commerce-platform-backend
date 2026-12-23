@@ -108,17 +108,29 @@ docker-compose -f docker-compose.yml up -d app1 app2 nginx order_expirer     # �
 
 ### 資料庫連線池（PgBouncer）
 
-app 與 order_expirer 都經 PgBouncer 連 PostgreSQL（transaction pooling，`docker/pgbouncer/pgbouncer.ini`）：
+app 與背景 job 都經兩個 PgBouncer 連 PostgreSQL（transaction pooling，`docker/pgbouncer/pgbouncer.ini`）：
 
 ```
-app worker × N（各自的 SQLAlchemy pool，連到 PgBouncer） → PgBouncer → PostgreSQL（固定約 20 條，硬上限 40）
+app worker × N（各自的 SQLAlchemy pool） ─┬→ pgbouncer  → haproxy  ─┬→ PostgreSQL（每個 PgBouncer 約 20 條，硬上限 40）
+                                          └→ pgbouncer2 → haproxy2 ─┘
 ```
 
+- **兩條獨立的路徑**，平常各分擔一半。任一個 PgBouncer 或 HAProxy 停止或卡住時，app 自動改走另一條，恢復後逐步移回（`app/db_endpoints.py`）。
+  `DATABASE_WRITE_HOST`、`DATABASE_REPLICA_HOST`、`DATABASE_MIGRATION_HOST` 以逗號列出多個 host；只填一個就是原本的單一路徑。
+
+  | 其中一條路徑 | 影響（持續下單，訂單零遺失、零重複） |
+  |---|---|
+  | PgBouncer 停止 | 1 個 503；個別請求最慢 3 秒 |
+  | HAProxy 停止 | 9 個 503，都在 0.1 秒內 |
+  | PgBouncer / HAProxy 卡住（行程還在但不回應） | 走該路徑的請求等 2–3 秒後改道；同一個熱門商品的下單最多停 5 秒 |
+
+  卡住時多等的那幾秒，是資料庫在等進行到一半的交易放開庫存鎖（`idle_in_transaction_session_timeout: 5s`）。
+  手動用 `psql` 開交易、中途會停頓超過 5 秒時，請先執行 `SET idle_in_transaction_session_timeout = 0`。
 - 擴充 app 容器或 worker 不再受 PostgreSQL `max_connections`（100）限制。實測 4 個 app 容器時，直連會打滿 100 條連線、出現大量 `too many clients`；經 PgBouncer 0 筆連線錯誤，PostgreSQL 最多 28 條連線。
 - transaction pooling 下每筆交易可能換到不同的 server 連線，**不能依賴 session 狀態**：`SET`（請用 `SET LOCAL` 或資料庫層設定）、advisory lock、`LISTEN`、`WITH HOLD` cursor。prepared statement 由 PgBouncer 處理（`max_prepared_statements`）。
-- 監控：`pgbouncer_exporter`（唯讀統計帳號 `pgbouncer_stats`）；告警 `PgBouncerDown`、`PgBouncerClientsWaiting`。
+- 監控：`pgbouncer_exporter`（唯讀統計帳號 `pgbouncer_stats`）；告警 `PgBouncerDown`、`HAProxyDown`（只剩一條路徑）、`DatabasePathFailed`（app 已停用某條路徑）、`DatabaseAllPathsDown`（全部中斷，critical）、`PgBouncerClientsWaiting`。
 - 查看即時狀態：`docker-compose exec pgbouncer sh -c 'PGPASSWORD="$(cat /run/secrets/pgbouncer_stats_password)" psql -h 127.0.0.1 -p 6432 -U pgbouncer_stats pgbouncer -c "show pools"'`
-- 調整 `default_pool_size` 時要讓 `max_db_connections` 加上 exporter 與維運連線後，仍小於 PostgreSQL 的 `max_connections`。
+- 調整 `default_pool_size` 時要讓兩個 PgBouncer 的 `max_db_connections` 總和加上 exporter 與維運連線後，仍小於 PostgreSQL 的 `max_connections`。
 
 ### Redis circuit breaker
 
@@ -200,7 +212,7 @@ breaker 開啟期間，各元件「Redis 不可用」的 warning 不再每個請
 Prometheus 觸發的告警交給 Alertmanager（`docker/observability/alertmanager.yml`）處理：
 - **分組**：同一條規則、同一嚴重度合併成一則通知。
 - **節奏**：critical 等 10 秒、每小時提醒；warning 等 30 秒、每 4 小時提醒。解除時也會通知。
-- **抑制**：根因觸發時不送下游告警，例如 `RedisCircuitOpen` 時不送 `RedisErrors`，`PgBouncerDown` 時不送 DB 連線池 / 5xx / 延遲告警。
+- **抑制**：根因觸發時不送下游告警，例如 `RedisCircuitOpen` 時不送 `RedisErrors`，`DatabaseAllPathsDown` 時不送 DB 連線池 / 5xx / 延遲告警。
 
 啟用 Slack 通知：
 ```bash
@@ -238,11 +250,11 @@ docker-compose -f docker-compose.yml -f docker-compose.observability.yml up -d -
 3 個 PostgreSQL 節點（1 主庫 + 2 副本）由 Patroni 管理，誰是主庫記錄在 3 個 etcd。主庫故障時自動由副本接手，不需要人工處理：
 
 ```
-app → PgBouncer → HAProxy :5000 → 目前的主庫 ──同步複寫（任一副本落盤才算成功）──→ 2 個副本
-                          :5001 → 副本（商品列表 / 搜尋）
+app → PgBouncer ×2 → HAProxy ×2 :5000 → 目前的主庫 ──同步複寫（任一副本落盤才算成功）──→ 2 個副本
+                                :5001 → 副本（商品列表 / 搜尋）
 ```
 
-⚠️ `postgres_master`、`postgres_replica`、`postgres_replica2` 只是節點名稱，**不代表目前的角色**。要連主庫請經 `haproxy:5000`。
+⚠️ `postgres_master`、`postgres_replica`、`postgres_replica2` 只是節點名稱，**不代表目前的角色**。要連主庫請經 `haproxy:5000` 或 `haproxy2:5000`。
 
 實測寫入中斷時間（持續下單流量，逐筆核對訂單與庫存，全部零遺失、零重複）：
 
@@ -279,7 +291,7 @@ docker-compose exec -T postgres_master pg_dump -U postgres -Fc ecommerce > backu
 ./generate_secrets.sh                 # 新增 patroni_api_password
 docker-compose build
 docker-compose up -d                  # 沿用原本的資料；postgres_replica2 自動複製一份
-docker-compose restart pgbouncer      # 改連 HAProxy
+docker-compose restart pgbouncer pgbouncer2      # 改連 HAProxy
 ```
 
 **監控**：dashboard「PostgreSQL HA」兩格；告警 `PostgresNoPrimary`、`PostgresMultiplePrimaries`、`PostgresFailover`、`PostgresNodeDown`、
@@ -310,7 +322,10 @@ docker-compose restart pgbouncer      # 改連 HAProxy
 
 以一台機器上的 3 組節點模擬，整台主機（主庫 + etcd）停止後 19–26 秒恢復寫入（3 次）；**沒有在 3 台實體主機上測試**。
 
-限制：HAProxy 與 PgBouncer 各只有一個，停止時 DB 存取會中斷，直到容器自動重啟。自動切換不能取代備份：誤刪的資料會立刻同步到所有副本，見下一節。
+HAProxy 與 PgBouncer 各兩個，能容忍其中一條路徑故障，但都和 app 在同一台主機。多台 app 主機時**每台各跑一組**（不要跨主機共用），
+主機故障就由負載平衡器把流量導到其他 app 主機；目前 compose 的 nginx 與 app 主機仍是單點。
+
+自動切換不能取代備份：誤刪的資料會立刻同步到所有副本，見下一節。
 
 ### PostgreSQL 備份與還原
 
@@ -404,7 +419,7 @@ docker-compose up -d                              # 拿掉 RESTORE_TARGET
 
 | 環境變數 | 預設 | 說明 |
 |---|---|---|
-| `DATABASE_REPLICA_HOST` / `_PORT` / `_NAME` | 未設定 / `5432` / `ecommerce` | 副本連線；compose 為 `pgbouncer` / `6432` / `ecommerce_replica`。帳號密碼未設定時沿用 `DATABASE_READ_*` |
+| `DATABASE_REPLICA_HOST` / `_PORT` / `_NAME` | 未設定 / `5432` / `ecommerce` | 副本連線；compose 為 `pgbouncer,pgbouncer2` / `6432` / `ecommerce_replica`。帳號密碼未設定時沿用 `DATABASE_READ_*` |
 | `REPLICA_MAX_LAG_SECONDS` | `5` | 落後超過此秒數改查主庫。列表另有 10 秒快取，使用者看到的列表最多舊兩者相加 |
 | `REPLICA_CHECK_INTERVAL_SECONDS` | `1` | 探測間隔 |
 | `REPLICA_QUERY_TIMEOUT_SECONDS` | `2` | 副本上建立連線 / 單一查詢的上限，超過即改查主庫 |

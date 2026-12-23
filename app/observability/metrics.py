@@ -67,6 +67,13 @@ DB_REPLICA_READS = Counter(
 DB_UNAVAILABLE = Counter(
     "db_unavailable_responses_total", "Requests answered 503 because the database was unavailable (failover, restart)"
 )
+DB_ENDPOINT_UP = Gauge(
+    "db_endpoint_up", "1 if this database path (PgBouncer + HAProxy) is in use", ["pool", "endpoint"],
+    multiprocess_mode="livemin",
+)
+DB_ENDPOINT_FAILOVERS = Counter(
+    "db_endpoint_failovers_total", "Times a process stopped using a database path after failed probes", ["pool", "endpoint"]
+)
 DB_POOL_TIMEOUTS = Counter(
     "db_pool_timeouts_total", "Requests that could not get a DB connection within DB_POOL_TIMEOUT"
 )

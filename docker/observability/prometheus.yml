@@ -51,9 +51,13 @@ scrape_configs:
     static_configs:
       - targets: ["etcd1:2379", "etcd2:2379", "etcd3:2379"]
 
+  # path：app 到資料庫的兩條路徑（pgbouncer → haproxy、pgbouncer2 → haproxy2），haproxy 與 pgbouncer 必須一致
   - job_name: haproxy
     static_configs:
       - targets: ["haproxy:8404"]
+        labels: {path: "1"}
+      - targets: ["haproxy2:8404"]
+        labels: {path: "2"}
 
   - job_name: alertmanager
     static_configs:
@@ -62,6 +66,9 @@ scrape_configs:
   - job_name: pgbouncer
     static_configs:
       - targets: ["pgbouncer_exporter:9127"]
+        labels: {path: "1"}
+      - targets: ["pgbouncer_exporter2:9127"]
+        labels: {path: "2"}
 
   - job_name: redis
     static_configs:

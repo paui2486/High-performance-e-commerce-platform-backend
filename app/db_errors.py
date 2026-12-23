@@ -12,6 +12,7 @@ from sqlalchemy.exc import DBAPIError
 _SQLSTATES = (
     "08",       # connection exception（含 PgBouncer 的 query_wait_timeout、server_login_retry）
     "57P",      # admin / crash shutdown、cannot connect now
+    "25P03",    # 交易閒置太久被中斷（PgBouncer / HAProxy 卡住時，見 patroni.yml）
     "25006",    # read-only transaction：連到剛降為副本的舊主庫
     "53300",    # too many connections
 )
@@ -30,6 +31,9 @@ def is_db_unavailable(exc: BaseException) -> bool:
         exc = getattr(exc.orig, "__cause__", None) or exc.orig    # SQLAlchemy 包了一層，__cause__ 是 asyncpg 的例外
     if isinstance(exc, asyncpg.PostgresError):
         return (exc.sqlstate or "").startswith(_SQLSTATES)
+    if isinstance(exc, asyncpg.InternalClientError):
+        # 連線卡住後被資料庫中斷，asyncpg 的狀態錯亂：下一個指令（例如 COMMIT）沒有送出就失敗
+        return "cannot switch to state" in str(exc)
     if isinstance(exc, asyncpg.InterfaceError):
         return "connection" in str(exc) and "clos" in str(exc)    # connection is closed / has been closed
     # 建立連線失敗或逾時。只認 asyncpg / asyncio 的連線路徑：其他 OSError（例如檔案）不是資料庫問題

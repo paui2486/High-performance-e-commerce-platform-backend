@@ -19,4 +19,7 @@ mkdir -p /tmp/pgbouncer
     printf '"pgbouncer_stats" "%s"\n' "$(read_secret pgbouncer_stats_password)"
 } > /tmp/pgbouncer/userlist.txt
 
-exec pgbouncer /etc/pgbouncer/pgbouncer.ini
+# 每個 PgBouncer 使用自己的 HAProxy（兩條獨立的路徑，見 docker-compose.yml）
+sed "s/host=haproxy /host=${HAPROXY_HOST:-haproxy} /" /etc/pgbouncer/pgbouncer.ini > /tmp/pgbouncer/pgbouncer.ini
+
+exec pgbouncer /tmp/pgbouncer/pgbouncer.ini

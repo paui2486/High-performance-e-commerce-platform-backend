@@ -55,6 +55,13 @@ postgresql:
     archive_mode: "on"
     archive_command: pgbackrest --stanza=ecommerce archive-push %p
     archive_timeout: 60
+    # PgBouncer / HAProxy 卡住或主機斷線時，進行到一半的交易會一直握著鎖（例如熱門商品的庫存），
+    # 讓走另一條路徑的請求也卡住。app 的交易中不會停頓這麼久；手動 psql 開交易時請先 SET 調高
+    idle_in_transaction_session_timeout: 5s
+    # 對方主機消失時約 25 秒內關閉連線（預設約 2 小時）
+    tcp_keepalives_idle: 10
+    tcp_keepalives_interval: 5
+    tcp_keepalives_count: 3
   basebackup:
     - checkpoint: fast    # 立即開始複製；預設會等主庫的慢速 checkpoint，最長數分鐘
   # pg_rewind 無法修復時，刪除本節點資料並從主庫重新複製（只有在主庫存在時才會這樣做）

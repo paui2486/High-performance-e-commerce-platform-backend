@@ -10,7 +10,7 @@ from alembic import context
 
 # 導入 config 和 Base
 from app.config import get_settings
-from app.database import Base
+from app.database import Base, endpoint_connect_args, make_endpoints
 
 # 導入所有模型以確保它們被註冊
 from app.models import user, product, cart, order
@@ -25,10 +25,10 @@ target_metadata = Base.metadata
 
 
 def migration_url() -> str:
-    """設定 DATABASE_MIGRATION_HOST 時直連 PostgreSQL，不經 PgBouncer。"""
+    """設定 DATABASE_MIGRATION_HOST 時經 HAProxy 連主庫，不經 PgBouncer（可用逗號列出多個）。"""
     url = make_url(settings.DATABASE_WRITE_URI)
     if settings.DATABASE_MIGRATION_HOST:
-        url = url.set(host=settings.DATABASE_MIGRATION_HOST, port=settings.DATABASE_MIGRATION_PORT)
+        url = url.set(host=settings.DATABASE_MIGRATION_HOST.split(",")[0], port=settings.DATABASE_MIGRATION_PORT)
     return url.render_as_string(hide_password=False)
 
 
@@ -58,8 +58,12 @@ async def run_async_migrations() -> None:
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = migration_url()
     
+    endpoints = make_endpoints("migration", settings.DATABASE_MIGRATION_HOST or settings.DATABASE_WRITE_HOST,
+                               settings.DATABASE_MIGRATION_PORT if settings.DATABASE_MIGRATION_HOST
+                               else settings.DATABASE_WRITE_PORT)
     connectable = async_engine_from_config(
         configuration,
+        connect_args=endpoint_connect_args(endpoints),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
