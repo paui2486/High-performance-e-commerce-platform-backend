@@ -121,6 +121,8 @@ def drill(repo):
     try:
         restore_seconds, replay_seconds = restore_and_start(path, DRILL_PORT, "latest", repo)
         restored_to = float(psql(DRILL_PORT, "select extract(epoch from pg_last_xact_replay_timestamp())", "postgres") or 0)
+        if not restored_to:     # 備份之後沒有新的交易，沒有重播任何一筆：資料就是備份當時的內容
+            restored_to = max(b["timestamp"]["stop"] for b in info(repo)[0])
         ready = time.time()
         # 讀遍所有資料表與索引，找出毀損的頁與對不上的索引
         p = subprocess.run([f"{BIN}/pg_amcheck", "-h", SOCKET, "-p", str(DRILL_PORT), "-U", "postgres", "-d", "ecommerce",
