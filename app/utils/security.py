@@ -9,8 +9,8 @@ from datetime import datetime, timedelta
 from typing import Any, Optional, Union
 
 import bcrypt
+import jwt
 from fastapi import HTTPException, status
-from jose import JWTError, jwt
 
 from app.config import get_settings
 from app.observability.metrics import PASSWORD_HASH_REJECTED, PASSWORD_HASH_SECONDS, PASSWORD_HASH_WAIT
@@ -105,7 +105,7 @@ def decode_token(token: str) -> Optional[dict]:
                 pass  # 如果無法轉換，保持原樣
         
         return payload
-    except JWTError:
+    except jwt.PyJWTError:
         return None
 
 

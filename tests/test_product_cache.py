@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
@@ -238,7 +238,7 @@ async def api(redis):
     app = FastAPI()
     app.include_router(products_router.router, prefix="/api/v1")
     with patch("app.db_replica.read_connection", _fake_connection):
-        async with AsyncClient(app=app, base_url="http://test") as c:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
             yield c
 
 

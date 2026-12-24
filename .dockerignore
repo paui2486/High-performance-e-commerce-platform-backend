@@ -1,0 +1,8 @@
+# 只放行 app 執行需要的檔案。Dockerfile 以 COPY . . 複製整個目錄，
+# 沒有這個檔案時 docker/secrets/（所有密碼與金鑰）和 .git 都會進入 image。
+*
+!app
+!migrations
+!alembic.ini
+!requirements.txt
+**/__pycache__

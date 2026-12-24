@@ -1778,7 +1778,7 @@ SQLAlchemy 以 greenlet 執行，71% 的樣本看不到上層的 app 呼叫者�
 - py-spy 看到約 4% 的 `hmac.py` 直接掛在 event loop 下，先懷疑是 DB 連線反覆建立（每次 SCRAM 認證）。
   以 `/proc/net/tcp` 觀察：負載前後到 PgBouncer 都是固定 40 條（2 worker × 2 engine × 10）、沒有 TIME_WAIT，到 Redis 128 條固定，**沒有連線翻攪**。
   改用 blocking 取樣（完整 stack）後 hmac 只占 1.6%，nonblocking 取樣的 stack 不完整造成誤判。
-- JWT（python-jose）每次 42 µs，不是瓶頸。
+- JWT（當時為 python-jose，7.41 改用 PyJWT）每次 42 µs，不是瓶頸。
 
 **新發現（正確性）**：**購物車沒有品項數上限**。壓測帳號因反覆壓測累積到平均 42 項、最多 65 項，`GET /cart/` 的成本隨之上升；
 任何帳號都可以把自己的購物車加到數千項，讓每次查看購物車都很貴。
@@ -2339,6 +2339,44 @@ app 在 `app/redis_sentinel.py` 向 Sentinel 詢問主節點；未設定 `REDIS_
 | 在 app、nginx、PostgreSQL、PgBouncer 的 log 搜尋臨時密碼 | 0 筆 |
 
 **限制**：拿到臨時密碼的人就能設定新密碼，管理員交付前必須自行確認對方身分。管理員也能藉此取得一般使用者的帳號，事後可由稽核紀錄追查。
+
+### 7.41 套件漏洞升級與 CI
+
+**升級前**：掃描實際安裝的所有套件，9 個有已知漏洞：`python-multipart`、`starlette`、`fastapi`、`anyio`、`python-jose`、`ecdsa`、`cryptography`、`gunicorn`、`pytest`。升級後為 0。
+
+| 處理 | 套件 |
+|---|---|
+| 升級 | fastapi 0.104 → 0.168、starlette 0.27 → 1.11、python-multipart 0.0.6 → 0.0.37、anyio、pydantic 2.5 → 2.14（fastapi 要求）、pytest、httpx |
+| 改用 PyJWT | python-jose 與它相依的 ecdsa 有尚無修正版的漏洞。token 格式相同，已登入的使用者不受影響 |
+| 移除（沒有使用） | gunicorn、cryptography、python-decouple、psycopg2-binary |
+| 不進正式 image | pytest、pytest-asyncio、httpx（改放 `requirements-dev.txt`） |
+
+間接套件也鎖定版本：原本每次 build 都可能裝到不同版本，掃描結果與實際部署的內容不一定相同。
+
+**升級過程中發現並處理**
+
+- FastAPI 新版的 `app.routes` 不再展開 `include_router` 的路由，指標與 log 的路由會全部變成 `unknown`，面板與告警無聲失效。改用 `iter_route_contexts`，並補上以真實 app 驗證的測試。
+- FastAPI 新版內建 telemetry 且預設開啟，會與既有的 tracing 重複產生 span，已關閉。
+- 沒有 `.dockerignore`，`COPY . .` 會把 `docker/secrets/`（所有密碼與金鑰）和 `.git` 打包進 image。現在只放行 app 需要的檔案。
+- 使用正式 Dockerfile 時，`order_expirer` 與 `flash_sale_worker` 永遠是 `unhealthy`（健康檢查連的是 API 的 port），改為檢查各自的 metrics port。
+- Dockerfile 移除用不到的 gcc / g++，image 741 → 384 MB。
+
+**API 行為差異**（OpenAPI 比對，路由、參數、主體與回應欄位都相同）
+
+- 沒有帶 token：403 → 401（附 `WWW-Authenticate`）。
+- JSON 主體沒有 `Content-Type`：原本仍會解析，現在回 422。
+
+**效能 A/B**（同一台 VM，新舊交替各 2 輪、每種請求 5 秒、16 條連線，平均值）
+
+| 請求 | 舊 | 新 | 每請求 app CPU 舊 → 新 |
+|---|---|---|---|
+| `/auth/me` | 939/s | 988/s | 1.49 → 1.61 ms |
+| 商品列表 | 1,286/s | 1,305/s | 0.88 → 0.99 ms |
+| 商品詳情 | 1,352/s | 1,407/s | 0.77 → 0.84 ms |
+| 購物車 | 725/s | 720/s | 2.48 → 2.71 ms |
+| 加入購物車 + 下單 | 163/s | 165/s | 9.91 → 10.29 ms |
+
+吞吐差異在誤差範圍內；CPU 每請求約多 0.1–0.4 ms，是新版框架的成本。
 
 ## 8. 驗收指標（建議）
 

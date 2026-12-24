@@ -61,7 +61,7 @@ def _check_same_request(checkout, order_in: OrderCreate) -> None:
     # 同一個 key 只能代表同一個請求；內容不同代表 client 重用了 key，不能回傳別筆結帳
     if checkout.shipping_address != order_in.shipping_address or checkout.notes != order_in.notes:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Idempotency-Key was already used with a different request"
         )
 

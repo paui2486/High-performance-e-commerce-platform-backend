@@ -15,8 +15,6 @@ ENV PYTHONUNBUFFERED=1 \
 
 # 安裝系統依賴
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    g++ \
     curl \
     && rm -rf /var/lib/apt/lists/*
 

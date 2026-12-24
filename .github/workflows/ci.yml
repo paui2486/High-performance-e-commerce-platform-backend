@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "23 1 * * 1"      # 每週一：程式沒有變動時，也會發現新公布的套件漏洞
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# 第三方 action 固定到 commit：tag 可以被改指向別的內容
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1        # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1    # v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+        env:                                                   # 測試用的假值，不連線任何服務
+          SECRET_KEY: test
+          JWT_SECRET_KEY: test-key-at-least-32-bytes-long-000
+          DATABASE_WRITE_PASSWORD: test
+          DATABASE_READ_PASSWORD: test
+
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1        # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1    # v6
+        with:
+          python-version: "3.11"
+      - run: pip install uv pip-audit
+      - name: requirements.txt 與 requirements.in 一致
+        run: ./update_requirements.sh && git diff --exit-code -- requirements.txt requirements-dev.txt
+      - name: 已知漏洞掃描（含間接套件）
+        if: ${{ !cancelled() }}
+        run: pip-audit --no-deps --disable-pip -r requirements-dev.txt
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: ecommerce
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30
+    env:
+      RUN_APP: >-
+        docker run --rm --network host
+        -e SECRET_KEY=test -e JWT_SECRET_KEY=test -e DATABASE_WRITE_PASSWORD=test -e DATABASE_READ_PASSWORD=test
+        -e DATABASE_WRITE_HOST=127.0.0.1 -e DATABASE_READ_HOST=127.0.0.1
+        app:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1        # v7
+      - run: docker build -f docker/Dockerfile -t app:ci .
+      - name: image 內沒有多餘的檔案（密碼、.git）
+        run: $RUN_APP sh -c 'ls -A /app && test ! -e /app/docker && test ! -e /app/.git'
+      - name: app 可以載入
+        run: $RUN_APP python -c "import app.main, app.jobs.expire_orders, app.jobs.flash_sale_worker"
+      - name: migration 可以從空資料庫升級、完整降級、再升級
+        run: $RUN_APP sh -c 'alembic upgrade head && alembic downgrade base && alembic upgrade head'

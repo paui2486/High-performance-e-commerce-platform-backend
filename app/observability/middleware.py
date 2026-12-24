@@ -17,6 +17,7 @@ import re
 import time
 import uuid
 
+from fastapi.routing import iter_route_contexts
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
@@ -59,15 +60,15 @@ class ObservabilityMiddleware:
     @staticmethod
     def _build_route_map(app) -> dict:
         mapping = {}
-        for route in getattr(app, "routes", []):
-            ep = getattr(route, "endpoint", None)
-            if ep is not None:
-                mapping[ep] = getattr(route, "path", "unknown")
+        # app.routes 不會展開 include_router 的子路由，也沒有加上 prefix 的完整路徑
+        for route in iter_route_contexts(getattr(app, "routes", [])):
+            if route.endpoint is not None:
+                mapping[route.endpoint] = route.path
         return mapping
 
     def _route_label(self, scope) -> str:
-        # Starlette 0.27 的 router 只把匹配到的 endpoint 寫進 scope，沒有路由樣板，
-        # 因此以 endpoint → path 的對照表反查；路由在啟動後動態新增時重建一次。
+        # scope["route"] 是 include 之前的路由（path 沒有 /api/v1 prefix），
+        # 因此以 endpoint → 完整 path 的對照表反查；路由在啟動後動態新增時重建一次。
         endpoint = scope.get("endpoint")
         if endpoint is None:
             return "unmatched"

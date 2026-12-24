@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi.responses import JSONResponse
 from fastapi.routing import serialize_response
-from fastapi.utils import create_response_field
+from fastapi.utils import create_model_field
 
 from app.models.order import Checkout as CheckoutModel, Order as OrderModel, OrderItem as OrderItemModel
 from app.models.order import OrderStatus, PaymentStatus
@@ -164,7 +164,7 @@ async def test_response_bytes_identical_to_response_model_path():
     co = co.model_copy(update={"checkout_number": "CHK-1"})   # 編號是隨機產生的
 
     orm = _orm_checkout(checkout_data, orders_data)
-    field = create_response_field(name="resp", type_=Checkout)
+    field = create_model_field(name="resp", mode="serialization", type_=Checkout)
     old_body = JSONResponse(await serialize_response(field=field, response_content=orm, is_coroutine=True)).body
     new_body = Checkout.model_validate(co).model_dump_json().encode()
     assert new_body == old_body

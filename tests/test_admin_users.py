@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
+from fastapi.routing import iter_route_contexts
 from pydantic import ValidationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 
@@ -59,7 +60,7 @@ async def test_register_api_rejects_admin(client):
 # ---- 權限 -----------------------------------------------------------------------------
 
 def test_every_admin_route_requires_admin():
-    routes = [r for r in app.routes if getattr(r, "path", "").startswith("/api/v1/admin")]
+    routes = [r for r in iter_route_contexts(app.routes) if (r.path or "").startswith("/api/v1/admin")]
     assert len(routes) == 7
     for r in routes:
         assert auth.require_admin in [d.call for d in r.dependant.dependencies], r.path

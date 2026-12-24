@@ -337,13 +337,13 @@ async def test_cart_item_response_bytes_identical_to_response_model_path():
     """POST / PUT /cart/items 直接 model_dump_json()，與原本 response_model + JSONResponse 的輸出逐位元組相同。"""
     from fastapi.responses import JSONResponse
     from fastapi.routing import serialize_response
-    from fastapi.utils import create_response_field
+    from fastapi.utils import create_model_field
     from app.schemas.cart import CartItem
     p = product(name='商品 "甲"\n第一', description="d\\e", price=Decimal("0.10"), stock_quantity=3)
     item = SimpleNamespace(id=9, user_id=1, product_id=5, quantity=2)
     with patch("app.services.cart.product_repo.get_snapshot", AsyncMock(return_value=p)), \
          patch("app.services.cart.cart_repo.add_quantity", AsyncMock(return_value=item)):
         result = await cart_service.add_to_cart(AsyncMock(), 1, 5, 2)
-    field = create_response_field(name="resp", type_=CartItem)
+    field = create_model_field(name="resp", mode="serialization", type_=CartItem)
     old = JSONResponse(await serialize_response(field=field, response_content=result, is_coroutine=True)).body
     assert result.model_dump_json().encode() == old

@@ -181,6 +181,7 @@ def test_limited_routes_have_rate_limit_dependency():
     """防止日後重構時不小心拿掉限流。"""
     from app.main import app
 
+    from fastapi.routing import iter_route_contexts
     expected = {
         ("POST", "/api/v1/auth/login"),
         ("POST", "/api/v1/auth/register"),
@@ -189,7 +190,7 @@ def test_limited_routes_have_rate_limit_dependency():
         ("POST", "/api/v1/orders/{order_id}/pay"),
     }
     found = set()
-    for route in app.routes:
+    for route in iter_route_contexts(app.routes):
         for dep in getattr(route, "dependencies", []):
             if dep.dependency.__module__ == "app.ratelimit":
                 for method in route.methods:

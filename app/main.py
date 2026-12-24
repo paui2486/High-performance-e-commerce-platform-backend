@@ -77,7 +77,9 @@ app = FastAPI(
     title=settings.APP_NAME,
     version=settings.APP_VERSION,
     description="高流量電商平台後端 API",
-    lifespan=lifespan
+    lifespan=lifespan,
+    # FastAPI 內建的 telemetry 預設開啟，會和 ObservabilityMiddleware 重複產生 HTTP span / 指標
+    telemetry={"tracing": False, "metrics": False, "logs": False, "auto_configure": False},
 )
 
 # CORS 中間件

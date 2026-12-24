@@ -145,6 +145,13 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     command: ["python", "-m", "app.jobs.expire_orders"]
+    # image 預設檢查 API 的 8000 port，背景工作沒有這個 port
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:9101/metrics"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
     environment:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key
@@ -201,6 +208,13 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     command: ["python", "-m", "app.jobs.flash_sale_worker"]
+    # image 預設檢查 API 的 8000 port，背景工作沒有這個 port
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:9102/metrics"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
     environment:
       # 機密一律以檔案提供（Docker secrets，掛在 /run/secrets/），環境變數裡只有路徑
       - SECRET_KEY_FILE=/run/secrets/secret_key

@@ -568,9 +568,9 @@ docker-compose exec app1 python -m app.jobs.set_user_role <username> buyer
 
 ### 方式二：本地開發
 
-1. 安裝依賴：
+1. 安裝依賴（含測試工具；只執行 app 時用 `requirements.txt`）：
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 2. 確保 PostgreSQL 和 Redis 正在運行
@@ -583,6 +583,26 @@ alembic upgrade head
 4. 啟動開發伺服器：
 ```bash
 uvicorn app.main:app --reload
+```
+
+## 測試與 CI
+
+```bash
+SECRET_KEY=test JWT_SECRET_KEY=test DATABASE_WRITE_PASSWORD=test DATABASE_READ_PASSWORD=test python -m pytest -q
+```
+
+GitHub Actions（`.github/workflows/ci.yml`）在每次 push、PR 與每週一執行：
+
+- 單元測試
+- 掃描所有套件（含間接套件）的已知漏洞。每週一也會跑，因為程式沒變時仍可能有新公布的漏洞
+- 以 `docker/Dockerfile` 建 image、確認沒有打包到密碼，並從空資料庫跑一次 migration 升級與降級
+
+**升級套件**：直接使用的套件寫在 `requirements.in`（測試工具在 `requirements-dev.in`），`requirements*.txt` 是產生的鎖定檔，不要手動修改：
+
+```bash
+pip install uv
+./update_requirements.sh             # 修改 .in 之後
+./update_requirements.sh --upgrade   # 間接套件一併升到最新
 ```
 
 ## 測試帳號

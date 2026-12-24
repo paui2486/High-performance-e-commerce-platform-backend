@@ -3,8 +3,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from fastapi.routing import APIRoute
-from httpx import AsyncClient
+from fastapi.routing import APIRoute, iter_route_contexts
+from httpx import ASGITransport, AsyncClient
 
 from app.database import WRITE_SESSION_STATE_KEY
 from app.main import app as real_app
@@ -58,7 +58,7 @@ def make_session(events, commit_error=None):
 async def test_commits_before_response_is_sent():
     events = []
     session = make_session(events)
-    async with AsyncClient(app=make_app(session, events), base_url="http://t") as c:
+    async with AsyncClient(transport=ASGITransport(app=make_app(session, events)), base_url="http://t") as c:
         r = await c.post("/ok")
     assert r.status_code == 200
     # commit 必須在 dependency 收尾（回應送出後才執行）之前
@@ -69,7 +69,7 @@ async def test_commits_before_response_is_sent():
 async def test_no_commit_when_endpoint_raises():
     events = []
     session = make_session(events)
-    async with AsyncClient(app=make_app(session, events), base_url="http://t") as c:
+    async with AsyncClient(transport=ASGITransport(app=make_app(session, events)), base_url="http://t") as c:
         r = await c.post("/raise")
     assert r.status_code == 409
     session.commit.assert_not_called()
@@ -79,7 +79,7 @@ async def test_no_commit_when_endpoint_raises():
 async def test_no_commit_on_error_status_response():
     events = []
     session = make_session(events)
-    async with AsyncClient(app=make_app(session, events), base_url="http://t") as c:
+    async with AsyncClient(transport=ASGITransport(app=make_app(session, events)), base_url="http://t") as c:
         r = await c.post("/error-response")
     assert r.status_code == 422
     session.commit.assert_not_called()
@@ -95,7 +95,7 @@ async def test_commit_failure_returns_500_instead_of_fake_success():
     async def handler(request, exc):
         return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
-    async with AsyncClient(app=app, base_url="http://t") as c:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         with pytest.raises(RuntimeError):
             # Starlette 的 ServerErrorMiddleware 會回 500 並重新拋出例外，
             # httpx ASGITransport 會把它往上傳：重點是 client 不會收到 200
@@ -105,14 +105,15 @@ async def test_commit_failure_returns_500_instead_of_fake_success():
 
 @pytest.mark.asyncio
 async def test_endpoint_without_db_session_works():
-    async with AsyncClient(app=make_app(MagicMock(), []), base_url="http://t") as c:
+    async with AsyncClient(transport=ASGITransport(app=make_app(MagicMock(), [])), base_url="http://t") as c:
         r = await c.get("/no-db")
     assert r.status_code == 200
 
 
 def test_all_api_routes_use_commit_before_response_route():
     """新增 router 時若忘了指定 route_class，寫入將不會被 commit。"""
-    api_routes = [r for r in real_app.routes if isinstance(r, APIRoute) and r.path.startswith("/api/")]
-    assert api_routes, "no API routes registered"
-    offenders = [r.path for r in api_routes if not isinstance(r, CommitBeforeResponseRoute)]
+    api_routes = [r for r in iter_route_contexts(real_app.routes)
+                  if isinstance(r.original_route, APIRoute) and r.path.startswith("/api/")]
+    assert len(api_routes) > 35, "API routes not found"
+    offenders = [r.path for r in api_routes if not isinstance(r.original_route, CommitBeforeResponseRoute)]
     assert offenders == []

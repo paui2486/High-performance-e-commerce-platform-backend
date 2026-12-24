@@ -1,0 +1,29 @@
+# 直接使用的套件。修改後以 ./update_requirements.sh 重新產生 requirements.txt（鎖定含間接套件的所有版本）。
+
+# Web 框架
+fastapi==0.168.4
+uvicorn[standard]==0.24.0
+python-multipart==0.0.37
+
+# 資料庫
+sqlalchemy==2.0.23
+asyncpg==0.29.0
+alembic==1.12.1
+
+# 資料驗證
+pydantic[email]
+pydantic-settings==2.1.0
+
+# 認證與安全
+PyJWT==2.15.1
+bcrypt==4.1.2                   # 5.x 對超過 72 bytes 的密碼改為拋出例外，升級前要先處理既有帳號
+
+# Redis
+redis==5.0.1
+
+# 觀測性
+prometheus-client==0.21.1
+# 分散式追蹤：只用 API / SDK / OTLP exporter；HTTP / SQL / Redis 的 span 由 app/observability/tracing.py 自己建立
+opentelemetry-api==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-exporter-otlp-proto-grpc==1.46.1

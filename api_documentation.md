@@ -4,7 +4,9 @@
 
 **基礎 URL:** `http://your-domain.com`
 
-**認證方式:** 所有需要認證的 API 端點，都需要在 HTTP Header 中帶入 `Authorization` 欄位，格式為 `Bearer <access_token>`。
+**認證方式:** 所有需要認證的 API 端點，都需要在 HTTP Header 中帶入 `Authorization` 欄位，格式為 `Bearer <access_token>`。沒有帶、無效或過期時回 `401`。
+
+**JSON 主體:** 必須帶 `Content-Type: application/json`，否則回 `422`。
 
 ### 通用回應行為
 
