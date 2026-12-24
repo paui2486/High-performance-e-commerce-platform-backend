@@ -7,6 +7,8 @@
 - 黑名單存在「狀態 Redis」（noeviction），不會因記憶體壓力被淘汰
 - 使用者資料另有每個 worker 的記憶體 L1 快取（USER_LOCAL_CACHE_TTL 秒，預設 5）：命中時每個已登入請求
   只需一條 Redis 指令（黑名單 EXISTS）。黑名單與快取同一台 Redis 時，L1 未命中以一個 pipeline 送出兩條指令
+- 管理員停用帳號 / 改角色時，在狀態 Redis 放一個標記（mark_user_changed）。黑名單檢查的 EXISTS 同時查這個 key，
+  有標記就略過所有快取直接查 DB：所有 worker 立即生效，平常不增加 Redis 指令
 - refresh token 以 SET NX 原子「消耗」：同一個 refresh token 並發使用時只有一個請求換得到新 token
 
 Redis 故障策略：
@@ -36,10 +38,11 @@ logger = logging.getLogger(__name__)
 
 bearer = HTTPBearer()
 
-USER_CACHE_TTL = 60  # 秒；停用帳號或變更角色後最多延遲這麼久生效，除非呼叫 invalidate_user_cache
+USER_CACHE_TTL = 60  # 秒；停用帳號、變更角色由 mark_user_changed 立即生效，不受這個 TTL 影響
 # 例外：秒殺開賣前預熱的買家以較長 TTL 寫入（cache_users，見 config.FLASH_PREWARM_HOLD_SECONDS）
 _USER_CACHE_KEY = "user:{}"
 _BLACKLIST_KEY = "bl:{}"
+_USER_CHANGED_KEY = "bl:user:{}"      # 剛被管理員變更：不可使用快取的使用者資料
 
 
 def _credentials_exception(detail: str = "Could not validate credentials") -> HTTPException:
@@ -82,6 +85,41 @@ async def is_token_revoked(payload: dict, token: str) -> bool:
         return bool(await redis_client.exists(_BLACKLIST_KEY.format(_token_id(payload, token))))
     except RedisError as exc:
         raise _blacklist_failed(exc)
+
+
+async def _check_token(payload: dict, token: str, user_id) -> Tuple[bool, bool]:
+    """(token 是否已註銷, 使用者是否剛被管理員變更)。平常兩者皆否，只需要一條 EXISTS。"""
+    try:
+        found = await redis_client.exists(_BLACKLIST_KEY.format(_token_id(payload, token)), _USER_CHANGED_KEY.format(user_id))
+    except RedisError as exc:
+        raise _blacklist_failed(exc)
+    if not found:
+        return False, False
+    return await is_token_revoked(payload, token), True      # 分辨是哪一個；多查一次 DB 沒有壞處
+
+
+def _user_changed_ttl() -> int:
+    """比變更之前寫入的任何使用者快取都活得久（一般快取，以及秒殺預熱的較長 TTL）。"""
+    settings = get_settings()
+    return 60 + int(max(USER_CACHE_TTL, settings.USER_LOCAL_CACHE_TTL,
+                        settings.FLASH_PREWARM_LEAD_SECONDS + settings.FLASH_PREWARM_HOLD_SECONDS))
+
+
+async def mark_user_changed(user_id: int) -> None:
+    """
+    在 commit 變更「之前」呼叫：之後這個使用者的請求都直接查 DB。寫入失敗時拋 503，呼叫端不可 commit。
+    commit 後失敗的話標記只是多餘的，過期即消失。
+    """
+    try:
+        _, acked = await _write_blacklist([(_USER_CHANGED_KEY.format(user_id), _user_changed_ttl())])
+    except RedisError as exc:
+        REDIS_ERRORS.labels("user_changed").inc()
+        logger.error("Marking user as changed failed: %s", exc)
+        raise _auth_unavailable("Authentication service temporarily unavailable, please retry")
+    if not acked:
+        REDIS_WAIT_UNACKED.labels("user_changed").inc()
+        logger.error("User change marker not acknowledged by enough replicas")
+        raise _auth_unavailable("Authentication service temporarily unavailable, please retry")
 
 
 def _revocation_ttl(payload: dict) -> int:
@@ -202,33 +240,37 @@ def _local_put(user: User) -> None:
     _local_users[key] = (time.monotonic() + settings.USER_LOCAL_CACHE_TTL, user)
 
 
-async def _auth_lookup(payload: dict, token: str, user_id) -> Tuple[bool, Optional[str]]:
+async def _auth_lookup(payload: dict, token: str, user_id) -> Tuple[bool, bool, Optional[str]]:
     """
     黑名單與快取在同一台 Redis（未設定 REDIS_CACHE_HOST）時：EXISTS + GET 放進同一個 pipeline，
     一次來回（實測 client CPU 101 → 56 µs）。故障策略不變：黑名單失敗 → 503；快取失敗 → None（查 DB）。
     """
     pipe = redis_client.pipeline(transaction=False)
-    pipe.exists(_BLACKLIST_KEY.format(_token_id(payload, token)))
+    pipe.exists(_BLACKLIST_KEY.format(_token_id(payload, token)), _USER_CHANGED_KEY.format(user_id))
     pipe.get(_USER_CACHE_KEY.format(user_id))
     try:
-        revoked, cached = await pipe.execute(raise_on_error=False)
+        found, cached = await pipe.execute(raise_on_error=False)
     except RedisError as exc:      # 連線層級失敗：兩條都沒有結果
         raise _blacklist_failed(exc)
-    if isinstance(revoked, Exception):
-        raise _blacklist_failed(revoked)
+    if isinstance(found, Exception):
+        raise _blacklist_failed(found)
     if isinstance(cached, Exception):
         _user_cache_read_failed(cached)
         cached = None
-    return bool(revoked), cached
+    if found:
+        return await is_token_revoked(payload, token), True, None
+    return False, False, cached
 
 
-async def _load_user_from_db(user_id) -> Optional[User]:
+async def _load_user_from_db(user_id, *, cache: bool = True) -> Optional[User]:
     # 只在快取未命中時取用連線，且查完立即歸還，不佔用到請求結束
     async with ReadSessionLocal() as db:
         db_user = await user_repo.get(db, id=user_id)
         if db_user is None:
             return None
         user = User.model_validate(db_user)
+    if not cache:
+        return user
 
     try:
         await redis_cache_client.set(_USER_CACHE_KEY.format(user_id), user.model_dump_json(), ex=USER_CACHE_TTL)
@@ -253,8 +295,10 @@ async def cache_users(users: Iterable[User], ttl: int) -> int:
     return len(users)
 
 
-async def load_user(user_id: int) -> Optional[User]:
-    """先讀 Redis 快取，未命中再查 DB 並回填。"""
+async def load_user(user_id: int, *, fresh: bool = False) -> Optional[User]:
+    """先讀 Redis 快取，未命中再查 DB 並回填。fresh=True 直接查 DB。"""
+    if fresh:
+        return await _load_user_from_db(user_id, cache=False)
     cached = await _read_user_cache(_USER_CACHE_KEY.format(user_id))
     if cached:
         return User.model_validate_json(cached)
@@ -263,8 +307,8 @@ async def load_user(user_id: int) -> Optional[User]:
 
 async def invalidate_user_cache(user_id: int) -> None:
     """
-    變更使用者狀態（停用、改角色等）後呼叫。快取 Redis 與本 worker 的 L1 立即失效；
-    其他 worker 的 L1 最多再保留 USER_LOCAL_CACHE_TTL 秒。
+    變更使用者資料後呼叫。快取 Redis 與本 worker 的 L1 立即失效；其他 worker 的 L1 最多再保留
+    USER_LOCAL_CACHE_TTL 秒。必須立即生效的變更（停用、改角色）另外要在 commit 前呼叫 mark_user_changed。
     """
     _local_users.pop(str(user_id), None)
     await redis_cache_client.delete(_USER_CACHE_KEY.format(user_id))
@@ -280,14 +324,18 @@ async def get_current_user(
     user = _local_get(user_id)
 
     if user is None and redis_cache_client is redis_client:
-        revoked, cached = await _auth_lookup(payload, token, user_id)   # 同一台：一個 pipeline
+        revoked, changed, cached = await _auth_lookup(payload, token, user_id)   # 同一台：一個 pipeline
     else:
         # 黑名單每次都查（登出必須立即生效）；使用者資料 L1 命中時不再問 Redis
-        revoked, cached = await is_token_revoked(payload, token), None
+        revoked, changed = await _check_token(payload, token, user_id)
+        cached = None
     if revoked:
         raise _credentials_exception()
 
-    if user is not None:
+    if changed:
+        AUTH_USER_LOOKUP.labels("db").inc()
+        user = await _load_user_from_db(user_id, cache=False)
+    elif user is not None:
         AUTH_USER_LOOKUP.labels("local").inc()
     else:
         if cached is None and redis_cache_client is not redis_client:
@@ -320,4 +368,5 @@ def require_role(*roles: UserRole):
 
 
 require_seller = require_role(UserRole.SELLER)
+require_admin = require_role(UserRole.ADMIN)
 require_seller_or_admin = require_role(UserRole.SELLER, UserRole.ADMIN)

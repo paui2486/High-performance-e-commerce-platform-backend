@@ -128,6 +128,8 @@ async def _exercise_auth_and_others():
          patch.object(auth.user_repo, "get", AsyncMock(return_value=user)):
         await auth.load_user(1)                                 # 快取未命中：GET → 查 DB → SET
     await auth.invalidate_user_cache(1)
+    await auth._check_token(payload, "tok", 1)
+    await auth.mark_user_changed(1)                             # 管理員停用 / 改角色
     # 商品快取：詳情未命中回填（正常與 404 負快取）、列表未命中回填、寫入後失效
     await product_cache.get_product_json(7, AsyncMock(return_value=b'{"id":7}'))
     await product_cache.get_product_json(8, AsyncMock(return_value=None))

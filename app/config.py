@@ -167,8 +167,7 @@ class Settings(BaseSettings):
     # LEAD 必須大於 ORDER_EXPIRY_INTERVAL_SECONDS，否則可能在開賣後才輪到預熱。
     FLASH_PREWARM_LEAD_SECONDS: int = Field(default=120, ge=10, le=3600)
     # 預熱的快取保留到開賣後多久（之後回到一般的 60 秒 TTL）。
-    # 代價：這段期間內停用帳號、變更角色，對這些買家最多延遲 LEAD + 掃描間隔 + HOLD 秒生效
-    # （除非呼叫 invalidate_user_cache）
+    # 停用帳號、變更角色不受影響（立即生效，見 app/dependencies/auth.py 的 mark_user_changed）
     FLASH_PREWARM_HOLD_SECONDS: int = Field(default=300, ge=0, le=3600)
     FLASH_PREWARM_MAX_USERS: int = Field(default=100_000, ge=0)   # 單場最多預熱人數（快取 Redis 記憶體上限）
 
@@ -184,7 +183,7 @@ class Settings(BaseSettings):
 
     # 已登入請求的使用者資料：每個 worker 的記憶體 L1 快取（app/dependencies/auth.py）。
     # 命中時省下一條快取 Redis 指令與 JSON 驗證（實測約 80 µs CPU / 請求）。
-    # 代價：停用帳號 / 改角色後，其他 worker 最多再接受這麼多秒；0 = 停用。token 黑名單不受影響（每次都查）。
+    # 0 = 停用。登出、管理員停用帳號 / 改角色不受影響（每個請求都查，立即生效）。
     USER_LOCAL_CACHE_TTL: float = Field(default=5.0, ge=0, le=60)
     USER_LOCAL_CACHE_MAX: int = Field(default=10000, ge=100)
 

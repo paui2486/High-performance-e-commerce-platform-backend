@@ -61,7 +61,7 @@ docker-compose exec postgres_master sh -c 'PGPASSWORD="$(cat /run/secrets/postgr
 | `REDIS_HOST` | `localhost` | **狀態 Redis**（token 黑名單、限流）。必須設 `maxmemory-policy noeviction` |
 | `REDIS_SENTINELS` | 空 | 狀態 Redis 高可用：Sentinel 位址 `host:port,host:port`。設定後不使用 `REDIS_HOST`（見「狀態 Redis 高可用」）；docker compose 預設已啟用 |
 | `REDIS_CACHE_HOST` | 同 `REDIS_HOST` | **快取 Redis**（使用者快取）。可設 `allkeys-lru`；docker compose 預設為 `redis_cache` |
-| `USER_LOCAL_CACHE_TTL` | `5` | 已登入請求的使用者資料在每個 worker 記憶體快取的秒數（0 = 停用）。命中時每個請求只剩一條 Redis 指令（黑名單）。停用帳號 / 改角色後，其他 worker 最多再接受這麼久；token 黑名單（登出）不受影響、立即生效 |
+| `USER_LOCAL_CACHE_TTL` | `5` | 已登入請求的使用者資料在每個 worker 記憶體快取的秒數（0 = 停用）。命中時每個請求只剩一條 Redis 指令（黑名單）。登出、管理員停用帳號 / 改角色不受影響，立即生效 |
 | `USER_LOCAL_CACHE_MAX` | `10000` | 每個 worker 最多快取幾個使用者，滿了先淘汰最舊的 |
 
 ### 未付款訂單逾時取消
@@ -464,7 +464,7 @@ POST /flash-sales/{id}/purchase ─→ Redis Lua（時間窗、每人一件、�
 - **開賣前預熱使用者快取**：開賣瞬間上千位買家同時第一次呼叫 API，使用者快取冷的話每人各查一次 DB，搶購延遲約翻倍（報告 §7.26）。
   買家可先 `POST /flash-sales/{id}/subscribe` 登記關注；開賣前 2 分鐘內（`FLASH_PREWARM_LEAD_SECONDS`），order_expirer 把登記的買家
   每 1,000 人一條 SELECT 載入快取 Redis（5,000 人約 0.4 秒）。實測開賣時 DB 查詢從約 4,500 筆降到 8–34 筆，搶購 p50 4.7 → 2.3 秒（報告 §7.27）。
-  代價：預熱的快取保留到開賣後 5 分鐘（`FLASH_PREWARM_HOLD_SECONDS`），這段期間停用帳號對這些買家最多延遲約 7.5 分鐘生效。
+  代價：預熱的快取保留到開賣後 5 分鐘（`FLASH_PREWARM_HOLD_SECONDS`），停用帳號不受影響，仍立即生效。
 - API 見 `api_documentation.md`「秒殺」；建立活動需賣家（自己的商品）或管理員。
 - Grafana dashboard「E-commerce Flash Sale」：搶購結果、秒殺 API 延遲 / 狀態碼、worker backlog / 批次耗時、開賣前預熱、結算，以及最近建單批次的 Tempo trace。
 - 監控：`flash_sale_purchases_total{outcome}`、`flash_sale_orders_total{outcome}`、`flash_worker_backlog`、`flash_worker_batch_seconds`、
@@ -517,6 +517,23 @@ app / flash_sale_worker / order_expirer ─OTLP gRPC→ Alloy（tail sampling）
 
 - 帳號不存在時也會做一次同成本的 bcrypt，回應時間與「密碼錯誤」相同，無法用回應時間探測帳號是否存在。
 - 需要更高的登入吞吐：`BCRYPT_ROUNDS=10` 實測 16 → 61 login/s，代價是外洩的雜湊被離線破解的成本降為 1/4（OWASP 建議下限為 10）。詳見效能報告 7.21。
+
+### 管理員
+
+註冊 API 只能選擇 `buyer` 或 `seller`。第一個管理員先註冊一般帳號，再於主機上指定：
+
+```bash
+docker-compose exec app1 python -m app.jobs.set_user_role <username> admin
+```
+
+之後由管理員以 API 停用帳號、調整角色（`api_documentation.md`「管理員」）。變更立即生效，並寫入 `admin_audit_logs`。
+
+⚠️ **從舊版升級**：舊版的註冊 API 可以直接指定 `"role": "admin"`，任何人都能成為管理員。升級後請檢查並降級不認識的帳號：
+
+```bash
+docker-compose exec -u postgres postgres_master psql -d ecommerce -c "SELECT id, username, email, created_at FROM users WHERE role = 'ADMIN'"
+docker-compose exec app1 python -m app.jobs.set_user_role <username> buyer
+```
 
 ### Redis 帳號（ACL）
 

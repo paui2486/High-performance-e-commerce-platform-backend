@@ -14,7 +14,15 @@ class UserBase(BaseModel):
 
 class UserCreate(UserBase):
     password: str
-    
+
+    @field_validator('role')
+    @classmethod
+    def validate_role(cls, v):
+        # 註冊是公開 API：不能讓任何人自行註冊成管理員（由管理員或 app/jobs/set_user_role.py 指定）
+        if v not in (UserRole.BUYER, UserRole.SELLER):
+            raise ValueError('註冊時只能選擇 buyer 或 seller')
+        return v
+
     @field_validator('password')
     @classmethod
     def validate_password(cls, v):

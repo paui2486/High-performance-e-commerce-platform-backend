@@ -241,8 +241,8 @@ class _FakePipeline:
     def __init__(self, owner, results):
         self.owner, self.results, self.queued = owner, results, []
 
-    def exists(self, key):
-        self.queued.append(("EXISTS", key))
+    def exists(self, *keys):
+        self.queued.append(("EXISTS", *keys))
 
     def get(self, key):
         self.queued.append(("GET", key))
@@ -279,7 +279,7 @@ async def test_shared_redis_uses_one_pipeline_round_trip():
     with patch.object(auth, "redis_client", r), patch.object(auth, "redis_cache_client", r):
         user = await auth.get_current_user(creds(token))
     assert user.id == 5
-    assert r.executed == [([("EXISTS", f"bl:{jti}"), ("GET", "user:5")], False)]
+    assert r.executed == [([("EXISTS", f"bl:{jti}", "bl:user:5"), ("GET", "user:5")], False)]
 
 
 @pytest.mark.asyncio

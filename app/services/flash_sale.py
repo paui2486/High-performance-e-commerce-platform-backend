@@ -156,6 +156,30 @@ async def init_sale_keys(redis, sale_id: int, quota: int, starts_at: datetime, e
         await pipe.execute()
 
 
+async def end_seller_sales(db: AsyncSession, seller_id: int) -> List[int]:
+    """
+    提前結束賣家所有未結束的活動（帳號不再能販售時），回傳活動 id。沒賣出的名額由既有的結算流程還回庫存。
+    Redis 在 commit 前更新：失敗就整筆 rollback（503），不會出現「DB 已結束、仍能搶購」。
+    """
+    now = datetime.now(timezone.utc)
+    started = now - timedelta(seconds=1)      # 尚未開賣的活動也要滿足 ends_at > starts_at
+    rows = (await db.execute(
+        update(FlashSale).where(FlashSale.seller_id == seller_id, FlashSale.finalized_at.is_(None), FlashSale.ends_at > now)
+        .values(ends_at=now, starts_at=func.least(FlashSale.starts_at, started))
+        .returning(FlashSale.id, FlashSale.starts_at)
+        .execution_options(synchronize_session=False)
+    )).all()
+    if rows:
+        try:
+            async with redis_client.pipeline(transaction=False) as pipe:
+                for sale_id, starts_at in rows:
+                    pipe.hset(key(sale_id, "meta"), mapping={"start": _epoch_ms(starts_at), "end": _epoch_ms(now)})
+                await pipe.execute()
+        except RedisError as exc:
+            raise _redis_unavailable(exc)
+    return sorted(r.id for r in rows)
+
+
 async def get_inflight(redis, sale_id: int) -> int:
     return int(await redis.get(key(sale_id, "inflight")) or 0)
 

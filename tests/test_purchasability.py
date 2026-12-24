@@ -71,7 +71,8 @@ def test_columns_are_not_nullable():
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "app"
 # 判斷「能不能買」的地方：只能透過 Product 上的共用判斷，不可直接讀 is_active / 比較 stock_quantity
 GUARDED = [*sorted((ROOT / "services").glob("*.py")), ROOT / "repositories" / "cart.py"]
-FORBIDDEN = re.compile(r"\.is_active\b|stock_quantity\s*(<|>|<=|>=)|(<|>|<=|>=)\s*\w+\.stock_quantity")
+# 帳號的 is_active（User / user / actor）與商品無關
+FORBIDDEN = re.compile(r"(?<!\bUser)(?<!\buser)(?<!\bactor)\.is_active\b|stock_quantity\s*(<|>|<=|>=)|(<|>|<=|>=)\s*\w+\.stock_quantity")
 
 
 @pytest.mark.parametrize("path", GUARDED, ids=lambda p: str(p.relative_to(ROOT)))

@@ -18,7 +18,7 @@ from app.observability.log import setup_logging
 from app.observability.metrics import DB_POOL_TIMEOUTS, render as render_metrics
 from app.observability.middleware import ObservabilityMiddleware
 from app.observability.tracing import setup_tracing, shutdown_tracing
-from app.routers import auth, cart, flash_sales, orders, products
+from app.routers import auth, cart, flash_sales, admin, orders, products
 
 settings = get_settings()
 setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
@@ -185,5 +185,5 @@ async def metrics():
 
 # 註冊路由。任何一支 router import 失敗就讓啟動失敗（fail fast），
 # 而不是缺了整組 API 仍然回報 healthy 上線。
-for module in (auth, products, cart, orders, flash_sales):
+for module in (auth, products, cart, orders, flash_sales, admin):
     app.include_router(module.router, prefix="/api/v1")

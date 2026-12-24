@@ -189,7 +189,7 @@ async def refresh_token(
     if not await consume_token(payload, token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 
-    user = await load_user(payload["sub"])
+    user = await load_user(payload["sub"], fresh=True)   # 發新 token 前以 DB 為準，不用快取
     if not user or not user.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 

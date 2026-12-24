@@ -3,6 +3,7 @@ from app.models.product import Product
 from app.models.cart import CartItem
 from app.models.order import Checkout, Order, OrderItem, OrderStatus, PaymentStatus
 from app.models.flash_sale import FlashSale
+from app.models.admin_audit import AdminAuditLog
 
 __all__ = [
     "User",
@@ -15,4 +16,5 @@ __all__ = [
     "OrderStatus",
     "PaymentStatus",
     "FlashSale",
+    "AdminAuditLog",
 ]

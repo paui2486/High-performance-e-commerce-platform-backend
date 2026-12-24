@@ -46,9 +46,10 @@
       "full_name": "New User",
       "phone": "0912345678",
       "address": "User's address",
-      "role": "BUYER"
+      "role": "buyer"
     }
     ```
+    `role` 只能是 `buyer`（預設）或 `seller`；填 `admin` 會回 `422`。管理員由既有管理員指定，見「管理員」。
 *   **成功回應 (Success Response):** `200 OK`
     ```json
     {
@@ -57,7 +58,7 @@
       "full_name": "New User",
       "phone": "0912345678",
       "address": "User's address",
-      "role": "BUYER",
+      "role": "buyer",
       "id": 1,
       "is_active": true,
       "is_verified": false
@@ -760,6 +761,40 @@
     *   `{"status": "failed", "reason": "sale_closed"}`：建單失敗（極少見，例如活動已結算），名額已釋出
 *   **保存期限:** 結果保留 1 小時（`FLASH_RESERVATION_TTL_SECONDS`）；之後以 `GET /orders/` 查詢訂單（`flash_sale_id` 欄位）。
 *   **錯誤回應:** `404 Not Found`
+
+---
+
+## 管理員 (Admin)
+
+全部需要 `ADMIN` 角色，否則回 `403`。第一個管理員以主機指令建立，見 README「管理員」。
+
+| 端點 | 說明 |
+|---|---|
+| `GET /admin/users` | 查詢使用者，新到舊。篩選：`email`、`username`（完全相符）、`role`、`is_active`；分頁：`limit`（最多 100）、`before_id`（帶入上一頁的 `next_before_id`） |
+| `GET /admin/users/{user_id}` | 單一使用者 |
+| `POST /admin/users/{user_id}/deactivate` | 停用。主體可省略，或帶 `{"reason": "…"}` |
+| `POST /admin/users/{user_id}/activate` | 重新啟用。主體同上 |
+| `PUT /admin/users/{user_id}/role` | 調整角色：`{"role": "buyer" \| "seller" \| "admin", "reason": "…"}` |
+| `GET /admin/users/{user_id}/audit-logs` | 這個帳號被變更過的紀錄，新到舊；分頁：`limit`、`before_id` |
+
+三個變更端點的回應：
+
+```json
+{
+  "user": {"id": 12, "username": "shop", "role": "seller", "is_active": false, "...": "..."},
+  "changed": true,
+  "delisted_products": 3,
+  "ended_flash_sales": 2,
+  "open_orders_as_seller": 2
+}
+```
+
+*   **立即生效**：停用後，已登入的裝置（`401`）、refresh token（`401`）與重新登入（`400`）都會被拒絕。
+*   **賣家被停用或改成其他角色**：上架中的商品一併下架、未結束的秒殺提前結束（沒賣出的名額還回庫存）。
+    `open_orders_as_seller` 是尚未出貨的訂單數，這些訂單不會自動取消，由管理員處理。
+*   **重新啟用**：商品不會自動重新上架；被下架的商品 id 記在 `audit-logs` 的 `details`。停用前發出、尚未到期的 token 會恢復可用。
+*   已經是該狀態時回 `200`、`changed: false`，不寫稽核紀錄。
+*   **錯誤**：`404` 使用者不存在、`409` 變更自己的帳號、`503` 無法保證立即生效（沒有做任何變更，請重試）。
 
 ---
 
