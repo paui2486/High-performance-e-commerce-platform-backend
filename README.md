@@ -511,6 +511,7 @@ app / flash_sale_worker / order_expirer ─OTLP gRPC→ Alloy（tail sampling）
 | 環境變數 | 預設 | 說明 |
 |---|---|---|
 | `BCRYPT_ROUNDS` | `12` | bcrypt cost（10–15）。每 +1 運算時間加倍：10 ≈ 58 ms、11 ≈ 113 ms、12 ≈ 229 ms。調整後，既有帳號在下次登入成功時自動以新 cost 重新雜湊 |
+| `TEMPORARY_PASSWORD_TTL_HOURS` | `24` | 管理員重設的臨時密碼有效時間（1–168 小時） |
 | `PASSWORD_HASH_THREADS` | `2` | 每個 worker 同時進行的 bcrypt 數 |
 | `PASSWORD_HASH_QUEUE_TIMEOUT` | `2.0` | 等待 bcrypt 名額超過此秒數回 `503` + `Retry-After`（告警 `LoginHashingSaturated`） |
 | `PASSWORD_HASH_NICE` | `5` | bcrypt 執行緒的 nice。CPU 有空時登入吞吐不變；CPU 吃緊時讓給其他 API。越大其他 API 越快、登入越慢 |
@@ -538,9 +539,14 @@ docker-compose exec app1 python -m app.jobs.set_user_role <username> buyer
 ### 帳號被盜的處理
 
 - **使用者還能登入**：修改密碼（`PUT /api/v1/auth/password`），其他裝置會立即全部登出。只想登出、不改密碼時用 `POST /api/v1/auth/logout-all`。
-- **盜用者已改掉密碼**：管理員先停用帳號，所有 token 立即且永久失效。目前沒有「忘記密碼」或管理員重設密碼的功能，重新啟用前需另外處理密碼。
+- **盜用者已改掉密碼，或使用者忘記密碼**：管理員以 `POST /api/v1/admin/users/{id}/reset-password` 重設，盜用者立即失去存取權。把回傳的臨時密碼交給使用者，由他設定新密碼。**交付前務必以其他方式確認對方是本人**，系統無法代為驗證。
+- **管理員自己忘記密碼**：在主機上執行（API 不能重設管理員的密碼，否則一個管理員能冒用另一個管理員）：
 
-⚠️ **從舊版升級**：migration 0011 必須在新版 app 啟動**之前**執行，否則登入會失敗。既有的 token 不受影響。滾動更新期間，還在跑舊版的 app 不會檢查 token 版本，全部更新完才完整生效。
+  ```bash
+  docker-compose exec app1 python -m app.jobs.reset_password <username>
+  ```
+
+⚠️ **從舊版升級**：migration 0011、0012 必須在新版 app 啟動**之前**執行，否則登入會失敗。既有的 token 不受影響。滾動更新期間，還在跑舊版的 app 不會檢查 token 版本，也會讓臨時密碼直接登入，全部更新完再使用這些功能。
 
 ### Redis 帳號（ACL）
 

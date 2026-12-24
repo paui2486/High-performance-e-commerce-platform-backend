@@ -122,6 +122,7 @@ class Settings(BaseSettings):
     # 密碼雜湊（app/utils/security.py）。bcrypt cost 每 +1 運算時間加倍：10 ≈ 58 ms、11 ≈ 113 ms、12 ≈ 229 ms（單核實測）。
     # 改變後，既有帳號在下次登入成功時自動以新的 cost 重新雜湊。OWASP 建議 bcrypt cost 至少 10。
     BCRYPT_ROUNDS: int = Field(default=12, ge=10, le=15)
+    TEMPORARY_PASSWORD_TTL_HOURS: int = Field(default=24, ge=1, le=168)   # 管理員重設的臨時密碼有效時間
     PASSWORD_HASH_THREADS: int = Field(default=2, ge=1)        # 每個 worker 同時進行的 bcrypt 數
     PASSWORD_HASH_QUEUE_TIMEOUT: float = 2.0                   # 等待名額超過此秒數回 503
     PASSWORD_HASH_NICE: int = Field(default=5, ge=0, le=19)    # bcrypt 執行緒的 nice：越大越讓 CPU 給其他 API（見效能報告 7.21）

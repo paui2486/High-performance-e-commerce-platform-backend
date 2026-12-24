@@ -1,4 +1,6 @@
 """管理員停用帳號 / 調整角色（app/services/admin_users.py、app/dependencies/auth.py 的立即生效機制）。"""
+import re
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,7 +14,7 @@ from app.main import app
 from app.models.user import UserRole
 from app.schemas.user import UserCreate
 from app.services import admin_users
-from app.utils.security import create_access_token
+from app.utils.security import create_access_token, generate_temporary_password, verify_password
 from tests.test_auth_dependency import creds, make_user
 
 
@@ -58,7 +60,7 @@ async def test_register_api_rejects_admin(client):
 
 def test_every_admin_route_requires_admin():
     routes = [r for r in app.routes if getattr(r, "path", "").startswith("/api/v1/admin")]
-    assert len(routes) == 6
+    assert len(routes) == 7
     for r in routes:
         assert auth.require_admin in [d.call for d in r.dependant.dependencies], r.path
 
@@ -119,6 +121,7 @@ def test_marker_outlives_every_user_cache():
 def _user(id, role=UserRole.BUYER, active=True):
     return SimpleNamespace(id=id, email=f"u{id}@example.com", username=f"u{id}", full_name=None, phone=None, address=None,
                            role=role, is_active=active, is_verified=False, token_version=0,
+                           temporary_password_expires_at=None, hashed_password="old",
                            created_at=None, updated_at=None)
 
 
@@ -184,3 +187,49 @@ async def test_deactivate_marks_before_commit_and_audits():
     log = db.add.call_args.args[0]
     assert (log.actor_id, log.target_user_id, log.action, log.reason, log.details) == \
         (9, 1, "deactivate", "fraud", {"from": True, "to": False})
+
+
+# ---- 重設密碼 --------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_reset_password_revokes_sessions_and_never_records_the_password(caplog):
+    target, order = _user(1), []
+    db = _db(target, _user(9, UserRole.ADMIN))
+    db.commit.side_effect = lambda: order.append("commit")
+    with caplog.at_level("DEBUG"), \
+         patch.object(admin_users, "mark_user_changed", AsyncMock(side_effect=lambda _: order.append("mark"))), \
+         patch.object(admin_users, "invalidate_user_cache", AsyncMock(side_effect=RedisConnectionError("x"))):
+        r = await admin_users.reset_password(db, 9, 1, reason="stolen")
+    assert order == ["mark", "commit"]
+    assert verify_password(r.temporary_password, target.hashed_password)
+    assert target.token_version == 1 and target.temporary_password_expires_at == r.expires_at
+    assert timedelta(hours=23) < r.expires_at - datetime.now(timezone.utc) <= timedelta(hours=24)
+    log = db.add.call_args.args[0]
+    assert (log.actor_id, log.action, log.reason) == (9, "reset_password", "stolen")
+    for text in (str(log.details), caplog.text):
+        assert r.temporary_password not in text and target.hashed_password not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor, target", [(9, 9), (9, 8)])
+async def test_admin_passwords_cannot_be_reset_by_api(actor, target):
+    db = _db(_user(8, UserRole.ADMIN), _user(9, UserRole.ADMIN))
+    with pytest.raises(HTTPException) as e:
+        await admin_users.reset_password(db, actor, target)
+    assert e.value.status_code == 409
+    db.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_host_command_can_reset_an_admin():
+    db = _db(_user(8, UserRole.ADMIN))
+    with patch.object(admin_users, "mark_user_changed", AsyncMock()), \
+         patch.object(admin_users, "invalidate_user_cache", AsyncMock()):
+        assert (await admin_users.reset_password(db, None, 8)).temporary_password
+    db.commit.assert_awaited_once()
+
+
+def test_temporary_passwords_are_unique_and_readable():
+    seen = {generate_temporary_password() for _ in range(1000)}
+    assert len(seen) == 1000
+    assert all(re.fullmatch(r"([a-hjkmnp-z2-9]{4}-){3}[a-hjkmnp-z2-9]{4}", p) for p in seen)

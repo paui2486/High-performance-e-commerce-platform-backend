@@ -1,4 +1,5 @@
 """修改密碼、登出所有裝置（app/services/account.py）與 token 版本檢查（app/dependencies/auth.py）。"""
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -217,3 +218,59 @@ async def test_rehash_does_not_overwrite_a_changed_password():
     compiled = db.statements[0].compile(dialect=postgresql.dialect())
     assert "users.hashed_password = " in str(compiled).split("WHERE")[1]
     assert OLD_HASH in compiled.params.values()
+
+
+# ---- 臨時密碼 --------------------------------------------------------------------------
+
+def _row(hours=1, active=True, stored=OLD_HASH):
+    expires = None if hours is None else datetime.now(timezone.utc) + timedelta(hours=hours)
+    return SimpleNamespace(id=1, hashed_password=stored, is_active=active, temporary_password_expires_at=expires)
+
+
+class _ExchangeDB(_DB):
+    async def execute(self, stmt):
+        result = await super().execute(stmt)
+        result.one_or_none = result.scalar_one_or_none
+        return result
+
+
+@pytest.mark.asyncio
+async def test_exchange_sets_the_new_password_and_clears_the_temporary_flag(effects):
+    db = _ExchangeDB(_row(), 6)
+    tokens = await account.exchange_temporary_password(db, "u", "old-password", "new-password")
+    assert decode_token(tokens.access_token)["ver"] == 6
+    compiled = db.statements[1].compile(dialect=postgresql.dialect())
+    assert compiled.params["temporary_password_expires_at"] is None
+    assert verify_password("new-password", compiled.params["hashed_password"])
+    effects.mark.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row, temporary, new, code", [
+    (None, "old-password", "new-password", 401),
+    (_row(hours=None), "old-password", "new-password", 401),       # 一般密碼：即使正確也不接受
+    (_row(), "wrong", "new-password", 401),
+    (_row(active=False), "old-password", "new-password", 400),
+    (_row(hours=-1), "old-password", "new-password", 403),
+    (_row(), "old-password", "old-password", 400),
+])
+async def test_exchange_rejected(effects, row, temporary, new, code):
+    db = _ExchangeDB(row)
+    with pytest.raises(HTTPException) as e:
+        await account.exchange_temporary_password(db, "u", temporary, new)
+    assert e.value.status_code == code and "commit" not in db.log
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hours, detail", [(1, "Password change required"), (-1, "Temporary password has expired")])
+async def test_login_with_temporary_password_never_issues_tokens(hours, detail):
+    row = _row(hours)
+    row.token_version = 0
+    with patch.object(auth_router.user_repo, "get_by_username", AsyncMock(return_value=row)), \
+         patch.object(auth_router.ratelimit, "check_login_allowed", AsyncMock()), \
+         patch.object(auth_router.ratelimit, "clear_login_failures", AsyncMock()), \
+         patch.object(auth_router, "_rehash_password", AsyncMock()) as rehash:
+        with pytest.raises(HTTPException) as e:
+            await auth_router.login(username="u", password="old-password", db=_DB())
+    assert (e.value.status_code, e.value.detail) == (403, detail)
+    rehash.assert_not_called()

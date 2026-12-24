@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,10 +10,10 @@ from app.models.admin_audit import AdminAuditLog
 from app.models.user import User as UserModel, UserRole
 from app.routing import CommitBeforeResponseRoute
 from app.schemas.admin import (
-    AdminActionResult, AdminAuditEntry, AdminReason, AdminRoleChange, AdminUser, AdminUserPage,
+    AdminActionResult, AdminAuditEntry, AdminPasswordReset, AdminReason, AdminRoleChange, AdminUser, AdminUserPage,
 )
 from app.schemas.user import User
-from app.services.admin_users import change_user
+from app.services.admin_users import change_user, reset_password
 
 router = APIRouter(prefix="/admin/users", tags=["管理員"], route_class=CommitBeforeResponseRoute,
                    dependencies=[Depends(require_admin)])
@@ -107,3 +107,20 @@ async def change_role(
 ):
     """調整角色，立即生效。改成非賣家時，商品一併下架、未結束的秒殺提前結束。"""
     return await change_user(db, admin.id, user_id, role=body.role, reason=body.reason)
+
+
+@router.post("/{user_id}/reset-password", response_model=AdminPasswordReset,
+             responses={**_CHANGE_RESPONSES, 409: {"description": "管理員帳號（包括自己）不能由 API 重設"}})
+async def reset_user_password(
+    response: Response,
+    user_id: int = UserId,
+    body: Optional[AdminReason] = Body(None),
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_write_db),
+):
+    """
+    重設密碼：回傳一次性的臨時密碼，並立即登出所有裝置，原本的密碼失效。
+    臨時密碼不能登入，使用者必須在期限內以 POST /auth/temporary-password/exchange 換成新密碼。
+    """
+    response.headers["Cache-Control"] = "no-store"
+    return await reset_password(db, admin.id, user_id, reason=body.reason if body else None)

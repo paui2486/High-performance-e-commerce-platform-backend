@@ -5,10 +5,13 @@
   直接查 DB、不信任任何快取，所有 worker 同時生效。標記失敗就不變更（503），不會出現「顯示已停用但仍能使用」。
 - 不再能販售的帳號（停用，或角色不是賣家）：上架中的商品一併下架、未結束的秒殺提前結束。
   否則買家仍能付款，卻沒有人出貨。啟用 / 改回賣家時不會自動重新上架，被下架的商品 id 記在稽核紀錄。
+- 重設密碼：產生臨時密碼並登出所有裝置。臨時密碼不能登入，只能由使用者換成新密碼，因此管理員不會知道最後的密碼。
+  管理員帳號的密碼只能在主機上重設（app/jobs/reset_password.py），否則一個管理員能以另一個管理員的身分操作。
 - 不能變更自己；所有變更都先鎖住全部有效的管理員並重新確認操作者仍是管理員，
   因此兩個管理員同時互相停用時只有一個成功，系統永遠至少有一個管理員。
 """
 import logging
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException, status
@@ -16,14 +19,16 @@ from redis.exceptions import RedisError
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.dependencies.auth import invalidate_user_cache, mark_user_changed
 from app.models.admin_audit import AdminAuditLog
 from app.models.order import Order, OrderStatus
 from app.models.product import Product
 from app.models.user import User, UserRole
-from app.schemas.admin import AdminActionResult, AdminUser
+from app.schemas.admin import AdminActionResult, AdminPasswordReset, AdminUser
 from app.services.flash_sale import end_seller_sales
 from app.services.product_cache import invalidate_marked, mark_products_changed
+from app.utils.security import generate_temporary_password, get_password_hash_async
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +69,13 @@ async def _stop_selling(db: AsyncSession, seller_id: int) -> Dict[str, List[int]
     return {"delisted_product_ids": product_ids, "ended_flash_sale_ids": await end_seller_sales(db, seller_id)}
 
 
+async def _clear_user_cache(user_id: int) -> None:
+    try:
+        await invalidate_user_cache(user_id)
+    except RedisError as exc:       # 標記仍在，不影響生效；快取的舊資料會比標記先過期
+        logger.warning("User cache invalidation failed: %s", exc)
+
+
 async def change_user(db: AsyncSession, actor_id: Optional[int], target_id: int, *, reason: Optional[str] = None,
                       is_active: Optional[bool] = None, role: Optional[UserRole] = None) -> AdminActionResult:
     """變更 is_active 或 role（擇一）。自行 commit：快取必須在 commit 之後才能清除。"""
@@ -100,11 +112,37 @@ async def change_user(db: AsyncSession, actor_id: Optional[int], target_id: int,
     await mark_user_changed(target_id)
     await db.commit()
     await invalidate_marked(db)
-    try:
-        await invalidate_user_cache(target_id)
-    except RedisError as exc:       # 標記仍在，不影響生效；快取的舊資料會比標記先過期
-        logger.warning("User cache invalidation failed: %s", exc)
+    await _clear_user_cache(target_id)
     logger.info("admin changed user", extra={"fields": {
         "actor_id": actor_id, "target_user_id": target_id, "action": action, "from": details["from"], "to": details["to"],
         "delisted_products": result.delisted_products, "ended_flash_sales": result.ended_flash_sales}})
+    return result
+
+
+async def reset_password(db: AsyncSession, actor_id: Optional[int], target_id: int, *,
+                         reason: Optional[str] = None) -> AdminPasswordReset:
+    """
+    換成一次性的臨時密碼並登出所有裝置；原本的密碼立即失效。停用中的帳號也可以重設（先重設、再啟用）。
+    明文只出現在回傳值，不寫入 log 與稽核紀錄。
+    """
+    password = generate_temporary_password()
+    hashed = await get_password_hash_async(password)        # 在鎖定之前計算，不在 bcrypt 期間持有鎖
+    user = await _lock_users(db, actor_id, target_id)
+    if actor_id is not None and user.role == UserRole.ADMIN:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Administrator passwords can only be reset on the host")
+
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=get_settings().TEMPORARY_PASSWORD_TTL_HOURS)
+    user.hashed_password = hashed
+    user.temporary_password_expires_at = expires_at
+    user.token_version += 1
+    await db.flush()
+    await db.refresh(user)
+    db.add(AdminAuditLog(actor_id=actor_id, target_user_id=target_id, action="reset_password", reason=reason,
+                         details={"expires_at": expires_at.isoformat()}))
+    result = AdminPasswordReset(user=AdminUser.model_validate(user), temporary_password=password, expires_at=expires_at)
+
+    await mark_user_changed(target_id)
+    await db.commit()
+    await _clear_user_cache(target_id)
+    logger.info("admin reset password", extra={"fields": {"actor_id": actor_id, "target_user_id": target_id}})
     return result

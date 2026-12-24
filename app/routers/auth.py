@@ -18,8 +18,10 @@ from app.dependencies.auth import (
 from app import ratelimit
 from app.repositories.user import user_repo
 from app.routing import CommitBeforeResponseRoute
-from app.schemas.user import AuthUser, PasswordChange, Token, User, UserCreate
-from app.services.account import change_password, issue_tokens, logout_all
+from app.schemas.user import AuthUser, PasswordChange, TemporaryPasswordExchange, Token, User, UserCreate
+from app.services.account import (
+    change_password, exchange_temporary_password, issue_tokens, logout_all, temporary_password_error,
+)
 from app.utils.security import (
     verify_password_async,
     verify_dummy_password_async,
@@ -135,6 +137,7 @@ async def login(
         is_active = user.is_active
         # 與密碼雜湊同一次讀取：驗證期間密碼被改掉的話，這裡發出的 token 版本已過期、不能使用
         version = user.token_version
+        temporary_expires_at = user.temporary_password_expires_at
         await db.rollback()
 
         # 驗證密碼（在 threadpool 執行，不阻塞 event loop）
@@ -154,6 +157,9 @@ async def login(
             )
         
         await ratelimit.clear_login_failures(username)
+
+        if temporary_expires_at is not None:
+            raise temporary_password_error(temporary_expires_at)
 
         if needs_rehash(hashed_password):
             await _rehash_password(user_id, password, hashed_password)
@@ -241,6 +247,24 @@ async def update_password(
     回應是給目前裝置使用的新 token；原本的 access / refresh token 也已失效，client 必須換上新的。
     """
     return await change_password(db, current_user.id, body.current_password, body.new_password)
+
+
+@router.post(
+    "/temporary-password/exchange", response_model=Token,
+    dependencies=[ratelimit.limit_per_ip(ratelimit.LOGIN_PER_IP)],
+    responses={
+        400: {"description": "帳號已停用，或新密碼與臨時密碼相同"},
+        401: {"description": "帳號或臨時密碼錯誤，或臨時密碼已使用過"},
+        403: {"description": "臨時密碼已過期"},
+        409: {"description": "密碼同時被另一個請求修改"},
+        503: {"description": "無法保證立即生效，密碼沒有變更，請重試"},
+    },
+)
+async def exchange_temporary(body: TemporaryPasswordExchange, db: AsyncSession = Depends(get_write_db)):
+    """以管理員重設的臨時密碼設定新密碼，並直接登入。臨時密碼只能使用一次。"""
+    tokens = await exchange_temporary_password(db, body.username, body.temporary_password, body.new_password)
+    await ratelimit.clear_login_failures(body.username)
+    return tokens
 
 
 @router.post("/logout-all", responses={503: {"description": "無法保證立即生效，沒有登出任何裝置，請重試"}})

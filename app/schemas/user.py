@@ -66,8 +66,7 @@ class AuthUser(User):
     token_version: int
 
 
-class PasswordChange(BaseModel):
-    current_password: str
+class _NewPassword(BaseModel):
     new_password: str
 
     @field_validator('new_password')
@@ -76,6 +75,20 @@ class PasswordChange(BaseModel):
         if len(v.encode('utf-8')) > MAX_PASSWORD_BYTES:
             raise ValueError(f'密碼不可超過 {MAX_PASSWORD_BYTES} bytes（英數字 1 byte，中文字 3 bytes）')
         return _check_password_length(v)
+
+
+class PasswordChange(_NewPassword):
+    current_password: str
+
+
+class TemporaryPasswordExchange(_NewPassword):
+    username: str
+    temporary_password: str
+
+    @field_validator('temporary_password')
+    @classmethod
+    def strip_temporary_password(cls, v):
+        return v.strip()        # 複製貼上常多帶空白；臨時密碼本身不含空白
 
 
 class Token(BaseModel):

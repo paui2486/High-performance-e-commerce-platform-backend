@@ -134,7 +134,7 @@ async def test_login_unknown_user_does_dummy_bcrypt(no_ratelimit):
 @pytest.mark.asyncio
 async def test_login_rehashes_when_cost_changed(no_ratelimit):
     old = bcrypt.hashpw(b"pw", bcrypt.gensalt(11)).decode()
-    user = SimpleNamespace(id=7, hashed_password=old, is_active=True, token_version=3)
+    user = SimpleNamespace(id=7, hashed_password=old, is_active=True, token_version=3, temporary_password_expires_at=None)
     with patch.object(auth_router.user_repo, "get_by_username", AsyncMock(return_value=user)), \
          patch.object(auth_router, "_rehash_password", AsyncMock()) as rehash:
         token = await auth_router.login(username="u", password="pw", db=_db())

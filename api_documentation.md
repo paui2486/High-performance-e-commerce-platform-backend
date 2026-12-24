@@ -16,7 +16,7 @@
 |---|---|
 | 所有 API（每個 IP） | 100 次 / 秒（可瞬間 200），同時 100 條連線 |
 | `/api/v1/auth/*`（每個 IP） | 5 次 / 秒（可瞬間 20） |
-| 登入（每個 IP） | 20 次 / 分鐘（可瞬間 10） |
+| 登入、以臨時密碼設定新密碼（每個 IP，合併計算） | 20 次 / 分鐘（可瞬間 10） |
 | 登入失敗（每個帳號，不分 IP） | 15 分鐘內失敗 5 次 → 暫停登入至視窗結束，期間正確密碼也回 429 |
 | 註冊（每個 IP） | 10 次 / 小時（可瞬間 5） |
 | 刷新 token（每個 IP） | 30 次 / 分鐘（可瞬間 10） |
@@ -98,6 +98,10 @@
     -H "Content-Type: application/x-www-form-urlencoded" \
     -d "username=newuser&password=password123"
     ```
+
+*   **錯誤回應:** `403`：密碼正確，但它是管理員重設的臨時密碼
+    *   `"Password change required"`：請引導使用者設定新密碼，見「8. 以臨時密碼設定新密碼」
+    *   `"Temporary password has expired"`：已過期，需請管理員重新重設
 
 ### 3. 刷新 Access Token
 
@@ -182,6 +186,23 @@
     curl -X POST "http://your-domain.com/auth/logout-all" \
     -H "Authorization: Bearer your_access_token"
     ```
+
+### 8. 以臨時密碼設定新密碼
+
+*   **Endpoint:** `POST /auth/temporary-password/exchange`
+*   **說明:** 管理員重設密碼後，使用者以臨時密碼設定自己的新密碼，成功後直接登入。臨時密碼只能使用一次。帳號因登入失敗過多而暫停登入時仍可使用。
+*   **認證:** 不需要
+*   **請求主體:** `application/json`。新密碼的規則同「6. 修改密碼」。
+    ```json
+    { "username": "...", "temporary_password": "xxxx-xxxx-xxxx-xxxx", "new_password": "..." }
+    ```
+*   **成功回應:** `200 OK`，格式與登入相同
+*   **錯誤回應:**
+    *   `400`：帳號已停用，或新密碼與臨時密碼相同
+    *   `401`：帳號或臨時密碼錯誤，或臨時密碼已使用過
+    *   `403`：臨時密碼已過期
+    *   `409`：密碼同時被另一個請求修改
+    *   `503`：密碼沒有變更，請重試
 
 ---
 
@@ -806,6 +827,7 @@
 | `GET /admin/users/{user_id}` | 單一使用者 |
 | `POST /admin/users/{user_id}/deactivate` | 停用。主體可省略，或帶 `{"reason": "…"}` |
 | `POST /admin/users/{user_id}/activate` | 重新啟用。主體同上 |
+| `POST /admin/users/{user_id}/reset-password` | 重設密碼，回傳臨時密碼。主體同上 |
 | `PUT /admin/users/{user_id}/role` | 調整角色：`{"role": "buyer" \| "seller" \| "admin", "reason": "…"}` |
 | `GET /admin/users/{user_id}/audit-logs` | 這個帳號被變更過的紀錄，新到舊；分頁：`limit`、`before_id` |
 
@@ -825,6 +847,10 @@
 *   **賣家被停用或改成其他角色**：上架中的商品一併下架、未結束的秒殺提前結束（沒賣出的名額還回庫存）。
     `open_orders_as_seller` 是尚未出貨的訂單數，這些訂單不會自動取消，由管理員處理。
 *   **重新啟用**：商品不會自動重新上架；被下架的商品 id 記在 `audit-logs` 的 `details`。停用前發出的 token 不會恢復，使用者需重新登入。
+*   **重設密碼**：原本的密碼與所有 token 立即失效。`temporary_password` **只在這個回應出現一次**，有效 24 小時（`TEMPORARY_PASSWORD_TTL_HOURS`）；遺失或過期時再重設一次，前一組隨即失效。
+    *   臨時密碼不能登入，只能用來設定新密碼。使用者完成前，查詢結果的 `temporary_password_expires_at` 會有值。
+    *   停用中的帳號也能重設，但要先啟用，使用者才能設定新密碼。
+    *   管理員帳號（包括自己）回 `409`，只能在主機上重設，見 README「帳號被盜的處理」。
 *   已經是該狀態時回 `200`、`changed: false`，不寫稽核紀錄。
 *   **錯誤**：`404` 使用者不存在、`409` 變更自己的帳號、`503` 無法保證立即生效（沒有做任何變更，請重試）。
 

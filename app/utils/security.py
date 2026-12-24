@@ -51,6 +51,14 @@ def create_refresh_token(subject: Union[str, Any], expires_delta: timedelta = No
     return encoded_jwt
 
 
+_TEMP_PASSWORD_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"      # 不含易混淆的 i l o 0 1
+
+
+def generate_temporary_password() -> str:
+    """16 個隨機字元（約 79 bits，無法猜中），每 4 個一組方便口述或抄寫。"""
+    return "-".join("".join(secrets.choice(_TEMP_PASSWORD_ALPHABET) for _ in range(4)) for _ in range(4))
+
+
 def verify_password(plain_password: str, hashed_password: str) -> bool:
     """同步驗證密碼（bcrypt）。請改用 verify_password_async，避免阻塞 event loop。"""
     try:
