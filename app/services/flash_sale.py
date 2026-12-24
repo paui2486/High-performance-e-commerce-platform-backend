@@ -76,7 +76,7 @@ from app.repositories.product import product_repo
 from app.repositories.user import user_repo
 from app.schemas.flash_sale import FlashPurchase, FlashSaleCreate, FlashSaleStatus, FlashSubscription, Reservation
 from app.schemas.flash_sale import FlashSale as FlashSaleSchema
-from app.schemas.user import User as UserSchema
+from app.schemas.user import AuthUser as UserSchema
 from app.services.product_cache import invalidate_marked, mark_products_changed
 
 logger = logging.getLogger(__name__)

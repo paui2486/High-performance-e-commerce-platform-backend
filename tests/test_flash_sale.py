@@ -486,9 +486,9 @@ def _sale(starts_in: float, lasts: float = 3600, sale_id: int = 5):
 
 
 def _buyer(uid: int = 1):
-    from app.schemas.user import User
+    from app.schemas.user import AuthUser as User
     return User(id=uid, email=f"u{uid}@example.com", username=f"u{uid}", role="buyer",
-                is_active=True, is_verified=False)
+                is_active=True, is_verified=False, token_version=0)
 
 
 @pytest.mark.parametrize("starts_in,lasts,expected", [
@@ -643,7 +643,7 @@ async def test_cache_users_uses_same_format_as_auth_cache():
         assert await auth.cache_users([_buyer(3), _buyer(4)], 120) == 2
         assert await auth.cache_users([], 120) == 0
     assert [(n, a[0], kw) for n, a, kw in calls] == [("set", "user:3", {"ex": 120}), ("set", "user:4", {"ex": 120})]
-    from app.schemas.user import User
+    from app.schemas.user import AuthUser as User
     assert User.model_validate_json(calls[0][1][1]).id == 3
 
 

@@ -120,7 +120,7 @@ async def _exercise_auth_and_others():
     await auth.revoke_tokens([(payload, "tok"), ({**payload, "jti": "def"}, "tok2")])  # 登出（access + refresh，pipeline）
     await auth.consume_token(payload, "tok")                    # refresh 輪替（SET NX）
     user = SimpleNamespace(id=1, email="a@example.com", username="a", full_name=None, phone=None,
-                           address=None, role="buyer", is_active=True, is_verified=False)
+                           address=None, role="buyer", is_active=True, is_verified=False, token_version=0)
     session = MagicMock()
     session.__aenter__ = AsyncMock(return_value=session)
     session.__aexit__ = AsyncMock(return_value=False)
@@ -174,7 +174,7 @@ async def _exercise_flash_sale():
         await fs.process_entries(lambda: session, redis_client, entries)
     # 登記關注（已進入預熱時段：同時寫自己的使用者快取）與開賣前預熱（SSCAN 登記名單 → 寫使用者快取 → 標記）
     sale = SimpleNamespace(id=5, starts_at=now + timedelta(seconds=30), ends_at=now + timedelta(hours=1))
-    buyer = auth.User(id=1, email="a@example.com", username="a", role="buyer", is_active=True, is_verified=False)
+    buyer = auth.User(id=1, email="a@example.com", username="a", role="buyer", is_active=True, is_verified=False, token_version=0)
     with patch.object(fs.FlashSaleService, "_get_sale", AsyncMock(return_value=sale)):
         await fs.flash_sale_service.subscribe(MagicMock(), 5, buyer)
     db = MagicMock()

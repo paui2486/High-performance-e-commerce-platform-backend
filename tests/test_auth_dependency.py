@@ -8,7 +8,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.dependencies import auth
 from app.models.user import UserRole
-from app.schemas.user import User
+from app.schemas.user import AuthUser as User
 from app.utils.security import create_access_token, create_refresh_token, decode_token
 
 
@@ -17,7 +17,8 @@ def creds(token):
 
 
 def make_user(**kw):
-    data = dict(id=1, email="a@example.com", username="a", role=UserRole.BUYER, is_active=True, is_verified=False)
+    data = dict(id=1, email="a@example.com", username="a", role=UserRole.BUYER, is_active=True, is_verified=False,
+                token_version=0)
     data.update(kw)
     return User(**data)
 

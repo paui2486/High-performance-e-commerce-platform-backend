@@ -76,6 +76,8 @@ async def change_user(db: AsyncSession, actor_id: Optional[int], target_id: int,
         return result
 
     setattr(user, field, new)
+    if is_active is False:
+        user.token_version += 1         # 停用前發出的 token 永久失效，重新啟用後也不會恢復
     await db.flush()
     await db.refresh(user)
     stopped: Dict[str, List[int]] = {}

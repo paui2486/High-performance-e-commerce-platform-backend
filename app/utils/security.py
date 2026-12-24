@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 
 
-def create_access_token(subject: Union[str, Any], expires_delta: timedelta = None) -> str:
+def create_access_token(subject: Union[str, Any], expires_delta: timedelta = None,
+                        token_version: int = 0) -> str:
     """建立 access token"""
     if expires_delta:
         expire = datetime.utcnow() + expires_delta
@@ -29,12 +30,15 @@ def create_access_token(subject: Union[str, Any], expires_delta: timedelta = Non
     
     # 將 subject 轉換為整數再轉字串（確保格式一致）
     # jti：token 的唯一識別碼，登出時以它列入黑名單（app/dependencies/auth.py）
-    to_encode = {"exp": expire, "sub": str(int(subject)), "type": "access", "jti": secrets.token_urlsafe(16)}
+    # ver：users.token_version，改密碼 / 登出所有裝置後與 DB 不同，token 即失效
+    to_encode = {"exp": expire, "sub": str(int(subject)), "type": "access",
+                 "jti": secrets.token_urlsafe(16), "ver": token_version}
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
 
 
-def create_refresh_token(subject: Union[str, Any], expires_delta: timedelta = None) -> str:
+def create_refresh_token(subject: Union[str, Any], expires_delta: timedelta = None,
+                        token_version: int = 0) -> str:
     """建立 refresh token"""
     if expires_delta:
         expire = datetime.utcnow() + expires_delta
@@ -42,7 +46,7 @@ def create_refresh_token(subject: Union[str, Any], expires_delta: timedelta = No
         expire = datetime.utcnow() + timedelta(days=settings.JWT_REFRESH_TOKEN_EXPIRE_DAYS)
     
     jti = secrets.token_urlsafe(32)
-    to_encode = {"exp": expire, "sub": str(int(subject)), "type": "refresh", "jti": jti}
+    to_encode = {"exp": expire, "sub": str(int(subject)), "type": "refresh", "jti": jti, "ver": token_version}
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
 

@@ -13,18 +13,18 @@ from app.dependencies.auth import (
     get_current_user,
     load_user,
     revoke_tokens,
+    token_version,
 )
 from app import ratelimit
 from app.repositories.user import user_repo
 from app.routing import CommitBeforeResponseRoute
-from app.schemas.user import UserCreate, User, Token
+from app.schemas.user import AuthUser, PasswordChange, Token, User, UserCreate
+from app.services.account import change_password, issue_tokens, logout_all
 from app.utils.security import (
     verify_password_async,
     verify_dummy_password_async,
     get_password_hash_async,
     needs_rehash,
-    create_access_token, 
-    create_refresh_token,
 )
 from sqlalchemy import update
 from app.database import SessionLocal
@@ -79,17 +79,23 @@ async def register(
     return user
 
 
-async def _rehash_password(user_id: int, password: str) -> None:
+async def _rehash_password(user_id: int, password: str, old_hash: str) -> None:
     """
     BCRYPT_ROUNDS 調整後，登入成功時以新的 cost 重新雜湊（只有這時拿得到明文密碼）。
+    只在雜湊仍是剛才驗證的那一個時寫入：否則會把同時間剛改好的新密碼蓋回舊密碼。
     失敗只記錄：舊雜湊仍然有效，下次登入再試，不影響這次登入。
     """
     try:
         new_hash = await get_password_hash_async(password)
         async with SessionLocal() as db:
-            await db.execute(update(UserModel).where(UserModel.id == user_id).values(hashed_password=new_hash))
+            result = await db.execute(
+                update(UserModel)
+                .where(UserModel.id == user_id, UserModel.hashed_password == old_hash)
+                .values(hashed_password=new_hash)
+                .execution_options(synchronize_session=False))
             await db.commit()
-        PASSWORD_REHASHED.inc()
+        if result.rowcount:
+            PASSWORD_REHASHED.inc()
     except Exception:
         logger.warning("Password rehash failed; keeping the old hash", exc_info=True)
 
@@ -127,6 +133,8 @@ async def login(
         user_id = user.id
         hashed_password = user.hashed_password
         is_active = user.is_active
+        # 與密碼雜湊同一次讀取：驗證期間密碼被改掉的話，這裡發出的 token 版本已過期、不能使用
+        version = user.token_version
         await db.rollback()
 
         # 驗證密碼（在 threadpool 執行，不阻塞 event loop）
@@ -148,17 +156,9 @@ async def login(
         await ratelimit.clear_login_failures(username)
 
         if needs_rehash(hashed_password):
-            await _rehash_password(user_id, password)
+            await _rehash_password(user_id, password, hashed_password)
 
-        # 生成 tokens
-        access_token = create_access_token(subject=user_id)
-        refresh_token = create_refresh_token(subject=user_id)
-        
-        return Token(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            token_type="bearer"
-        )
+        return issue_tokens(user_id, version)
     
     except HTTPException:
         raise
@@ -190,14 +190,10 @@ async def refresh_token(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 
     user = await load_user(payload["sub"], fresh=True)   # 發新 token 前以 DB 為準，不用快取
-    if not user or not user.is_active:
+    if not user or not user.is_active or token_version(payload) != user.token_version:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
 
-    return Token(
-        access_token=create_access_token(subject=user.id),
-        refresh_token=create_refresh_token(subject=user.id),
-        token_type="bearer"
-    )
+    return issue_tokens(user.id, user.token_version)
 
 
 @router.post("/logout")
@@ -224,6 +220,37 @@ async def logout(
     await revoke_tokens(tokens)   # access + refresh token 一次 Redis 來回寫入黑名單
 
     return {"message": "Successfully logged out"}
+
+
+@router.put(
+    "/password", response_model=Token,
+    dependencies=[ratelimit.limit_per_user(ratelimit.PASSWORD_CHANGE_PER_USER)],
+    responses={
+        400: {"description": "目前的密碼錯誤，或新舊密碼相同"},
+        409: {"description": "密碼同時被另一個請求修改"},
+        503: {"description": "無法保證立即生效，密碼沒有變更，請重試"},
+    },
+)
+async def update_password(
+    body: PasswordChange,
+    current_user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_write_db),
+):
+    """
+    修改密碼，並立即登出所有裝置。
+    回應是給目前裝置使用的新 token；原本的 access / refresh token 也已失效，client 必須換上新的。
+    """
+    return await change_password(db, current_user.id, body.current_password, body.new_password)
+
+
+@router.post("/logout-all", responses={503: {"description": "無法保證立即生效，沒有登出任何裝置，請重試"}})
+async def logout_all_devices(
+    current_user: AuthUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_write_db),
+):
+    """立即登出所有裝置（包括目前這一台），之後需重新登入。"""
+    await logout_all(db, current_user.id)
+    return {"message": "Successfully logged out from all devices"}
 
 
 @router.get("/me", response_model=User)

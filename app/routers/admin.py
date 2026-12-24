@@ -94,7 +94,7 @@ async def activate_user(
     admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_write_db),
 ):
-    """重新啟用帳號。停用時下架的商品不會自動上架；停用前發出、尚未到期的 token 會恢復可用。"""
+    """重新啟用帳號。停用時下架的商品不會自動上架；停用前發出的 token 不會恢復，使用者需重新登入。"""
     return await change_user(db, admin.id, user_id, is_active=True, reason=body.reason if body else None)
 
 

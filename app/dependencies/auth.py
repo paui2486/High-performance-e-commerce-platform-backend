@@ -7,8 +7,9 @@
 - 黑名單存在「狀態 Redis」（noeviction），不會因記憶體壓力被淘汰
 - 使用者資料另有每個 worker 的記憶體 L1 快取（USER_LOCAL_CACHE_TTL 秒，預設 5）：命中時每個已登入請求
   只需一條 Redis 指令（黑名單 EXISTS）。黑名單與快取同一台 Redis 時，L1 未命中以一個 pipeline 送出兩條指令
-- 管理員停用帳號 / 改角色時，在狀態 Redis 放一個標記（mark_user_changed）。黑名單檢查的 EXISTS 同時查這個 key，
+- 管理員停用帳號 / 改角色、使用者改密碼 / 登出所有裝置時，在狀態 Redis 放一個標記（mark_user_changed）。黑名單檢查的 EXISTS 同時查這個 key，
   有標記就略過所有快取直接查 DB：所有 worker 立即生效，平常不增加 Redis 指令
+- token 帶有發出時的 users.token_version（ver）；改密碼、登出所有裝置、停用帳號時 +1，先前發出的 token 全部失效
 - refresh token 以 SET NX 原子「消耗」：同一個 refresh token 並發使用時只有一個請求換得到新 token
 
 Redis 故障策略：
@@ -23,6 +24,7 @@ from typing import Iterable, Optional, Sequence, Tuple
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import ValidationError
 from redis.exceptions import RedisError
 
 from app.config import get_settings
@@ -31,7 +33,7 @@ from app.models.user import UserRole
 from app.observability import context as request_context
 from app.observability.metrics import AUTH_USER_LOOKUP, REDIS_ERRORS, REDIS_WAIT_UNACKED
 from app.repositories.user import user_repo
-from app.schemas.user import User
+from app.schemas.user import AuthUser as User
 from app.utils.security import decode_token
 
 logger = logging.getLogger(__name__)
@@ -42,7 +44,7 @@ USER_CACHE_TTL = 60  # 秒；停用帳號、變更角色由 mark_user_changed �
 # 例外：秒殺開賣前預熱的買家以較長 TTL 寫入（cache_users，見 config.FLASH_PREWARM_HOLD_SECONDS）
 _USER_CACHE_KEY = "user:{}"
 _BLACKLIST_KEY = "bl:{}"
-_USER_CHANGED_KEY = "bl:user:{}"      # 剛被管理員變更：不可使用快取的使用者資料
+_USER_CHANGED_KEY = "bl:user:{}"      # 帳號剛變更（停用、改角色、改密碼、登出所有裝置）：不可使用快取的使用者資料
 
 
 def _credentials_exception(detail: str = "Could not validate credentials") -> HTTPException:
@@ -88,7 +90,7 @@ async def is_token_revoked(payload: dict, token: str) -> bool:
 
 
 async def _check_token(payload: dict, token: str, user_id) -> Tuple[bool, bool]:
-    """(token 是否已註銷, 使用者是否剛被管理員變更)。平常兩者皆否，只需要一條 EXISTS。"""
+    """(token 是否已註銷, 使用者是否剛變更)。平常兩者皆否，只需要一條 EXISTS。"""
     try:
         found = await redis_client.exists(_BLACKLIST_KEY.format(_token_id(payload, token)), _USER_CHANGED_KEY.format(user_id))
     except RedisError as exc:
@@ -202,6 +204,20 @@ async def consume_token(payload: dict, token: str) -> bool:
     return bool(first_use)
 
 
+def token_version(payload: dict) -> int:
+    """token 發出時的 users.token_version；加入版本之前發出的 token 沒有這個欄位，視為 0。"""
+    return payload.get("ver", 0)
+
+
+def _parse_cached_user(cached: Optional[str]) -> Optional[User]:
+    if not cached:
+        return None
+    try:
+        return User.model_validate_json(cached)
+    except ValidationError:         # 舊版 app 寫入的格式（沒有 token_version）：視為未命中
+        return None
+
+
 async def _read_user_cache(key: str) -> Optional[str]:
     try:
         return await redis_cache_client.get(key)
@@ -299,16 +315,16 @@ async def load_user(user_id: int, *, fresh: bool = False) -> Optional[User]:
     """先讀 Redis 快取，未命中再查 DB 並回填。fresh=True 直接查 DB。"""
     if fresh:
         return await _load_user_from_db(user_id, cache=False)
-    cached = await _read_user_cache(_USER_CACHE_KEY.format(user_id))
-    if cached:
-        return User.model_validate_json(cached)
+    cached = _parse_cached_user(await _read_user_cache(_USER_CACHE_KEY.format(user_id)))
+    if cached is not None:
+        return cached
     return await _load_user_from_db(user_id)
 
 
 async def invalidate_user_cache(user_id: int) -> None:
     """
     變更使用者資料後呼叫。快取 Redis 與本 worker 的 L1 立即失效；其他 worker 的 L1 最多再保留
-    USER_LOCAL_CACHE_TTL 秒。必須立即生效的變更（停用、改角色）另外要在 commit 前呼叫 mark_user_changed。
+    USER_LOCAL_CACHE_TTL 秒。必須立即生效的變更（停用、改角色、改密碼、登出所有裝置）另外要在 commit 前呼叫 mark_user_changed。
     """
     _local_users.pop(str(user_id), None)
     await redis_cache_client.delete(_USER_CACHE_KEY.format(user_id))
@@ -340,16 +356,23 @@ async def get_current_user(
     else:
         if cached is None and redis_cache_client is not redis_client:
             cached = await _read_user_cache(_USER_CACHE_KEY.format(user_id))
-        if cached:
+        user = _parse_cached_user(cached)
+        if user is not None:
             AUTH_USER_LOOKUP.labels("redis").inc()
-            user = User.model_validate_json(cached)
         else:
             AUTH_USER_LOOKUP.labels("db").inc()
             user = await _load_user_from_db(user_id)
         if user is not None:
             _local_put(user)
 
-    if user is None or not user.is_active:
+    if user is not None and token_version(payload) > user.token_version:
+        # 版本只會增加，token 比快取新代表快取是舊的：以 DB 為準，不誤擋剛登入的使用者
+        AUTH_USER_LOOKUP.labels("db").inc()
+        user = await _load_user_from_db(user_id)
+        if user is not None:
+            _local_put(user)
+
+    if user is None or not user.is_active or token_version(payload) != user.token_version:
         raise _credentials_exception()
     request_context.set_user_id(user.id)  # 讓 access log / 錯誤 log 帶上 user_id
     return user

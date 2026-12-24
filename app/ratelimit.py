@@ -46,6 +46,8 @@ class RateLimit:
 LOGIN_PER_IP = RateLimit("login_ip", limit=20, period=60, burst=10)            # bcrypt 約 240 ms CPU / 次
 REGISTER_PER_IP = RateLimit("register_ip", limit=10, period=3600, burst=5)     # 防大量註冊假帳號
 REFRESH_PER_IP = RateLimit("refresh_ip", limit=30, period=60, burst=10)
+# 每次最多兩個 bcrypt；同時限制以偷來的 token 猜目前的密碼
+PASSWORD_CHANGE_PER_USER = RateLimit("password_change_user", limit=5, period=15 * 60, burst=5)
 ORDER_CREATE_PER_USER = RateLimit("order_create_user", limit=10, period=60, burst=5)  # 防惡意下單囤庫存
 ORDER_PAY_PER_USER = RateLimit("order_pay_user", limit=20, period=60, burst=10)
 

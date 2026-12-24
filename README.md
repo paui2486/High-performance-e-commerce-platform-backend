@@ -535,6 +535,13 @@ docker-compose exec -u postgres postgres_master psql -d ecommerce -c "SELECT id,
 docker-compose exec app1 python -m app.jobs.set_user_role <username> buyer
 ```
 
+### 帳號被盜的處理
+
+- **使用者還能登入**：修改密碼（`PUT /api/v1/auth/password`），其他裝置會立即全部登出。只想登出、不改密碼時用 `POST /api/v1/auth/logout-all`。
+- **盜用者已改掉密碼**：管理員先停用帳號，所有 token 立即且永久失效。目前沒有「忘記密碼」或管理員重設密碼的功能，重新啟用前需另外處理密碼。
+
+⚠️ **從舊版升級**：migration 0011 必須在新版 app 啟動**之前**執行，否則登入會失敗。既有的 token 不受影響。滾動更新期間，還在跑舊版的 app 不會檢查 token 版本，全部更新完才完整生效。
+
 ### Redis 帳號（ACL）
 
 沒有密碼的連線一律 `NOAUTH`。帳號由 `docker/redis/start-redis.sh` 在啟動時依 secrets 產生：

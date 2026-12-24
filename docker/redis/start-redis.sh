@@ -48,7 +48,7 @@ CONNECTION='+ping +hello +client|setinfo +client|setname'
 
 case "$role" in
     state)
-        # bl:*  token 黑名單（app/dependencies/auth.py）：EXISTS / SET；bl:user:*  剛被管理員變更的使用者
+        # bl:*  token 黑名單（app/dependencies/auth.py）：EXISTS / SET；bl:user:*  帳號剛變更的使用者（停用、改角色、改密碼、登出所有裝置）
         # rl:*  限流（app/ratelimit.py）：GCRA Lua script（EVALSHA，首次 SCRIPT LOAD；script 內 GET / SET / TIME）、
         #       登入失敗計數（GET / TTL / INCRBY / EXPIRE / DEL；redis-py 的 incr() 實際送出 INCRBY）
         # fs:*  秒殺（app/services/flash_sale.py）：搶購 Lua script（HMGET / TIME / SISMEMBER / GET / DECR / SADD /

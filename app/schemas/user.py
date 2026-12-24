@@ -3,6 +3,16 @@ from typing import Optional
 from app.models.user import UserRole
 
 
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_BYTES = 72     # bcrypt 只使用前 72 bytes，超過的部分會被默默忽略
+
+
+def _check_password_length(v: str) -> str:
+    if len(v) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f'密碼長度至少需要 {MIN_PASSWORD_LENGTH} 個字元')
+    return v
+
+
 class UserBase(BaseModel):
     email: EmailStr
     username: str
@@ -26,9 +36,7 @@ class UserCreate(UserBase):
     @field_validator('password')
     @classmethod
     def validate_password(cls, v):
-        if len(v) < 8:
-            raise ValueError('密碼長度至少需要 8 個字元')
-        return v
+        return _check_password_length(v)
 
 
 class UserUpdate(BaseModel):
@@ -48,6 +56,26 @@ class UserInDB(UserBase):
 
 class User(UserInDB):
     pass
+
+
+class AuthUser(User):
+    """
+    已登入的使用者（get_current_user 的結果，也是使用者快取的格式）。token_version 只供內部比對，不出現在 API 回應。
+    刻意沒有預設值：缺少這個欄位的舊版快取視為未命中，不會把已失效的 token 當成有效。
+    """
+    token_version: int
+
+
+class PasswordChange(BaseModel):
+    current_password: str
+    new_password: str
+
+    @field_validator('new_password')
+    @classmethod
+    def validate_new_password(cls, v):
+        if len(v.encode('utf-8')) > MAX_PASSWORD_BYTES:
+            raise ValueError(f'密碼不可超過 {MAX_PASSWORD_BYTES} bytes（英數字 1 byte，中文字 3 bytes）')
+        return _check_password_length(v)
 
 
 class Token(BaseModel):

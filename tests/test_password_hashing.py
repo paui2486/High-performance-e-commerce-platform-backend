@@ -134,12 +134,12 @@ async def test_login_unknown_user_does_dummy_bcrypt(no_ratelimit):
 @pytest.mark.asyncio
 async def test_login_rehashes_when_cost_changed(no_ratelimit):
     old = bcrypt.hashpw(b"pw", bcrypt.gensalt(11)).decode()
-    user = SimpleNamespace(id=7, hashed_password=old, is_active=True)
+    user = SimpleNamespace(id=7, hashed_password=old, is_active=True, token_version=3)
     with patch.object(auth_router.user_repo, "get_by_username", AsyncMock(return_value=user)), \
          patch.object(auth_router, "_rehash_password", AsyncMock()) as rehash:
         token = await auth_router.login(username="u", password="pw", db=_db())
-        assert token.access_token
-        rehash.assert_awaited_once_with(7, "pw")
+        assert security.decode_token(token.access_token)["ver"] == 3
+        rehash.assert_awaited_once_with(7, "pw", old)
         user.hashed_password = security.get_password_hash("pw")   # 已是目前的 cost
         await auth_router.login(username="u", password="pw", db=_db())
         rehash.assert_awaited_once()
@@ -148,4 +148,4 @@ async def test_login_rehashes_when_cost_changed(no_ratelimit):
 @pytest.mark.asyncio
 async def test_rehash_failure_does_not_fail_login():
     with patch.object(auth_router, "get_password_hash_async", AsyncMock(side_effect=HTTPException(503))):
-        await auth_router._rehash_password(7, "pw")    # 不丟例外
+        await auth_router._rehash_password(7, "pw", "old")    # 不丟例外

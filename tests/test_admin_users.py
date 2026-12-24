@@ -118,7 +118,8 @@ def test_marker_outlives_every_user_cache():
 
 def _user(id, role=UserRole.BUYER, active=True):
     return SimpleNamespace(id=id, email=f"u{id}@example.com", username=f"u{id}", full_name=None, phone=None, address=None,
-                           role=role, is_active=active, is_verified=False, created_at=None, updated_at=None)
+                           role=role, is_active=active, is_verified=False, token_version=0,
+                           created_at=None, updated_at=None)
 
 
 def _db(*locked):
@@ -170,7 +171,8 @@ async def test_unchanged_state_writes_nothing():
 
 @pytest.mark.asyncio
 async def test_deactivate_marks_before_commit_and_audits():
-    db, order = _db(_user(1), _user(9, UserRole.ADMIN)), []
+    target = _user(1)
+    db, order = _db(target, _user(9, UserRole.ADMIN)), []
     db.commit.side_effect = lambda: order.append("commit")
     with patch.object(admin_users, "mark_user_changed", AsyncMock(side_effect=lambda _: order.append("mark"))), \
          patch.object(admin_users, "invalidate_user_cache", AsyncMock(side_effect=RedisConnectionError("x"))), \
@@ -178,6 +180,7 @@ async def test_deactivate_marks_before_commit_and_audits():
         r = await admin_users.change_user(db, 9, 1, is_active=False, reason="fraud")
     assert r.changed and r.user.is_active is False
     assert order == ["mark", "commit"]
+    assert target.token_version == 1        # 重新啟用後，停用前的 token 也不會恢復
     log = db.add.call_args.args[0]
     assert (log.actor_id, log.target_user_id, log.action, log.reason, log.details) == \
         (9, 1, "deactivate", "fraud", {"from": True, "to": False})
